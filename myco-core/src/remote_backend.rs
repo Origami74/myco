@@ -285,13 +285,15 @@ fn handle_inbound(
     pending: &mut HashMap<String, Pending>,
     publishes: &mut HashMap<String, oneshot::Sender<bool>>,
 ) -> Option<String> {
-    let val: serde_json::Value = serde_json::from_str(txt).ok()?;
-    let arr = val.as_array()?;
+    let mut val: serde_json::Value = serde_json::from_str(txt).ok()?;
+    let arr = val.as_array_mut()?;
     match arr.first().and_then(|v| v.as_str())? {
         "EVENT" => {
             let sub_id = arr.get(1)?.as_str()?;
             let p = pending.get_mut(sub_id)?;
-            let event = serde_json::from_value::<Event>(arr.get(2)?.clone()).ok()?;
+            // The parsed frame is owned here; move its event subtree into the
+            // deserializer instead of deep-cloning content and tags.
+            let event = serde_json::from_value::<Event>(arr.get_mut(2)?.take()).ok()?;
             p.events.push(event);
             None
         }
@@ -335,6 +337,45 @@ mod tests {
             .tags([nostr::Tag::identifier("mesh".to_string())])
             .sign_with_keys(keys)
             .unwrap()
+    }
+
+    #[test]
+    fn inbound_event_preserves_content_and_tags_until_eose() {
+        let event = chat(&nostr::Keys::generate(), &"🦋\\\"\n".repeat(4096));
+        let (reply, mut result) = oneshot::channel();
+        let mut pending = HashMap::from([(
+            "q0".to_string(),
+            Pending {
+                events: Vec::new(),
+                reply,
+            },
+        )]);
+        let mut publishes = HashMap::new();
+        for malformed in [
+            "null",
+            "[]",
+            r#"["EVENT"]"#,
+            r#"["EVENT","q0"]"#,
+            r#"["EVENT","q0",null]"#,
+            r#"["EVENT",4,{}]"#,
+            r#"["EVENT","unknown",{}]"#,
+        ] {
+            assert_eq!(
+                handle_inbound(malformed, &mut pending, &mut publishes),
+                None
+            );
+            assert!(pending["q0"].events.is_empty());
+        }
+        let frame = serde_json::json!(["EVENT", "q0", event]).to_string();
+        assert_eq!(handle_inbound(&frame, &mut pending, &mut publishes), None);
+        assert_eq!(pending["q0"].events, vec![event.clone()]);
+        assert!(result.try_recv().is_err(), "wait for EOSE");
+        assert_eq!(
+            handle_inbound(r#"["EOSE","q0"]"#, &mut pending, &mut publishes),
+            Some("q0".to_string())
+        );
+        assert_eq!(result.try_recv().unwrap(), vec![event]);
+        assert!(pending.is_empty());
     }
 
     /// Publish and read back over a socket, with the same connection reused —
