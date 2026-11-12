@@ -1784,19 +1784,30 @@ impl Content {
     /// roughly once per attempt-duration, so a neighbor who comes into reach, or
     /// the internet coming back, finishes the download.
     pub fn retriable_library_addrs(&self) -> Vec<SiteAddr> {
-        // Snapshot the library first (releasing its lock) before taking `sites`, so
-        // the two mutexes are never held nested.
-        let lib = self.library_snapshot();
-        let sites = self.sites.lock().unwrap();
-        lib.iter()
-            .filter_map(library_addr)
-            .filter(|addr| {
-                !matches!(
-                    sites.get(&addr.host_label()).map(|s| s.state.as_str()),
-                    Some("ready") | Some("syncing")
-                )
+        // Copy only address inputs while holding `library`; decode npubs after
+        // releasing it, before acquiring `sites`. Never nest the mutexes.
+        let inputs: Vec<_> = {
+            let lib = self.library.lock().unwrap();
+            lib.iter()
+                .filter(|item| item.kind == LibraryKind::Nsite)
+                .map(|item| (item.author_npub.clone(), item.d_tag.clone()))
+                .collect()
+        };
+        let mut addrs: Vec<_> = inputs
+            .into_iter()
+            .filter_map(|(npub, d_tag)| {
+                let author = PublicKey::from_bech32(&npub).ok()?;
+                Some(SiteAddr { author, d_tag })
             })
-            .collect()
+            .collect();
+        let sites = self.sites.lock().unwrap();
+        addrs.retain(|addr| {
+            !matches!(
+                sites.get(&addr.host_label()).map(|s| s.state.as_str()),
+                Some("ready") | Some("syncing")
+            )
+        });
+        addrs
     }
 
     // --- device identity ---
@@ -2999,6 +3010,9 @@ impl crate::napplet::ManifestStore for Content {
         }
     }
 }
+
+#[cfg(test)]
+mod retry_tests;
 
 #[cfg(test)]
 mod tests {
