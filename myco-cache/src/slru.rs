@@ -47,7 +47,10 @@ struct Meta {
 /// The index. Not thread-safe on its own; the caches hold it in a mutex.
 #[derive(Default)]
 pub struct Slru {
+    #[cfg(not(test))]
     entries: HashMap<[u8; 32], Meta>,
+    #[cfg(test)]
+    entries: HashMap<[u8; 32], Meta, tests::CountingBuildHasher>,
     probation: BTreeMap<u64, [u8; 32]>,
     protected: BTreeMap<u64, [u8; 32]>,
     /// Entries that expire, by `(expiry, key)`, so the sweep and the "anything
@@ -132,10 +135,11 @@ impl Slru {
     /// young end of probation; its second promotes it to protected. A
     /// protected entry moves to the young end. Returns whether `key` is held.
     pub fn touch(&mut self, key: &[u8; 32]) -> bool {
-        let Some(meta) = self.entries.get(key).copied() else {
+        let Some(meta) = self.entries.get_mut(key) else {
             return false;
         };
-        let tick = self.tick();
+        self.next_tick += 1;
+        let tick = self.next_tick;
         let promote = match meta.segment {
             Segment::Probation => {
                 self.probation.remove(&meta.tick);
@@ -157,15 +161,9 @@ impl Slru {
             self.probation.insert(tick, *key);
             Segment::Probation
         };
-        self.entries.insert(
-            *key,
-            Meta {
-                tick,
-                segment,
-                hits: meta.hits.saturating_add(1),
-                ..meta
-            },
-        );
+        meta.tick = tick;
+        meta.segment = segment;
+        meta.hits = meta.hits.saturating_add(1);
         self.dirty = true;
         if promote {
             self.rebalance();
@@ -378,6 +376,75 @@ pub fn write_snapshot(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::collections::hash_map::{DefaultHasher, RandomState};
+    use std::hash::{BuildHasher, Hasher};
+
+    // Count completed hashes, not elapsed time or collision-dependent probes.
+    // Thread-local accounting isolates tests running on different threads. The
+    // wrapper delegates hashing to RandomState and exists only in test builds.
+    thread_local! {
+        static HASHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Default)]
+    pub(super) struct CountingBuildHasher(RandomState);
+
+    pub(super) struct CountingHasher(DefaultHasher);
+
+    impl BuildHasher for CountingBuildHasher {
+        type Hasher = CountingHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            CountingHasher(self.0.build_hasher())
+        }
+    }
+
+    impl Hasher for CountingHasher {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.write(bytes);
+        }
+
+        fn finish(&self) -> u64 {
+            HASHES.with(|count| count.set(count.get() + 1));
+            self.0.finish()
+        }
+    }
+
+    #[test]
+    fn touch_hashes_a_held_key_once() {
+        let mut s = Slru::new(1000);
+        assert!(s.insert(k(7), 10, Some(100)));
+        // First probation hit, promotion, then two protected refreshes. The
+        // budget deliberately avoids demotion, which needs its own lookup.
+        for expected_segment in [
+            Segment::Probation,
+            Segment::Protected,
+            Segment::Protected,
+            Segment::Protected,
+        ] {
+            s.take_dirty();
+            HASHES.with(|count| count.set(0));
+            assert!(s.touch(&k(7)));
+            assert_eq!(
+                HASHES.with(Cell::get),
+                1,
+                "a non-demoting hit should not rehash to update metadata"
+            );
+            assert_eq!(s.entries[&k(7)].segment, expected_segment);
+            assert!(s.take_dirty());
+            assert_eq!(s.bytes(), 10);
+            assert_eq!(s.expired(100), vec![k(7)]);
+        }
+        let before = s.encode();
+        let tick = s.next_tick;
+        HASHES.with(|count| count.set(0));
+        assert!(!s.touch(&k(8)));
+        assert_eq!(HASHES.with(Cell::get), 1);
+        assert_eq!(s.next_tick, tick);
+        assert_eq!(s.encode(), before);
+        assert!(!s.take_dirty());
+    }
 
     fn k(n: u8) -> [u8; 32] {
         [n; 32]
