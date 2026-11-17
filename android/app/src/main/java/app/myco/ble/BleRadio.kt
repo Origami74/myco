@@ -611,7 +611,14 @@ class BleRadio(context: Context) {
 
             // Batched delivery path (background mode with setReportDelay > 0).
             override fun onBatchScanResults(results: List<ScanResult>) {
-                results.forEach { handleScanResult(it) }
+                val delivery = ScanBatchDelivery { addr, psm, rssi ->
+                    NativeCore.bleDeliverScan(bridgeHandle, addr, psm, rssi)
+                }
+                try {
+                    results.forEach { handleScanResult(it, delivery) }
+                } finally {
+                    delivery.flush()
+                }
             }
 
             override fun onScanFailed(errorCode: Int) {
@@ -644,7 +651,7 @@ class BleRadio(context: Context) {
         }
     }
 
-    private fun handleScanResult(result: ScanResult) {
+    private fun handleScanResult(result: ScanResult, delivery: ScanBatchDelivery? = null) {
         scanRetries = 0 // a result proves scanning is live; reset backoff
         val addr = "$ADAPTER/${result.device.address}"
         // PSM rides in the primary advert under the compact 16-bit UUID;
@@ -714,7 +721,11 @@ class BleRadio(context: Context) {
                 }
                 unidentifiedSightings.remove(addr)
             }
-            NativeCore.bleDeliverScan(bridgeHandle, addr, psm, result.rssi)
+            if (delivery == null) {
+                NativeCore.bleDeliverScan(bridgeHandle, addr, psm, result.rssi)
+            } else {
+                delivery.offer(addr, psm, result.rssi)
+            }
             // The peer's chosen name, when its scan response reached us. Pushed
             // separately from the PSM: it is a Myco-layer label with no bearing
             // on routing, so it never enters the fips bridge. Absent is normal
