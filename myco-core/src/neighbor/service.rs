@@ -683,49 +683,154 @@ async fn blob_head(
 /// How often each link is checked on.
 pub const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Keep links' presence current: every [`PRESENCE_EVERY`], ask each peer for
-/// its offer. An answer means they're here now (see `Links::reachable`), and
-/// it refreshes their name and endpoints. Runs for the life of the runtime.
+const PRESENCE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(60);
+const PRESENCE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+
+struct PresenceRetry {
+    urls: Vec<String>,
+    next: tokio::time::Instant,
+    delay: std::time::Duration,
+    checking: bool,
+}
+
+impl PresenceRetry {
+    fn new(urls: Vec<String>, now: tokio::time::Instant) -> Self {
+        Self {
+            urls,
+            next: now,
+            delay: PRESENCE_RETRY_FIRST,
+            checking: false,
+        }
+    }
+
+    fn start(&mut self, urls: Vec<String>, now: tokio::time::Instant) -> bool {
+        if self.urls != urls {
+            self.urls = urls;
+            self.next = now;
+            self.delay = PRESENCE_RETRY_FIRST;
+        }
+        if self.checking || now < self.next {
+            return false;
+        }
+        self.checking = true;
+        true
+    }
+
+    fn finish(&mut self, now: tokio::time::Instant, success: bool) {
+        self.checking = false;
+        // The outer sweep supplies the successful cadence. Adding another
+        // 30s after completion would skip its next tick for any nonzero RTT.
+        self.next = if success { now } else { now + self.delay };
+        self.delay = if success {
+            PRESENCE_RETRY_FIRST
+        } else {
+            (self.delay * 2).min(PRESENCE_RETRY_MAX)
+        };
+    }
+}
+
+fn presence_urls(link: &Link) -> Vec<String> {
+    link.services()
+        .into_iter()
+        .filter(|s| s.kind == "link")
+        .map(|s| s.url)
+        .collect()
+}
+
+/// Keep links' presence current, without letting an unavailable peer pile up
+/// checks. Failed checks back off from 60s to 10min; success returns to 30s.
+/// New endpoints bypass old backoff, but never overlap a check for that link.
+/// Retry state is transient and only kept for links still sharing something.
 pub async fn keep_in_touch(links: Arc<Links>) {
     let mut tick = tokio::time::interval(PRESENCE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Links whose last check is still going: never a second one beside it,
-    // so a peer whose URLs all hang can't pile checks up.
-    let checking: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    let retries: Arc<Mutex<BTreeMap<String, PresenceRetry>>> = Arc::default();
     loop {
         tick.tick().await;
-        // Only connections that still share something are anyone's business.
-        for link in links
+        let active: Vec<_> = links
             .all()
             .into_iter()
             .filter(|l| !l.neighborhoods.is_empty())
-        {
-            if !checking.lock().unwrap().insert(link.id.clone()) {
+            .collect();
+        let ids: BTreeSet<_> = active.iter().map(|l| l.id.as_str()).collect();
+        retries
+            .lock()
+            .unwrap()
+            .retain(|id, retry| retry.checking || ids.contains(id.as_str()));
+        for link in active {
+            let urls = presence_urls(&link);
+            let now = tokio::time::Instant::now();
+            if !retries
+                .lock()
+                .unwrap()
+                .entry(link.id.clone())
+                .or_insert_with(|| PresenceRetry::new(urls.clone(), now))
+                .start(urls.clone(), now)
+            {
                 continue;
             }
             let links = links.clone();
-            let checking = checking.clone();
+            let retries = retries.clone();
             tokio::spawn(async move {
-                let id = link.id.clone();
-                let check = async {
-                    let Ok(resp) = call(&link, reqwest::Method::GET, "offer", None).await else {
-                        return;
-                    };
-                    if !resp.status().is_success() {
-                        return;
-                    }
-                    links.mark_seen(&link.id);
-                    if let Ok(bytes) = read_capped(resp, MAX_ANSWER).await {
-                        if let Ok(offer) = serde_json::from_slice::<nostr::Event>(&bytes) {
-                            links.update_offer(&link.id, offer);
+                let success = check_presence(&links, &link).await;
+                let current = links
+                    .by_keys(&link.peer, &link.own_pk())
+                    .filter(|l| !l.neighborhoods.is_empty());
+                let mut retries = retries.lock().unwrap();
+                if let Some(current) = current {
+                    if let Some(retry) = retries.get_mut(&link.id) {
+                        let now = tokio::time::Instant::now();
+                        let current_urls = presence_urls(&current);
+                        if current_urls == urls {
+                            retry.finish(now, success);
+                        } else {
+                            *retry = PresenceRetry::new(current_urls, now);
                         }
                     }
-                };
-                let _ = tokio::time::timeout(CALL_TIMEOUT, check).await;
-                checking.lock().unwrap().remove(&id);
+                } else {
+                    retries.remove(&link.id);
+                }
             });
         }
     }
+}
+
+/// One bounded presence exchange. Header reachability survives a body timeout,
+/// but only while the offer generation used to dial is still current.
+async fn check_presence(links: &Links, link: &Link) -> bool {
+    let mut headers_seen = false;
+    let result = tokio::time::timeout(CALL_TIMEOUT, async {
+        let Ok(resp) = call(link, reqwest::Method::GET, "offer", None).await else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        // Both writes must reject an offer replaced during the call.
+        if !links.record_presence(link, None) {
+            return false;
+        }
+        headers_seen = true;
+        let offer = read_capped(resp, MAX_ANSWER)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<nostr::Event>(&bytes).ok());
+        links.record_presence(link, offer)
+    })
+    .await;
+    result.unwrap_or_else(|_| {
+        // A stalled offer body is not transport unavailability. Do not mark
+        // seen again here: the observation happened when headers arrived.
+        headers_seen
+            && links
+                .by_keys(&link.peer, &link.own_pk())
+                .is_some_and(|current| {
+                    current.id == link.id
+                        && !current.neighborhoods.is_empty()
+                        && current.peer_offer.as_ref().map(|e| e.id)
+                            == link.peer_offer.as_ref().map(|e| e.id)
+                })
+    })
 }
 
 /// Blobs served to links at once; past it, 503 and the peer tries later.
@@ -979,6 +1084,308 @@ mod tests {
             id: NeighborhoodId::random(),
             name: "Home".into(),
         }
+    }
+
+    #[test]
+    fn presence_success_keeps_the_regular_tick() {
+        let now = tokio::time::Instant::now();
+        let urls = vec!["http://peer/old".to_string()];
+        let mut retry = PresenceRetry::new(urls.clone(), now);
+        assert!(retry.start(urls.clone(), now));
+        retry.finish(now + std::time::Duration::from_millis(1), true);
+        assert!(
+            retry.start(urls, now + PRESENCE_EVERY),
+            "a fast success must not skip the 30s sweep"
+        );
+    }
+
+    #[test]
+    fn presence_backoff_is_capped_and_new_endpoints_reset_it() {
+        let mut now = tokio::time::Instant::now();
+        let urls = vec!["http://peer/old".to_string()];
+        let mut retry = PresenceRetry::new(urls.clone(), now);
+        for seconds in [60, 120, 240, 480, 600, 600] {
+            assert!(retry.start(urls.clone(), now));
+            assert!(!retry.start(urls.clone(), now));
+            retry.finish(now, false);
+            let delay = std::time::Duration::from_secs(seconds);
+            assert!(!retry.start(
+                urls.clone(),
+                now + delay - std::time::Duration::from_millis(1)
+            ));
+            now += delay;
+        }
+        let fresh = vec!["http://peer/new".to_string()];
+        assert!(retry.start(fresh.clone(), now));
+        assert!(
+            !retry.start(urls, now),
+            "endpoint changes cannot overlap an in-flight request"
+        );
+        retry.finish(now, true);
+        assert_eq!(retry.delay, PRESENCE_RETRY_FIRST);
+        assert!(retry.start(fresh, now + PRESENCE_EVERY));
+    }
+
+    #[tokio::test]
+    async fn presence_failure_skips_the_next_regular_tick() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(move || {
+                    let count = count.clone();
+                    async move {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+        let mut svc = service();
+        svc.bases = vec![base];
+        let _bob = linked_at(&svc, &home()).await;
+        let presence = tokio::spawn(keep_in_touch(svc.links.clone()));
+        // Real loopback HTTP: no replacement for the scheduler or call path.
+        tokio::time::sleep(std::time::Duration::from_secs(32)).await;
+        let attempts = requests.load(std::sync::atomic::Ordering::SeqCst);
+        presence.abort();
+        server.abort();
+        assert_eq!(
+            attempts, 1,
+            "a failed presence check must back off beyond 30s"
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_stalled_bodies_do_not_back_off_reachable_peers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let failing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut svc = service();
+        svc.bases = vec![
+            format!("http://{}", failing.local_addr().unwrap()),
+            format!("http://{}", listener.local_addr().unwrap()),
+        ];
+        let _bob = linked_at(&svc, &home()).await;
+        let alice = svc.links.all().pop().unwrap();
+        let before = svc.links.last_seen(&alice.id);
+        let failed_endpoint = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (socket, _) = failing.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                connections.spawn(async move {
+                    // Consume part of the total budget before falling through
+                    // to the answering endpoint. Its own 60s HTTP timeout must
+                    // not preempt the scheduler's 90s total timeout.
+                    tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+                    drop(socket);
+                });
+            }
+        });
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                connections.spawn(async move {
+                    let mut request = [0; 8192];
+                    socket.read(&mut request).await.unwrap();
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+                        .await
+                        .unwrap();
+                    // Never send the body: only the total call timeout can
+                    // release the scheduler's in-flight reservation.
+                    let _ = socket.read(&mut request).await;
+                });
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let presence = tokio::spawn(keep_in_touch(svc.links.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(50), async {
+            while svc.links.last_seen(&alice.id) == before {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("successful headers must be observed");
+
+        tokio::time::sleep_until(started + CALL_TIMEOUT - std::time::Duration::from_secs(1)).await;
+        let before_timeout = requests.load(Ordering::SeqCst);
+        // Cross the total timeout and the next regular sweep, allowing a
+        // sweep at the timeout boundary to run before reservation cleanup.
+        tokio::time::sleep(PRESENCE_EVERY + std::time::Duration::from_secs(3)).await;
+        let after_timeout = requests.load(Ordering::SeqCst);
+        let reachable_after_timeout = svc.links.reachable(&alice.id);
+        if after_timeout < 2 {
+            presence.abort();
+            server.abort();
+            failed_endpoint.abort();
+        }
+        assert_eq!(
+            before_timeout, 1,
+            "stalled bodies must remain single flight"
+        );
+        assert!(
+            after_timeout >= 2,
+            "successful headers must permit a new check by the first sweep after timeout; got {after_timeout} requests"
+        );
+        assert!(
+            reachable_after_timeout,
+            "an answering peer must remain reachable"
+        );
+
+        // A second timeout must not escalate to exponential unavailability
+        // backoff either. This spans two full reachability windows.
+        tokio::time::sleep(CALL_TIMEOUT + PRESENCE_EVERY + std::time::Duration::from_secs(2)).await;
+        let after_second_timeout = requests.load(Ordering::SeqCst);
+        let still_reachable = svc.links.reachable(&alice.id);
+        presence.abort();
+        server.abort();
+        failed_endpoint.abort();
+        assert!(
+            after_second_timeout >= 3,
+            "body stalls must not escalate backoff"
+        );
+        assert!(
+            still_reachable,
+            "repeated successful headers must keep the peer reachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_marks_seen_before_response_body_completes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut svc = service();
+        svc.bases = vec![format!("http://{}", listener.local_addr().unwrap())];
+        let _bob = linked_at(&svc, &home()).await;
+        let alice = svc.links.all().pop().unwrap();
+        let before = svc.links.last_seen(&alice.id);
+        let headers_sent = Arc::new(tokio::sync::Notify::new());
+        let sent = headers_sent.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let unblock = release.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+                .await
+                .unwrap();
+            sent.notify_one();
+            unblock.notified().await;
+            socket.write_all(b"{}").await.unwrap();
+        });
+        let presence = tokio::spawn(keep_in_touch(svc.links.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), headers_sent.notified())
+            .await
+            .unwrap();
+        let marked = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while svc.links.last_seen(&alice.id) == before {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        release.notify_one();
+        presence.abort();
+        server.await.unwrap();
+        assert!(
+            marked.is_ok(),
+            "successful headers must mark presence without waiting for the body"
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_completion_cannot_replace_a_changed_offer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut svc = service();
+        svc.bases = vec![format!("http://{}", listener.local_addr().unwrap())];
+        let bob = linked_at(&svc, &home()).await;
+        let alice = svc.links.all().pop().unwrap();
+        let before = svc.links.last_seen(&alice.id);
+        let old = serde_json::to_vec(&alice.peer_offer.clone().unwrap()).unwrap();
+        let unblock = release.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", old.len()).as_bytes(),
+                )
+                .await
+                .unwrap();
+            unblock.notified().await;
+            socket.write_all(&old).await.unwrap();
+        });
+        let links = svc.links.clone();
+        let checked = alice.clone();
+        let presence = tokio::spawn(async move { check_presence(&links, &checked).await });
+        // Headers have been processed, but the old offer body is still blocked.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while svc.links.last_seen(&alice.id) == before {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let fresh = super::super::link::sign_offer(&bob.keys(), &OfferContent::default(), None);
+        assert!(svc.links.update_offer(&alice.id, fresh.clone()));
+        release.notify_one();
+        // A joined exchange is an explicit completion barrier, not a sleep or
+        // an optional watcher timeout that could pass before the stale write.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), presence)
+            .await
+            .expect("old presence exchange must complete")
+            .unwrap();
+        server.await.unwrap();
+        let kept = svc.links.all().pop().unwrap().peer_offer.unwrap();
+        assert_eq!(
+            kept.id, fresh.id,
+            "an old presence response must not revert new endpoints"
+        );
+        assert!(
+            !result,
+            "stale completion must not count as current-generation success"
+        );
+    }
+
+    async fn linked_at(svc: &LinkService, home: &Shared) -> Link {
+        let offer = svc.invite(vec![home.clone()], 600);
+        let bob = Links::open(
+            &std::env::temp_dir().join(format!("myco-presence-bob-{}", super::super::id::token())),
+        );
+        let (request, joining) = Links::join(
+            &offer,
+            &offer.link[0],
+            vec![home.id],
+            &|pk| svc.offer(pk),
+            None,
+        )
+        .unwrap();
+        let (status, body) = send(
+            svc,
+            post_json(&format!("/nh/{}/setup", offer.pk), &request, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        bob.finish(joining, &serde_json::from_value(body).unwrap())
+            .unwrap()
     }
 
     #[tokio::test]

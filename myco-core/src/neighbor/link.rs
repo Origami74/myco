@@ -1095,6 +1095,38 @@ impl Links {
         })
     }
 
+    /// Apply a presence answer only while the offer used to dial is still
+    /// current. Keep the comparison and write under the same lock: an old
+    /// HTTP completion must not undo endpoints learned during the request.
+    pub(super) fn record_presence(&self, checked: &Link, offer: Option<Event>) -> bool {
+        self.change(|s| {
+            let Some(l) = s.links.iter_mut().find(|l| l.id == checked.id) else {
+                return false;
+            };
+            if l.neighborhoods.is_empty()
+                || l.peer_offer.as_ref().map(|e| e.id) != checked.peer_offer.as_ref().map(|e| e.id)
+            {
+                return false;
+            }
+            if let Some((event, name)) = offer.and_then(|event| {
+                let (_, name) = read_offer(&event, &l.peer)?;
+                Some((event, name))
+            }) {
+                if l.peer_offer
+                    .as_ref()
+                    .is_none_or(|old| event.created_at >= old.created_at)
+                {
+                    l.peer_offer = Some(event);
+                    if name.is_some() {
+                        l.name = name;
+                    }
+                }
+            }
+            self.mark_seen(&l.id);
+            true
+        })
+    }
+
     /// Store a newer offer from the peer, if it verifies.
     pub fn update_offer(&self, link_id: &str, event: Event) -> bool {
         self.change(|saved| {
