@@ -114,6 +114,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and Nearby beacon share a read-only snapshot instead of reopening and
   decoding the neighborhood store on every poll. Changes on disk are still
   picked up, and starting apps opens the writable store afresh.
+- **Standing update subscriptions no longer wake every 30 seconds when idle.**
+  Neighborhood changes reconcile them immediately, including turning update
+  receiving on; linked peers still reconnect and retry as before.
+
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

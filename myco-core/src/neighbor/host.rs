@@ -69,6 +69,8 @@ impl Asker for NoAsker {
 pub struct Neighbors {
     file: PathBuf,
     store: Mutex<Store>,
+    /// Every in-memory neighborhood mutation, even if it cannot be persisted.
+    pub(super) neighborhood_changes: tokio::sync::watch::Sender<()>,
     peers: Arc<dyn PeerDirectory>,
     asker: Arc<dyn Asker>,
     /// Neighborhood events and blobs, each in its scope.
@@ -125,6 +127,7 @@ impl Neighbors {
             file,
             writable,
             store: Mutex::new(s),
+            neighborhood_changes: tokio::sync::watch::channel(()).0,
             peers: seams.peers,
             asker: seams.asker,
             scoped: super::data::Scoped::open(data_dir, seams.scoped_stores, seams.scoped_blobs),
@@ -145,6 +148,10 @@ impl Neighbors {
     fn change<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
         let mut s = self.store.lock().unwrap();
         let out = f(&mut s);
+        // Publish under the store lock, before any persistence-only early
+        // return. A receiver that snapshots after subscribing cannot miss a
+        // change, including one made while it is reconciling.
+        self.neighborhood_changes.send_replace(());
         if !self.writable {
             tracing::warn!("neighborhoods.json was not set aside; not saving over it");
             return out;
@@ -743,6 +750,60 @@ mod tests {
         let nb = n.create(&app(napplet), new(name, false)).await.unwrap();
         asker.1.lock().unwrap().clear();
         nb
+    }
+
+    #[tokio::test]
+    async fn neighborhood_changes_survive_snapshots_bursts_and_failed_persistence() {
+        use super::super::extensions::NAPPLET_UPDATES;
+
+        let (mut n, _, _) = open(true);
+        let mut updates = n.neighborhood_changes.subscribe();
+        // A quarantined/read-only store still changes in memory. Its listeners
+        // must not depend on a successful write to neighborhoods.json.
+        n.writable = false;
+        let record = n.create_local("Club", false);
+        let _snapshot = n.records();
+        assert!(
+            updates.has_changed().unwrap(),
+            "snapshot must not consume changes"
+        );
+        updates.changed().await.unwrap();
+
+        // A burst may coalesce, but the final state and its version survive.
+        n.set_extension(record.id, NAPPLET_UPDATES, false, false);
+        n.set_extension(record.id, NAPPLET_UPDATES, false, true);
+        assert!(updates.has_changed().unwrap());
+        updates.changed().await.unwrap();
+        assert!(n
+            .records()
+            .into_iter()
+            .find(|r| r.id == record.id)
+            .expect("the mutated Club still exists")
+            .policy
+            .gets(NAPPLET_UPDATES));
+
+        // A write after a version was consumed and a snapshot taken must
+        // remain pending, even when a previous changed() wait was cancelled.
+        let _snapshot = n.records();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1), updates.changed(),)
+                .await
+                .is_err()
+        );
+        n.set_policy(record.id, 2, 2, false);
+        assert!(updates.has_changed().unwrap());
+        updates.changed().await.unwrap();
+        n.set_nearby(true);
+        assert!(updates.has_changed().unwrap());
+        updates.changed().await.unwrap();
+        n.adopt(&super::super::link::Shared {
+            id: NeighborhoodId::random(),
+            name: "Adopted".into(),
+        });
+        assert!(updates.has_changed().unwrap());
+        updates.changed().await.unwrap();
+        assert!(n.forget(record.id));
+        assert!(updates.has_changed().unwrap());
     }
 
     #[tokio::test]

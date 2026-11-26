@@ -64,6 +64,14 @@ that starts, comes back in reach or reconnects answers with what it holds,
 then sends what it shares later. An update shared while nobody was around
 arrives at the next meeting.
 
+Standing subscriptions reconcile once at startup, then on neighborhood or
+link changes, rather than waking on a timer. Every in-memory neighborhood
+mutation signals a versioned watch before persistence, including when the
+store cannot be saved. The receiver subscribes before its first snapshot
+and consumes each version before reconciling, so a change during a pass
+remains pending for the next. Per-link follows still handle reachability,
+reconnection and retry themselves; their retry behavior is unchanged.
+
 Every update manifest that lands in the neighborhood from a peer, however it
 came (pushed, followed, or pulled for a napplet's own subscription), and
 every one a peer in reach sends again, goes to one hand-off. It is kept and

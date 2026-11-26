@@ -466,11 +466,19 @@ async fn sharing_and_getting_are_each_sides_own_choice() {
         .neighbors
         .share_update(NAPPLET_UPDATES, taken.clone(), &[])
         .await;
-    let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-        .await
-        .expect("Bob was told")
-        .unwrap();
-    assert_eq!(got, taken.id);
+    // Re-enabling Get may replay the ignored backlog before the fresh update.
+    // Both are now eligible, but the fresh update must still be delivered.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let got = rx.recv().await.expect("update receiver stays alive");
+            assert!(got == ignored.id || got == taken.id, "unexpected update");
+            if got == taken.id {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Bob was told about the fresh update");
 }
 
 async fn arrived_event(n: &Neighbors, id: super::id::NeighborhoodId, event: &nostr::Event) -> bool {
@@ -684,6 +692,50 @@ async fn a_napplet_held_but_never_pushed_is_exposed_where_updates_are_sent() {
         .iter()
         .any(|e| e.id == held.manifest.id));
     assert_eq!(alice.neighbors.link_blob(id, &sha).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enabling_update_get_pulls_backlog_without_waiting_for_a_timer() {
+    use super::extensions::{MYCO_RELEASE, NAPPLET_UPDATES, NSITE_UPDATES};
+
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    for extension in [NAPPLET_UPDATES, NSITE_UPDATES, MYCO_RELEASE] {
+        bob.neighbors.set_extension(id, extension, false, false);
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut receiver = Box::pin(bob.neighbors.update_receiver_for_test(Arc::new(
+        move |_, _, event| {
+            let _ = tx.send(event.id);
+        },
+    )));
+    // Polling the actual future to Pending runs its synchronous initial
+    // reconciliation with every Get switch off. The second poll also settles
+    // the original implementation's immediate interval tick, so this remains
+    // a meaningful regression test against that implementation.
+    assert!(futures_util::poll!(receiver.as_mut()).is_pending());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(futures_util::poll!(receiver.as_mut()).is_pending());
+    let _receiver = super::data::AbortOnDrop(tokio::spawn(receiver));
+
+    let event = EventBuilder::new(Kind::from(myco_napplet_runtime::KIND_NAMED), "")
+        .tags([nostr::Tag::identifier("standing-update")])
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+    // Keep only on Alice: no publish, no link change, no live push to Bob.
+    alice
+        .neighbors
+        .scoped
+        .add(id, event.clone(), super::data::Provenance::mine(1), None)
+        .await
+        .unwrap();
+    bob.neighbors
+        .set_extension(id, NAPPLET_UPDATES, false, true);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), rx.recv()).await,
+        Ok(Some(event.id)),
+        "a Get-policy change must open its standing follow immediately"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
