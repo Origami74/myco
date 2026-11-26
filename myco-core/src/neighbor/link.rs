@@ -632,6 +632,8 @@ pub struct Links {
     /// Derived only from saved links. Lock saved before this cache; invalidate
     /// under that same lock so readers cannot publish a stale projection.
     peer_names: Mutex<Option<std::collections::HashMap<String, String>>>,
+    /// Pending durable changes; accessed only while `saved` is locked.
+    persistence_dirty: Mutex<bool>,
     /// When each link last answered or called, this run only.
     seen: Mutex<BTreeMap<String, std::time::Instant>>,
     /// When each ephemeral link's device was last directly in reach, and
@@ -727,6 +729,7 @@ impl Links {
             file,
             saved: Mutex::new(saved),
             peer_names: Mutex::default(),
+            persistence_dirty: Mutex::new(false),
             seen: Mutex::default(),
             direct: Mutex::default(),
             changes: tokio::sync::watch::channel(0).0,
@@ -766,10 +769,11 @@ impl Links {
         event
     }
 
-    /// Run `f` on the links, then save and tell watchers, but only if it
-    /// changed anything: a refused setup or an unchanged offer costs no
-    /// fsync and wakes no link socket (a stranger can send 50 refused
-    /// setups a second).
+    /// Run `f` on the links and tell watchers if anything changed. Save only
+    /// when durable links or invites changed: ephemeral-only changes still
+    /// wake link sockets, but cost no serialization or fsync unless retrying
+    /// a failed durable write. A refused setup
+    /// or an unchanged offer does neither.
     fn change<T>(&self, f: impl FnOnce(&mut Saved) -> T) -> T {
         let mut saved = self.saved.lock().unwrap();
         let before = saved.clone();
@@ -780,17 +784,24 @@ impl Links {
         // Every saved mutation goes through here, including ephemeral links.
         // Invalidate even if persisting fails: the in-memory links changed.
         *self.peer_names.lock().unwrap() = None;
-        let persisted = Persisted {
-            links: saved
-                .links
-                .iter()
-                .filter(|l| l.ephemeral.is_none())
-                .collect(),
-            invites: &saved.invites,
-        };
-        if let Err(e) = write_atomically(&self.file, &persisted) {
-            tracing::warn!(error = %e, "could not save links");
+        fn durable_links(saved: &Saved) -> impl Iterator<Item = &Link> {
+            saved.links.iter().filter(|l| l.ephemeral.is_none())
         }
+        let mut dirty = self.persistence_dirty.lock().unwrap();
+        *dirty |=
+            saved.invites != before.invites || !durable_links(&saved).eq(durable_links(&before));
+        if *dirty {
+            let persisted = Persisted {
+                links: durable_links(&saved).collect(),
+                invites: &saved.invites,
+            };
+            if let Err(e) = write_atomically(&self.file, &persisted) {
+                tracing::warn!(error = %e, "could not save links");
+            } else {
+                *dirty = false;
+            }
+        }
+        drop(dirty);
         drop(saved);
         self.changed();
         out
@@ -1668,6 +1679,183 @@ mod tests {
     }
 
     #[test]
+    fn ephemeral_mutations_notify_without_rewriting_durable_state() {
+        let d = dir();
+        let links = Links::open(&d);
+        let invite = links.invite(vec![], vec![], INVITE_TTL_SECS);
+        let file = d.join(FILE);
+        // A fixed timestamp detects atomic replacement without sleeping or
+        // depending on the filesystem's timestamp resolution.
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        let mut watch = links.watch();
+        let mut check = || {
+            assert!(watch.has_changed().unwrap(), "watcher notified");
+            watch.borrow_and_update();
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().modified().unwrap(),
+                written,
+                "ephemeral mutation must not rewrite links.json"
+            );
+            assert!(!file.with_extension("json.tmp").exists());
+        };
+        let peer = Keys::generate();
+        let link = links
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&peer, &offer_content(), None),
+                BTreeSet::new(),
+                "nearby-device",
+            )
+            .unwrap();
+        check();
+        let n = NeighborhoodId::random();
+        links.set_neighborhoods(&link.id, &[n], &[]).unwrap();
+        check();
+        assert!(links.update_offer(
+            &link.id,
+            sign_offer(&peer, &OfferContent::default(), Some("Nearby"))
+        ));
+        check();
+        assert!(links.end(&link.id));
+        check();
+        let reopened = Links::open(&d);
+        assert!(reopened.all().is_empty());
+        assert!(reopened.revoke(&invite.pk), "durable invite preserved");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_only_store_never_creates_a_file() {
+        let d = dir();
+        let links = Links::open(&d);
+        let mut watch = links.watch();
+        let link = links
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&Keys::generate(), &offer_content(), None),
+                BTreeSet::new(),
+                "nearby-device",
+            )
+            .unwrap();
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(!d.join(FILE).exists());
+        assert!(links.end(&link.id));
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(!links.end(&link.id));
+        assert!(!watch.has_changed().unwrap(), "no-op stays silent");
+        assert!(!d.join(FILE).exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn durable_mutations_persist_with_ephemeral_links_present() {
+        let (links, _, durable, _) = setup();
+        let d = links.file.parent().unwrap();
+        let ephemeral = links
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&Keys::generate(), &offer_content(), None),
+                BTreeSet::new(),
+                "nearby-device",
+            )
+            .unwrap();
+        let mut watch = links.watch();
+        let n = NeighborhoodId::random();
+        links.set_neighborhoods(&durable.id, &[n], &[]).unwrap();
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        let reopened = Links::open(d);
+        assert_eq!(reopened.all().len(), 1);
+        assert!(reopened.carries(&durable.id, n));
+        assert!(reopened.ephemeral().is_empty());
+
+        let invite = links.invite(vec![], vec![], INVITE_TTL_SECS);
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(Links::open(d)
+            .saved
+            .lock()
+            .unwrap()
+            .invites
+            .contains_key(&invite.pk));
+        assert!(links.revoke(&invite.pk));
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(Links::open(d).saved.lock().unwrap().invites.is_empty());
+
+        assert!(links.end(&durable.id));
+        assert!(watch.has_changed().unwrap());
+        assert!(Links::open(d).all().is_empty());
+        assert_eq!(links.all(), vec![ephemeral]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_mutations_retry_a_failed_durable_removal() {
+        let (links, _, durable, _) = setup();
+        let d = links.file.parent().unwrap();
+        let tmp = links.file.with_extension("json.tmp");
+        // A directory at the temporary-file path fails writes deterministically,
+        // including when tests run as a user that can bypass file permissions.
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(links.end(&durable.id));
+        assert!(links.all().is_empty());
+        assert_eq!(Links::open(d).all(), vec![durable.clone()]);
+
+        let ephemeral = links
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&Keys::generate(), &offer_content(), None),
+                BTreeSet::new(),
+                "nearby-device",
+            )
+            .unwrap();
+        assert_eq!(Links::open(d).all(), vec![durable]);
+        std::fs::remove_dir(&tmp).unwrap();
+
+        let n = NeighborhoodId::random();
+        links.set_neighborhoods(&ephemeral.id, &[n], &[]).unwrap();
+        assert!(
+            Links::open(d).all().is_empty(),
+            "ephemeral-only mutation must retry the pending durable removal"
+        );
+        assert!(links.carries(&ephemeral.id, n));
+
+        // Once the retry succeeds, ephemeral-only changes stop writing again.
+        std::fs::write(&tmp, b"no write expected").unwrap();
+        assert!(links.end(&ephemeral.id));
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"no write expected");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn changing_link_durability_updates_the_file() {
+        let (links, _, link, _) = setup();
+        let d = links.file.parent().unwrap();
+        let mut watch = links.watch();
+        links.change(|saved| {
+            saved.links[0].ephemeral = Some(Ephemeral {
+                device: "nearby-device".into(),
+            });
+        });
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(Links::open(d).all().is_empty());
+        links.change(|saved| saved.links[0].ephemeral = None);
+        assert!(watch.has_changed().unwrap());
+        assert_eq!(Links::open(d).all(), vec![link]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn hmac_matches_rfc_4231() {
         assert_eq!(
             hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
@@ -2317,6 +2505,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(links.ephemeral().len(), 1, "kept in memory");
+        // A durable mutation writes the file, without leaking the ephemeral
+        // link already in memory. Ephemeral-only mutations need no file.
+        links.invite(vec![], vec![], INVITE_TTL_SECS);
         let on_disk = std::fs::read_to_string(d.join(FILE)).unwrap();
         assert!(!on_disk.contains(&mine.secret_key().to_secret_hex()));
         assert!(!on_disk.contains(&link.id));
