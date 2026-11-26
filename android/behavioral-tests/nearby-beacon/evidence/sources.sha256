@@ -1,0 +1,6 @@
+1ae12a971ddac67fb7478dbb9eb408ee788a064498dd259804e92103f69e5f33  android/app/src/main/java/app/myco/core/NearbyBeacon.kt
+5cd7e7b5e465568c3e2921a4927bbf2f4b1f95c68ff4ca4f968eab6c2ba839c8  android/app/src/main/java/app/myco/ble/BleRadio.kt
+5b7dd43ba6da39f48f436bf8e97dcc71fc5fff7c298f10a7f91a1eff0463114c  android/behavioral-tests/nearby-beacon/NearbyBeaconTest.kt
+672b2908e36cc8a58576eaa457e28bca2f01cedd60de1771da827cfc6a589b8a  android/behavioral-tests/nearby-beacon/doubles/AppCoreClient.kt
+47e1ddb673433e025ef8e1a6c1ed895462898d4a7ce943471116921d2d5a2b4f  android/behavioral-tests/nearby-beacon/doubles/Core.kt
+0ff96198562bd109ddc898e5b344fcb98db60c6c9655fc07db4094d21feea42c  android/behavioral-tests/nearby-beacon/run.py

@@ -1,0 +1,8 @@
++ /nix/store/ij5q131fzyqw8wh76y9nrj5jl45zviqw-openjdk-21.0.12+8/bin/java -Xmx512m -cp <classpath> org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath <classpath> -d /tmp/myco-ble-test-9u82p2gp/classes /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/app/src/main/java/app/myco/core/NearbyBeacon.kt /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/app/src/main/java/app/myco/ble/BleRadio.kt /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/behavioral-tests/nearby-beacon/NearbyBeaconTest.kt /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/behavioral-tests/nearby-beacon/doubles/AppCoreClient.kt /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/behavioral-tests/nearby-beacon/doubles/Core.kt
++ /nix/store/ij5q131fzyqw8wh76y9nrj5jl45zviqw-openjdk-21.0.12+8/bin/java -Xmx512m -Drobolectric.offline=true -Drobolectric.dependency.dir=/tmp/myco-ble-test-9u82p2gp/android-deps -cp <classpath> org.junit.runner.JUnitCore app.myco.ble.NearbyBeaconTest
+JUnit version 4.13.2
+............
+Time: 3.475
+
+OK (12 tests)
+

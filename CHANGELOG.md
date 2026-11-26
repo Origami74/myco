@@ -241,6 +241,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   may delay reaching the gate or resuming after restoration. Online lanes
   still reevaluate temporary internet breakers as before.
 
+- **Nearby stops polling while the Bluetooth radio is stopped.** Starting or
+  replacing the radio refreshes its nearby secret immediately; stopping it
+  cancels polling, including when a secret read is already in progress.
 - **AppStore's Install on an app you already have shows its sheet with
   Open.** `intent.launch` opened an installed app directly, which did
   nothing visible when that app was already open (or was AppStore itself),

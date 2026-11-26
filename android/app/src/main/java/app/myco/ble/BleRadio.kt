@@ -272,6 +272,7 @@ class BleRadio(context: Context) {
         // the app needs a handle on it to push the display name in without
         // threading a reference through the service's start intents.
         instance = this
+        onRunningChanged?.invoke()
     }
 
     fun bindBridge(handle: Long) {
@@ -841,7 +842,10 @@ class BleRadio(context: Context) {
     /** Tear everything down (called when the service stops). */
     fun shutdown() {
         stopped = true
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            onRunningChanged?.invoke()
+        }
         // The radio is being destroyed — on a mesh toggle a fresh one is built
         // in its place, and it must start with no verdict against it. This is
         // the one thing other than a real advert that clears the latch, and it
@@ -1145,6 +1149,11 @@ class BleRadio(context: Context) {
         /** Whether a radio is running now. */
         val running: Boolean
             get() = instance?.stopped == false
+
+        /** Process-wide beacon wake-up. May run on any thread; read [running]
+         *  when handling it rather than retaining a possibly stale transition. */
+        @Volatile
+        var onRunningChanged: (() -> Unit)? = null
 
         @Volatile
         private var nearbySecretField: ByteArray? = null
