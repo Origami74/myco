@@ -189,6 +189,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was blocked by a request to its old one. The discovery session a peer was
   found on now restarts a minute after giving up on it, once no other data
   path rides on it, and the stale request is dropped.
+- Outbox internet relay lanes that reach the policy gate while **offline
+  only** is enabled park without periodic retry wakes. Turning it off wakes
+  lanes already parked at that gate; pre-existing transport/backoff sleeps
+  may delay reaching the gate or resuming after restoration. Online lanes
+  still reevaluate temporary internet breakers as before.
+
 - **AppStore's Install on an app you already have shows its sheet with
   Open.** `intent.launch` opened an installed app directly, which did
   nothing visible when that app was already open (or was AppStore itself),

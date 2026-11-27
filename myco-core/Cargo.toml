@@ -70,6 +70,8 @@ jpeg-encoder = "0.7"
 fips-multipath = []
 
 [dev-dependencies]
+# Deterministic clock bounds around actual outbox retry-loop policy pulses.
+tokio = { workspace = true, features = ["test-util"] }
 # Drive the axum routers directly in tests, so a handler can be exercised with a
 # synthetic peer address (a real socket can only ever be loopback here).
 tower = { version = "0.5", features = ["util"] }

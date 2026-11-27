@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr::{Event, Filter, Keys, Kind, PublicKey};
@@ -410,7 +409,7 @@ pub struct Content {
     /// "Mesh-only": when true, nothing is fetched over the internet — apps and
     /// their files come only from this device and its neighborhoods. Lets you
     /// verify the mesh path even when this device has internet (e.g. a hotspot).
-    offline_only: AtomicBool,
+    offline_only: tokio::sync::watch::Sender<bool>,
     /// When the internet last looked down from here, as a moment until which
     /// napplet-driven internet lanes are skipped. See [`Content::internet_looks_down`].
     internet_down_until: Mutex<Option<std::time::Instant>>,
@@ -761,7 +760,7 @@ impl Content {
             cache_blobs,
             blob_cache,
             source: Mutex::new(None),
-            offline_only: AtomicBool::new(false),
+            offline_only: tokio::sync::watch::channel(false).0,
             internet_down_until: Mutex::new(None),
             library: Mutex::new(library),
             library_path,
@@ -793,11 +792,23 @@ impl Content {
 
     /// Toggle "mesh-only": when on, the IP online fallback is never used.
     pub fn set_offline_only(&self, v: bool) {
-        self.offline_only.store(v, Ordering::Relaxed);
+        self.offline_only.send_if_modified(|current| {
+            if *current == v {
+                return false;
+            }
+            *current = v;
+            true
+        });
     }
 
     pub fn is_offline_only(&self) -> bool {
-        self.offline_only.load(Ordering::Relaxed)
+        *self.offline_only.borrow()
+    }
+
+    /// Subscribe before checking the initial value so a concurrent toggle
+    /// cannot fall between the check and registering for changes.
+    pub(crate) fn offline_only_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.offline_only.subscribe()
     }
 
     /// Whether a napplet's internet lane should be skipped right now: the

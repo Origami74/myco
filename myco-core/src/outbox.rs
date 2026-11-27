@@ -1016,8 +1016,14 @@ fn all_streams() -> Arc<tokio::sync::Semaphore> {
 /// Events a relay stream may have in hand before it waits for the store.
 const STREAM_QUEUE: usize = 256;
 
-/// How often an open stream checks whether "offline only" was switched on.
-const OFFLINE_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// Policy cancellation is not a failed relay connection. EOSE remains
+/// independent: a canceled stream may already have caught up its cursor.
+#[derive(Debug, PartialEq, Eq)]
+struct InternetStreamEnd {
+    saw_eose: bool,
+    policy_changed: bool,
+    connection_duration: Duration,
+}
 
 /// Whether `events` are the whole answer to `filters` as far as a count can
 /// tell: every filter with a `limit` has that many matches, and every filter
@@ -1404,8 +1410,16 @@ impl OutboxService {
     async fn stream_lane(self: Arc<Self>, lane: RelayLane, filters: Vec<Filter>) {
         let mut backoff = STREAM_BACKOFF_FIRST;
         let mut since: Option<nostr::Timestamp> = None;
+        let mut policy = self.content.offline_only_changes();
         loop {
-            let opened = tokio::time::Instant::now();
+            if matches!(&lane, RelayLane::Internet { .. }) {
+                // Explicit policy has a wake source; a breaker does not. Park
+                // without a timer offline, but retain timed reevaluation below
+                // when online so expiry and shared relay health can reopen it.
+                if policy.wait_for(|offline| !*offline).await.is_err() {
+                    return;
+                }
+            }
             let asked = filters_since(&filters, since);
             // `since` moves only once everything stored up to now has been
             // heard — EOSE on a stream. A
@@ -1413,15 +1427,31 @@ impl OutboxService {
             // where it was, so nothing stored meanwhile is skipped.
             let heard_all_from =
                 nostr::Timestamp::now() - Duration::from_secs(RECONNECT_OVERLAP_SECS);
-            match &lane {
+            let connection_duration = match &lane {
                 RelayLane::Internet { url } if self.allowed(&lane) => {
                     // `since` moves only once a connection saw EOSE; a
                     // connection that ended sooner falls through to the
                     // backoff below.
-                    let saw_eose = self.stream_internet(url, &asked).await;
-                    if saw_eose {
+                    let ended = self.stream_internet(url, &asked).await;
+                    if ended.saw_eose {
                         since = Some(heard_all_from);
                     }
+                    if ended.policy_changed {
+                        // A user policy change must not penalize this relay.
+                        // Preserve short-lived transport history, but keep
+                        // the normal reset after a healthy connection.
+                        if ended.connection_duration >= STREAM_HEALTHY_AFTER {
+                            backoff = STREAM_BACKOFF_FIRST;
+                        }
+                        if !self.content.is_offline_only() {
+                            tokio::time::sleep(
+                                STREAM_BACKOFF_FIRST + jitter(STREAM_BACKOFF_FIRST / 2),
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                    ended.connection_duration
                 }
                 // Not allowed right now (offline only, the internet breaker):
                 // wait and look again, without counting it against the relay
@@ -1430,8 +1460,8 @@ impl OutboxService {
                     tokio::time::sleep(STREAM_BACKOFF_FIRST + jitter(STREAM_BACKOFF_FIRST)).await;
                     continue;
                 }
-            }
-            backoff = if opened.elapsed() >= STREAM_HEALTHY_AFTER {
+            };
+            backoff = if connection_duration >= STREAM_HEALTHY_AFTER {
                 STREAM_BACKOFF_FIRST
             } else {
                 (backoff * 2).min(STREAM_BACKOFF_MAX)
@@ -1443,19 +1473,49 @@ impl OutboxService {
     /// One connection's life on an internet lane: its events go into the
     /// local relay as they come — the ones the filters asked for; anything
     /// else a relay sends is dropped here. Ends early when "offline only" is
-    /// switched on. Returns whether the relay got as far as EOSE.
-    async fn stream_internet(&self, url: &str, filters: &[Filter]) -> bool {
-        if crate::relay_health::is_skipped(url) || !self.may_dial(url).await {
-            return false;
+    /// switched on. Reports EOSE independently of policy cancellation.
+    async fn stream_internet(&self, url: &str, filters: &[Filter]) -> InternetStreamEnd {
+        let opened = tokio::time::Instant::now();
+        let mut policy = self.content.offline_only_changes();
+        if *policy.borrow() {
+            return InternetStreamEnd {
+                saw_eose: false,
+                policy_changed: true,
+                connection_duration: Duration::ZERO,
+            };
         }
-        let values: Vec<serde_json::Value> = filters
-            .iter()
-            .filter_map(|f| serde_json::to_value(f).ok())
-            .collect();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(STREAM_QUEUE);
         let saw_eose = std::sync::atomic::AtomicBool::new(false);
-        let stream = crate::ip_source::stream_relay_filters(url, values, tx, &saw_eose);
-        let _open = OpenStream::new(self.open_streams.clone(), url);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(STREAM_QUEUE);
+        let observed_eose = &saw_eose;
+        let connection = async move {
+            if crate::relay_health::is_skipped(url) || !self.may_dial(url).await {
+                return;
+            }
+            let values: Vec<serde_json::Value> = filters
+                .iter()
+                .filter_map(|f| serde_json::to_value(f).ok())
+                .collect();
+            let _open = OpenStream::new(self.open_streams.clone(), url);
+            let ended =
+                crate::ip_source::stream_relay_filters(url, values, tx, observed_eose).await;
+            tracing::debug!(url, ended = ?ended.err(), "outbox stream closed");
+        };
+        let producer = async {
+            let policy_changed = tokio::select! {
+                biased;
+                // Only real value changes are published. Starting online, ANY
+                // change means mesh-only was enabled, even if disabled again
+                // before this task ran. This also covers DNS/dial/handshake.
+                _ = policy.changed() => {
+                    tracing::debug!(url, "outbox stream closed: offline only");
+                    true
+                }
+                () = connection => false,
+            };
+            // Local delivery may remain blocked after the connection ends;
+            // that drain time must not count as a healthy transport interval.
+            (policy_changed, opened.elapsed())
+        };
         let deliver = async {
             let mut fresh = 0usize;
             while let Some(event) = rx.recv().await {
@@ -1465,23 +1525,18 @@ impl OutboxService {
             }
             fresh
         };
-        let offline_only = async {
-            loop {
-                tokio::time::sleep(OFFLINE_CHECK_EVERY).await;
-                if self.content.is_offline_only() {
-                    return;
-                }
-            }
-        };
-        tokio::select! {
-            (ended, fresh) = futures_util::future::join(stream, deliver) => {
-                tracing::debug!(url, fresh, ended = ?ended.err(), "outbox stream closed");
-            }
-            () = offline_only => {
-                tracing::debug!(url, "outbox stream closed: offline only");
-            }
+        // Stop network work promptly, but finish the in-progress store and
+        // drain accepted events before reporting EOSE to the reconnect cursor.
+        // Dropping delivery here also poisons RelayHub's first-sighting dedupe:
+        // an interrupted publish has been marked seen but never broadcast.
+        let ((policy_changed, connection_duration), fresh) =
+            futures_util::future::join(producer, deliver).await;
+        tracing::debug!(url, fresh, "outbox stream delivery finished");
+        InternetStreamEnd {
+            saw_eose: saw_eose.load(std::sync::atomic::Ordering::SeqCst),
+            policy_changed,
+            connection_duration,
         }
-        saw_eose.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -3442,6 +3497,863 @@ mod tests {
         drop(session);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(svc.work.lock().unwrap().is_empty());
+    }
+
+    /// Even a mesh-only pulse between client polls cancels the old
+    /// subscription; returning online must not revive that subscription.
+    #[tokio::test]
+    async fn internet_stream_retains_a_rapid_offline_transition() {
+        use futures_util::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let content = scratch_content("stream-policy-pulse");
+        let svc = OutboxService::new(content.relay(), Arc::new(Mutex::new(None)), content.clone())
+            .allowing_private_dials();
+        let filters = [Filter::new().kind(Kind::TextNote)];
+        let stream = svc.stream_internet(&url, &filters);
+        tokio::pin!(stream);
+        let connected = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let req = socket.next().await.unwrap().unwrap();
+            assert!(req.to_text().unwrap().contains("REQ"));
+            socket
+        };
+        // No timing sleep: receiving REQ proves the actual stream is open.
+        let _socket = tokio::select! {
+            socket = tokio::time::timeout(Duration::from_secs(2), connected) => socket.unwrap(),
+            _ = &mut stream => panic!("stream ended before sending REQ"),
+        };
+        // Neither the stream nor a helper task can run between these writes.
+        content.set_offline_only(true);
+        content.set_offline_only(false);
+        let ended = tokio::time::timeout(Duration::from_millis(100), &mut stream).await;
+        assert!(
+            ended.is_ok(),
+            "the open stream lost the mesh-only transition"
+        );
+        let ended = ended.unwrap();
+        assert!(!ended.saw_eose, "the relay never sent EOSE");
+        assert!(ended.policy_changed);
+        assert!(svc.open_streams.lock().unwrap().is_empty());
+    }
+
+    /// Exercise the real lane retry loop and shared pool, not a second
+    /// manually created stream or an assumed second TCP connection.
+    #[tokio::test]
+    async fn internet_policy_pulse_resubscribes_and_delivers_an_event() {
+        use futures_util::{SinkExt, StreamExt};
+        use myco_napplet_runtime::seams::ScopeOwner;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (svc, _store, hub) = streaming_service("pulse-resubscribe", Vec::new());
+        let mut live = hub.live_events();
+        let session = ScopeOwner::new();
+        svc.pull_into_local(
+            &[RelayLane::Internet { url }],
+            &[Filter::new().kind(Kind::TextNote)],
+            &session.scope(),
+        )
+        .await
+        .unwrap();
+        let exercise = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let first: serde_json::Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(first[0], "REQ");
+            let old_id = first[1].clone();
+            // Current-thread runtime: no client task runs between these writes.
+            svc.content.set_offline_only(true);
+            svc.content.set_offline_only(false);
+            let mut saw_close = false;
+            let new_id = loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                if !frame.is_text() {
+                    continue;
+                }
+                let message: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                match message[0].as_str() {
+                    Some("CLOSE") if message[1] == old_id => saw_close = true,
+                    Some("REQ") => break message[1].clone(),
+                    _ => {}
+                }
+            };
+            assert!(saw_close, "old subscription was not closed before retry");
+            assert_ne!(old_id, new_id, "the retry reused the canceled subscription");
+            let event = note("delivered after a rapid mesh-only pulse");
+            socket
+                .send(Message::text(
+                    serde_json::json!(["EVENT", new_id, event]).to_string(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(Message::text(
+                    serde_json::json!(["EOSE", new_id]).to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(live.recv().await.unwrap().id, event.id);
+            eprintln!("PULSE_LIVENESS established: old REQ -> CLOSE -> new REQ -> verified live event {} on the same pooled socket", event.id);
+        };
+        tokio::time::timeout(Duration::from_secs(5), exercise)
+            .await
+            .expect("policy pulse did not reconnect and deliver an event");
+        drop(session);
+    }
+
+    /// Characterize policy cancellation through the actual retry loop. Clock
+    /// steps bracket every possible jitter value; no seeded/mock retry loop.
+    #[tokio::test]
+    async fn internet_policy_pulses_do_not_accumulate_recovery_backoff() {
+        use futures_util::{FutureExt, SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (svc, _store, hub) = streaming_service("pulse-backoff-bounds", Vec::new());
+        let svc = Arc::new(svc);
+        let mut live = hub.live_events();
+        let lane = svc.clone().stream_lane(
+            RelayLane::Internet { url },
+            vec![Filter::new().kind(Kind::TextNote)],
+        );
+        tokio::pin!(lane);
+        let establish = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        };
+        let mut socket = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(3), establish) => result.unwrap(),
+            _ = &mut lane => panic!("lane exited during initial connection"),
+        };
+        let mut previous_id = serde_json::Value::Null;
+        for round in 0..=4 {
+            // Run I/O with the clock live, so the runtime's automatic paused
+            // time advancement cannot jump unrelated pool timers/health age.
+            let receive_req = async {
+                let mut saw_close = round == 0;
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    if !frame.is_text() {
+                        continue;
+                    }
+                    let msg: serde_json::Value =
+                        serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    if msg[0] == "CLOSE" && msg[1] == previous_id {
+                        saw_close = true;
+                    }
+                    if msg[0] == "REQ" {
+                        assert!(saw_close, "retry REQ preceded cancellation CLOSE");
+                        assert_ne!(msg[1], previous_id);
+                        break msg[1].clone();
+                    }
+                }
+            };
+            previous_id = tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(3), receive_req) => result.unwrap(),
+                _ = &mut lane => panic!("lane exited awaiting REQ"),
+            };
+            if round == 4 {
+                break;
+            }
+            tokio::time::pause();
+            svc.content.set_offline_only(true);
+            svc.content.set_offline_only(false);
+            assert!((&mut lane).now_or_never().is_none());
+            assert!(svc.open_streams.lock().unwrap().is_empty());
+
+            let minimum = STREAM_BACKOFF_FIRST;
+            let maximum = minimum + minimum / 2;
+            // Restoration is already true. A further rapid policy pulse
+            // during the sleep must not be mistaken for an active-stream
+            // pulse, and exposes whether restoration interrupts the sleep.
+            svc.content.set_offline_only(true);
+            svc.content.set_offline_only(false);
+            assert!((&mut lane).now_or_never().is_none());
+            assert!(svc.open_streams.lock().unwrap().is_empty());
+            let before = minimum - Duration::from_millis(1);
+            tokio::time::advance(before).await;
+            assert!((&mut lane).now_or_never().is_none());
+            assert!(
+                svc.open_streams.lock().unwrap().is_empty(),
+                "retry happened before exponential backoff lower bound"
+            );
+            tokio::time::advance(maximum - before + Duration::from_millis(2)).await;
+            assert!((&mut lane).now_or_never().is_none());
+            assert!(
+                !svc.open_streams.lock().unwrap().is_empty(),
+                "retry did not start by jitter upper bound"
+            );
+            eprintln!(
+                "PULSE_BACKOFF round={} online=true extra_sleep_pulse=true no_retry_at={}ms retry_by={}ms jitter_range={}..={}ms",
+                round + 1,
+                before.as_millis(),
+                (maximum + Duration::from_millis(2)).as_millis(),
+                minimum.as_millis(),
+                maximum.as_millis()
+            );
+            tokio::time::resume();
+        }
+        let event = note("actual-loop delivery after four policy cancellation backoffs");
+        socket
+            .send(Message::text(
+                serde_json::json!(["EVENT", previous_id, event]).to_string(),
+            ))
+            .await
+            .unwrap();
+        let deliver = async { assert_eq!(live.recv().await.unwrap().id, event.id) };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(3), deliver) => result.unwrap(),
+            _ = &mut lane => panic!("lane exited before recovered event delivery"),
+        }
+        eprintln!("PULSE_BACKOFF recovered: fifth real REQ on same pooled socket -> verified live event {}", event.id);
+    }
+
+    /// Ordinary relay CLOSED responses still grow transport backoff; a
+    /// policy cancellation between them must neither grow nor erase it.
+    #[tokio::test]
+    async fn internet_transport_backoff_survives_a_policy_pulse() {
+        use futures_util::{FutureExt, SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (svc, _store, _hub) = streaming_service("transport-policy-backoff", Vec::new());
+        let svc = Arc::new(svc);
+        let lane = svc.clone().stream_lane(
+            RelayLane::Internet { url },
+            vec![Filter::new().kind(Kind::TextNote)],
+        );
+        tokio::pin!(lane);
+        let establish = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        };
+        let mut socket = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(3), establish) => result.unwrap(),
+            _ = &mut lane => panic!("lane exited during connection"),
+        };
+        // A short policy pulse preserves prior transport failures; a policy
+        // cancellation after a healthy stream still resets that history.
+        for (round, factor) in [2, 1, 4, 1, 2].into_iter().enumerate() {
+            let receive_req = async {
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    if frame.is_text() {
+                        let msg: serde_json::Value =
+                            serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                        if msg[0] == "REQ" {
+                            break msg[1].clone();
+                        }
+                    }
+                }
+            };
+            let id = tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(3), receive_req) => result.unwrap(),
+                _ = &mut lane => panic!("lane exited awaiting REQ"),
+            };
+            if round == 1 || round == 3 {
+                if round == 3 {
+                    tokio::time::pause();
+                    tokio::time::advance(STREAM_HEALTHY_AFTER).await;
+                    tokio::time::resume();
+                }
+                svc.content.set_offline_only(true);
+                svc.content.set_offline_only(false);
+                assert!((&mut lane).now_or_never().is_none());
+            } else {
+                socket
+                    .send(Message::text(
+                        serde_json::json!(["CLOSED", id, "error: retry"]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                // Let the real pooled reader route CLOSED into the lane.
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        assert!((&mut lane).now_or_never().is_none());
+                        if svc.open_streams.lock().unwrap().is_empty() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert!(svc.open_streams.lock().unwrap().is_empty());
+            tokio::time::pause();
+            let minimum = STREAM_BACKOFF_FIRST * factor;
+            let maximum = minimum + minimum / 2;
+            let before = minimum - Duration::from_millis(1);
+            tokio::time::advance(before).await;
+            assert!((&mut lane).now_or_never().is_none());
+            assert!(
+                svc.open_streams.lock().unwrap().is_empty(),
+                "retry before lower bound, round {round}"
+            );
+            tokio::time::advance(maximum - before + Duration::from_millis(2)).await;
+            assert!((&mut lane).now_or_never().is_none());
+            assert!(
+                !svc.open_streams.lock().unwrap().is_empty(),
+                "retry after upper bound, round {round}"
+            );
+            tokio::time::resume();
+        }
+    }
+
+    /// An explicitly offline lane has no timer, but wakes immediately online.
+    #[tokio::test(start_paused = true)]
+    async fn offline_internet_lane_parks_without_timer_wakes() {
+        use futures_util::task::{waker, ArcWake};
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        struct WakeCount(AtomicUsize);
+        impl ArcWake for WakeCount {
+            fn wake_by_ref(this: &Arc<Self>) {
+                this.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (svc, _, _) = streaming_service("offline-lane-park", Vec::new());
+        let svc = Arc::new(svc);
+        svc.content.set_offline_only(true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut lane = Box::pin(svc.clone().stream_lane(
+            RelayLane::Internet { url },
+            vec![Filter::new().kind(Kind::TextNote)],
+        ));
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = waker(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(lane.as_mut().poll(&mut cx), Poll::Pending);
+        count.0.store(0, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert_eq!(
+            count.0.load(Ordering::SeqCst),
+            0,
+            "offline lane armed a retry timer"
+        );
+        assert!(svc.open_streams.lock().unwrap().is_empty());
+        svc.content.set_offline_only(false);
+        assert!(
+            count.0.load(Ordering::SeqCst) > 0,
+            "online transition did not wake lane"
+        );
+        assert_eq!(lane.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(
+            !svc.open_streams.lock().unwrap().is_empty(),
+            "online transition did not retry immediately"
+        );
+        svc.content.set_offline_only(true);
+        assert_eq!(lane.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(
+            svc.open_streams.lock().unwrap().is_empty(),
+            "offline transition kept network producer open"
+        );
+        count.0.store(0, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert_eq!(
+            count.0.load(Ordering::SeqCst),
+            0,
+            "policy cancellation armed a retry timer"
+        );
+    }
+
+    /// Online breakers need timer reevaluation: neither expiry nor transport
+    /// health updates send an offline-policy notification.
+    #[tokio::test]
+    async fn online_internet_lane_rechecks_breaker_without_policy_changes() {
+        use futures_util::FutureExt;
+
+        for recover_via_health in [true, false] {
+            crate::relay_health::reset();
+            let (svc, _, _) = streaming_service("online-breaker-recheck", Vec::new());
+            let svc = Arc::new(svc);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            svc.content
+                .note_internet_round(false, true, std::time::Instant::now());
+            assert!(svc.content.internet_looks_down());
+            let mut lane = Box::pin(svc.clone().stream_lane(
+                RelayLane::Internet { url },
+                vec![Filter::new().kind(Kind::TextNote)],
+            ));
+            assert!(lane.as_mut().now_or_never().is_none());
+            assert!(svc.open_streams.lock().unwrap().is_empty());
+            if recover_via_health {
+                crate::relay_health::current().succeeded("wss://other-online-relay.example");
+            }
+            // Expiry uses std::time::Instant, so this case intentionally uses
+            // real time rather than Tokio's paused clock.
+            let limit = if recover_via_health {
+                Duration::from_secs(2)
+            } else {
+                crate::content::INTERNET_DOWN_FOR + Duration::from_secs(2)
+            };
+            tokio::select! {
+                _ = &mut lane => panic!("online lane unexpectedly ended"),
+                accepted = tokio::time::timeout(limit, listener.accept()) => {
+                    accepted.expect("breaker recovery never retried relay").unwrap();
+                }
+            }
+            assert!(!svc.content.is_offline_only());
+        }
+    }
+
+    /// Time spent draining accepted events after cancellation is not transport health.
+    #[tokio::test]
+    async fn internet_policy_delivery_drain_preserves_transport_backoff() {
+        use futures_util::{FutureExt, SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct BlockedStore {
+            inner: Arc<dyn RelayBackend>,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl RelayBackend for BlockedStore {
+            async fn publish(&self, event: Event) -> anyhow::Result<()> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner.publish(event).await
+            }
+            async fn query(&self, filters: &[Filter]) -> anyhow::Result<Vec<Event>> {
+                self.inner.query(filters).await
+            }
+        }
+
+        let (svc, store, _) = streaming_service("policy-drain-backoff", Vec::new());
+        let blocked = Arc::new(BlockedStore {
+            inner: store,
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let hub = crate::mesh_relay::RelayHub::new(blocked.clone());
+        *svc.hub.lock().unwrap() = Some(hub.clone());
+        let mut live = hub.live_events();
+        let svc = Arc::new(svc);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let lane = svc.clone().stream_lane(
+            RelayLane::Internet { url },
+            vec![Filter::new().kind(Kind::TextNote)],
+        );
+        tokio::pin!(lane);
+        let establish = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        };
+        let mut socket = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(3), establish) => result.unwrap(),
+            _ = &mut lane => panic!("lane exited during connection"),
+        };
+        // CLOSED grows history, cancellation preserves it, then CLOSED must
+        // grow it again even though local delivery took a healthy interval.
+        for (round, factor) in [2, 1, 4].into_iter().enumerate() {
+            let receive_req = async {
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    if frame.is_text() {
+                        let msg: serde_json::Value =
+                            serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                        if msg[0] == "REQ" {
+                            break msg[1].clone();
+                        }
+                    }
+                }
+            };
+            let id = tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(3), receive_req) => result.unwrap(),
+                _ = &mut lane => panic!("lane exited awaiting REQ"),
+            };
+            if round == 1 {
+                let event = note("slow local delivery is not a healthy connection");
+                socket
+                    .send(Message::text(
+                        serde_json::json!(["EVENT", id, event]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::select! {
+                    result = tokio::time::timeout(Duration::from_secs(3), blocked.entered.notified()) => result.unwrap(),
+                    _ = &mut lane => panic!("lane exited before delivery"),
+                }
+                tokio::time::pause();
+                svc.content.set_offline_only(true);
+                svc.content.set_offline_only(false);
+                assert!((&mut lane).now_or_never().is_none());
+                assert!(svc.open_streams.lock().unwrap().is_empty());
+                tokio::time::advance(STREAM_HEALTHY_AFTER + Duration::from_secs(1)).await;
+                assert!((&mut lane).now_or_never().is_none());
+                assert!(live.try_recv().is_err(), "blocked delivery finished early");
+                blocked.release.notify_one();
+                tokio::time::resume();
+                tokio::select! {
+                    result = tokio::time::timeout(Duration::from_secs(3), live.recv()) => {
+                        assert_eq!(result.unwrap().unwrap().id, event.id);
+                    }
+                    _ = &mut lane => panic!("lane exited before delivery drained"),
+                }
+                assert!((&mut lane).now_or_never().is_none());
+            } else {
+                socket
+                    .send(Message::text(
+                        serde_json::json!(["CLOSED", id, "error: retry"]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        assert!((&mut lane).now_or_never().is_none());
+                        if svc.open_streams.lock().unwrap().is_empty() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            tokio::time::pause();
+            let minimum = STREAM_BACKOFF_FIRST * factor;
+            let maximum = minimum + minimum / 2;
+            let before = minimum - Duration::from_millis(1);
+            tokio::time::advance(before).await;
+            assert!((&mut lane).now_or_never().is_none());
+            assert!(
+                svc.open_streams.lock().unwrap().is_empty(),
+                "delivery drain erased transport history: retry before lower bound, round {round}"
+            );
+            tokio::time::advance(maximum - before + Duration::from_millis(2)).await;
+            assert!((&mut lane).now_or_never().is_none());
+            assert!(
+                !svc.open_streams.lock().unwrap().is_empty(),
+                "retry after upper bound, round {round}"
+            );
+            tokio::time::resume();
+        }
+    }
+
+    /// EOSE at the producer is not permission to abandon local delivery.
+    #[tokio::test]
+    async fn internet_policy_cancellation_finishes_pending_delivery_before_eose() {
+        use futures_util::{FutureExt, SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct BlockedStore {
+            inner: Arc<dyn RelayBackend>,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl RelayBackend for BlockedStore {
+            async fn publish(&self, event: Event) -> anyhow::Result<()> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner.publish(event).await
+            }
+            async fn query(&self, filters: &[Filter]) -> anyhow::Result<Vec<Event>> {
+                self.inner.query(filters).await
+            }
+        }
+
+        let (svc, store, _) = streaming_service("policy-pending-delivery", Vec::new());
+        let blocked = Arc::new(BlockedStore {
+            inner: store.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let hub = crate::mesh_relay::RelayHub::new(blocked.clone());
+        *svc.hub.lock().unwrap() = Some(hub.clone());
+        let mut live = hub.live_events();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let filters = [Filter::new().kind(Kind::TextNote)];
+        let event = note("must finish storing before the cursor can advance");
+        let stream = svc.stream_internet(&url, &filters);
+        tokio::pin!(stream);
+        let relay = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let req: serde_json::Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(req[0], "REQ");
+            // EOSE precedes EVENT: reaching publish proves the producer has
+            // observed EOSE, without a sleep or a production test hook.
+            for frame in [
+                serde_json::json!(["EOSE", req[1]]),
+                serde_json::json!(["EVENT", req[1], event]),
+            ] {
+                socket.send(Message::text(frame.to_string())).await.unwrap();
+            }
+            blocked.entered.notified().await;
+            socket
+        };
+        let mut socket = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(3), relay) => result.unwrap(),
+            _ = &mut stream => panic!("stream ended before local publish started"),
+        };
+        assert!(store.query(&filters).await.unwrap().is_empty());
+        svc.content.set_offline_only(true);
+        svc.content.set_offline_only(false);
+        assert!(
+            (&mut stream).now_or_never().is_none(),
+            "policy cancellation abandoned pending delivery and returned EOSE early",
+        );
+        assert!(svc.open_streams.lock().unwrap().is_empty());
+        // Producer cancellation must send CLOSE even while the store is held.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                if frame.is_text() && frame.to_text().unwrap().contains("CLOSE") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        blocked.release.notify_one();
+        let ended = tokio::time::timeout(Duration::from_secs(1), &mut stream)
+            .await
+            .unwrap();
+        assert!(ended.policy_changed);
+        assert!(ended.saw_eose);
+        assert_eq!(live.recv().await.unwrap().id, event.id);
+        assert_eq!(store.query(&filters).await.unwrap()[0].id, event.id);
+        // Replaying cannot repair a canceled first-sighting notification:
+        // assert the original delivery happened exactly once, before retry.
+        blocked.release.notify_one();
+        assert!(!hub.accept_pulled(event).await.unwrap());
+        assert!(live.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn internet_policy_cancellation_preserves_observed_eose() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (svc, _store, hub) = streaming_service("policy-eose", Vec::new());
+        let mut live = hub.live_events();
+        let svc = Arc::new(svc);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let filters = vec![Filter::new().kind(Kind::TextNote)];
+        let stream = svc.stream_internet(&url, &filters);
+        tokio::pin!(stream);
+        let note = note("EOSE was observed before the policy cancellation");
+        let note_id = note.id;
+        let relay = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let frame = socket.next().await.unwrap().unwrap();
+            let req: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(req[0], "REQ");
+            socket
+                .send(Message::Text(
+                    serde_json::json!(["EOSE", req[1]]).to_string(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(Message::Text(
+                    serde_json::json!(["EVENT", req[1], note]).to_string(),
+                ))
+                .await
+                .unwrap();
+            // Receiving a subsequent event proves ordered EOSE delivery.
+            let delivered = live.recv().await.unwrap();
+            assert_eq!(delivered.id, note_id);
+            svc.content.set_offline_only(true);
+            svc.content.set_offline_only(false);
+            socket
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(3), relay) => {
+                let _socket = result.unwrap();
+                let ended = tokio::time::timeout(Duration::from_secs(1), &mut stream).await.unwrap();
+                assert!(ended.policy_changed);
+                assert!(ended.saw_eose);
+            }
+            _ = &mut stream => panic!("stream exited before the policy cancellation"),
+        }
+    }
+
+    /// Cancel the outbox future while its pooled connector is upgrading,
+    /// explicitly fail that transport, then require the real retry loop to
+    /// establish a replacement TCP connection and deliver a verified event.
+    #[tokio::test]
+    async fn internet_policy_pulse_during_handshake_recovers_and_delivers_an_event() {
+        use futures_util::{FutureExt, SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (svc, _store, hub) = streaming_service("pulse-handshake-recover", Vec::new());
+        let svc = Arc::new(svc);
+        let mut live = hub.live_events();
+        let lane = svc.clone().stream_lane(
+            RelayLane::Internet { url },
+            vec![Filter::new().kind(Kind::TextNote)],
+        );
+        tokio::pin!(lane);
+        let exercise = async {
+            let (tcp, _) = tokio::select! {
+                tcp = listener.accept() => tcp.unwrap(),
+                _ = &mut lane => panic!("lane exited before TCP connected"),
+            };
+            let mut upgrade = [0; 4096];
+            let read = tokio::select! {
+                read = tcp.peek(&mut upgrade) => read.unwrap(),
+                _ = &mut lane => panic!("lane exited before upgrade request"),
+            };
+            assert!(std::str::from_utf8(&upgrade[..read])
+                .unwrap()
+                .starts_with("GET "));
+            assert!(!svc.open_streams.lock().unwrap().is_empty());
+            svc.content.set_offline_only(true);
+            svc.content.set_offline_only(false);
+            assert!((&mut lane).now_or_never().is_none(), "retry loop exited");
+            assert!(
+                svc.open_streams.lock().unwrap().is_empty(),
+                "pulse did not cancel the upgrading subscription"
+            );
+            // Make transport failure explicit rather than assuming whether
+            // pool cancellation resets before or after an upgrade response.
+            // The server does not answer the old upgrade and closes its TCP.
+            drop(tcp);
+            let (replacement, _) = tokio::select! {
+                tcp = listener.accept() => tcp.unwrap(),
+                _ = &mut lane => panic!("lane exited before replacement TCP connected"),
+            };
+            let mut socket = tokio::select! {
+                socket = tokio_tungstenite::accept_async(replacement) => socket.unwrap(),
+                _ = &mut lane => panic!("lane exited during replacement handshake"),
+            };
+            eprintln!(
+                "PULSE_LIVENESS handshake transport: old TCP dropped; replacement TCP upgraded"
+            );
+            let deliver = async {
+                let subscription = loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    if !frame.is_text() {
+                        continue;
+                    }
+                    let message: serde_json::Value =
+                        serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    if message[0] == "REQ" {
+                        break message[1].clone();
+                    }
+                };
+                let event = note("delivered after the pooled handshake recovered");
+                socket
+                    .send(Message::text(
+                        serde_json::json!(["EVENT", subscription, event]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                socket
+                    .send(Message::text(
+                        serde_json::json!(["EOSE", subscription]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(live.recv().await.unwrap().id, event.id);
+                eprintln!("PULSE_LIVENESS handshake: upgrade pending -> pulse -> outbox cancellation -> pooled transport recovery -> retry REQ -> verified live event {}", event.id);
+            };
+            tokio::select! {
+                () = deliver => {},
+                _ = &mut lane => panic!("lane exited before recovered event delivery"),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), exercise)
+            .await
+            .expect("handshake policy pulse did not recover and deliver an event");
+    }
+
+    #[tokio::test]
+    async fn internet_stream_policy_checks_initial_state_and_real_changes() {
+        use futures_util::FutureExt;
+
+        let content = scratch_content("initial-offline-stream");
+        let svc = OutboxService::new(content.relay(), Arc::new(Mutex::new(None)), content.clone())
+            .allowing_private_dials();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        content.set_offline_only(true);
+        assert_eq!(
+            svc.stream_internet(&url, &[]).now_or_never(),
+            Some(InternetStreamEnd {
+                saw_eose: false,
+                policy_changed: true,
+                connection_duration: Duration::ZERO,
+            })
+        );
+        assert!(
+            listener.accept().now_or_never().is_none(),
+            "dialed while offline"
+        );
+
+        content.set_offline_only(false);
+        let mut policy = content.offline_only_changes();
+        content.set_offline_only(false);
+        assert!(
+            !policy.has_changed().unwrap(),
+            "redundant setter woke observers"
+        );
+        content.set_offline_only(true);
+        content.set_offline_only(false);
+        assert!(policy.has_changed().unwrap(), "rapid transition was lost");
+        assert!(!*policy.borrow_and_update());
+        assert!(!policy.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn internet_stream_policy_cancels_handshake() {
+        use tokio::io::AsyncReadExt;
+
+        let content = scratch_content("handshake-offline-stream");
+        let svc = OutboxService::new(content.relay(), Arc::new(Mutex::new(None)), content.clone())
+            .allowing_private_dials();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let filters = [Filter::new().kind(Kind::TextNote)];
+        let mut stream = Box::pin(svc.stream_internet(&url, &filters));
+        let (mut tcp, _) = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(2), listener.accept()) => {
+                result.unwrap().unwrap()
+            }
+            _ = &mut stream => panic!("stream ended before TCP connected"),
+        };
+        // Read the HTTP upgrade request but never answer it: cancellation
+        // must cover the connection phase, not just established streams.
+        let mut request = [0; 4096];
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut request)) => {
+                assert!(result.unwrap().unwrap() > 0);
+            }
+            _ = &mut stream => panic!("stream ended before handshake"),
+        }
+        content.set_offline_only(true);
+        content.set_offline_only(false);
+        assert!(
+            !tokio::time::timeout(Duration::from_millis(100), &mut stream)
+                .await
+                .expect("policy did not cancel the handshake")
+                .saw_eose
+        );
+        assert!(svc.open_streams.lock().unwrap().is_empty());
     }
 
     /// A subscription is a stream for as long as it is open: a note a
