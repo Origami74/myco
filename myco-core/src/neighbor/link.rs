@@ -617,10 +617,17 @@ pub struct Links {
     changes: tokio::sync::watch::Sender<u64>,
     /// Link relay sockets open per link, held by [`RelaySlot`]s.
     sockets: std::sync::Arc<Mutex<BTreeMap<String, usize>>>,
+    /// Our nameless GET offers, this run only. Never part of links.json.
+    offers: Mutex<BTreeMap<String, (OfferContent, Event)>>,
 }
 
 /// How long after the last exchange a link still counts as reachable.
 pub const REACHABLE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+/// Refresh even unchanged offers after a minute of wall-clock age. A peer
+/// may have kept a newer pre-rollback (or setup) timestamp, including across
+/// our restart. Once our wall clock catches up, its next successful poll
+/// gets an acceptable generation within at most this extra interval.
+const OFFER_REFRESH_SECS: u64 = 60;
 /// The most link relay sockets one link may hold open at once.
 pub const MAX_RELAY_SOCKETS: usize = 4;
 
@@ -698,7 +705,39 @@ impl Links {
             direct: Mutex::default(),
             changes: tokio::sync::watch::channel(0).0,
             sockets: Default::default(),
+            offers: Mutex::default(),
         }
+    }
+
+    /// The current nameless GET offer. Offers describe services, not liveness:
+    /// fresh NIP-98 authentication is still required for every request.
+    /// Content changes sign immediately at wall time; unchanged generations
+    /// have bounded age so rejected rollback timestamps eventually recover.
+    /// Equal-second receiver ordering is unchanged (arrival order wins).
+    pub(super) fn signed_offer(&self, link: &Link, content: &OfferContent) -> Event {
+        let mut offers = self.offers.lock().unwrap();
+        if let Some((old, event)) = offers.get(&link.id) {
+            if old == content
+                && now().saturating_sub(event.created_at.as_secs()) < OFFER_REFRESH_SECS
+            {
+                return event.clone();
+            }
+        }
+        // Removal also holds offers before saved, so a live snapshot cannot
+        // disappear between this check and insertion. A request authorized
+        // before removal may finish, but must not retain an ended link.
+        let live = self
+            .saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
+            .any(|l| l.id == link.id);
+        let event = sign_offer(&link.keys(), content, None);
+        if live {
+            offers.insert(link.id.clone(), (content.clone(), event.clone()));
+        }
+        event
     }
 
     /// Run `f` on the links, then save and tell watchers, but only if it
@@ -1185,11 +1224,16 @@ impl Links {
     pub fn end(&self, link_id: &str) -> bool {
         self.direct.lock().unwrap().remove(link_id);
         self.seen.lock().unwrap().remove(link_id);
-        self.change(|saved| {
+        // Cache paths take offers before saved. Keep removal and eviction
+        // atomic with respect to signing and cache hits.
+        let mut offers = self.offers.lock().unwrap();
+        let removed = self.change(|saved| {
             let before = saved.links.len();
             saved.links.retain(|l| l.id != link_id);
             saved.links.len() != before
-        })
+        });
+        offers.remove(link_id);
+        removed
     }
 }
 
@@ -1677,6 +1721,187 @@ mod tests {
         );
         assert!(again.end(&link.id));
         assert!(again.all().is_empty());
+    }
+
+    #[test]
+    fn offer_cache_compares_every_service_field_and_order() {
+        let (a, _, link, _) = setup();
+        let content = offer_content();
+        let mut variants = Vec::new();
+        for field in 0..5 {
+            let mut changed = content.clone();
+            let service = &mut changed.services[0];
+            match field {
+                0 => service.kind = "blossom".into(),
+                1 => service.url = "ws://changed.fips:4873/relay".into(),
+                2 => service.read = !service.read,
+                3 => service.write = !service.write,
+                _ => service.own = !service.own,
+            }
+            variants.push(changed);
+        }
+        let mut two = content.clone();
+        two.services.push(Service {
+            kind: "link".into(),
+            url: "http://a.fips:4873/nh/key".into(),
+            read: false,
+            write: false,
+            own: false,
+        });
+        variants.push(two.clone());
+        let forward = a.signed_offer(&link, &two);
+        two.services.reverse();
+        let reversed = a.signed_offer(&link, &two);
+        assert_ne!(forward.id, reversed.id, "service order is offer data too");
+        variants.push(two);
+        variants.push(OfferContent::default());
+        variants.push(content.clone());
+        for changed in variants {
+            // Start from the same baseline to isolate each field's change.
+            let event = a.signed_offer(&link, &content);
+            let next = a.signed_offer(&link, &changed);
+            if content != changed {
+                assert_ne!(
+                    event.id, next.id,
+                    "changed content must be signed immediately"
+                );
+            }
+            assert_eq!(
+                read_offer(&next, &link.own_pk()),
+                Some((changed.clone(), None))
+            );
+            assert_eq!(a.signed_offer(&link, &changed), next);
+        }
+    }
+
+    #[test]
+    fn cached_offers_skip_receiver_writes_and_watchers_but_not_presence() {
+        let (a, b, a_link, b_link) = setup();
+        let content = offer_content();
+        let event = a.signed_offer(&a_link, &content);
+        assert!(b.update_offer(&b_link.id, event.clone()));
+        let watch = b.watch();
+        let before = std::fs::metadata(&b.file).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // Presence is independent of whether an offer's generation changes.
+        b.seen.lock().unwrap().clear();
+        assert!(!b.reachable(&b_link.id));
+        for _ in 0..20 {
+            let same = a.signed_offer(&a_link, &content);
+            assert_eq!(event, same);
+            // Acceptance is not a saved-state change, nor evidence of liveness.
+            assert!(b.update_offer(&b_link.id, same));
+        }
+        assert!(!b.reachable(&b_link.id));
+        assert!(!watch.has_changed().unwrap());
+        // Successful HTTP exchanges mark presence separately (keep_in_touch).
+        b.mark_seen(&b_link.id);
+        assert!(b.reachable(&b_link.id));
+        assert!(
+            watch.has_changed().unwrap(),
+            "returning presence wakes watchers"
+        );
+        assert_eq!(
+            std::fs::metadata(&b.file).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn offer_cache_is_per_link_ephemeral_and_prunes_ended_links() {
+        let (a, _, first, _) = setup();
+        let content = offer_content();
+        let first_event = a.signed_offer(&first, &content);
+        // A second real link on the same node gets its own signature.
+        let url = "http://a.fips:4873/nh";
+        let invite = a.invite(vec![url.into()], vec![], INVITE_TTL_SECS);
+        let (request, _) = Links::join(&invite, url, vec![], &|_| content.clone(), None).unwrap();
+        let (second, _) = a.accept(&invite.pk, url, &request, &content, None).unwrap();
+        let second_event = a.signed_offer(&second, &content);
+        assert_ne!(first_event.pubkey, second_event.pubkey);
+        assert!(read_offer(&second_event, &first.own_pk()).is_none());
+        let reopened = Links::open(a.file.parent().unwrap());
+        assert!(reopened.offers.lock().unwrap().is_empty());
+        assert!(a.end(&first.id));
+        assert!(
+            !a.offers.lock().unwrap().contains_key(&first.id),
+            "removal must evict even when no more offers are requested"
+        );
+        assert_eq!(a.signed_offer(&second, &content), second_event);
+        assert_eq!(a.offers.lock().unwrap().len(), 1);
+        assert!(!a.offers.lock().unwrap().contains_key(&first.id));
+    }
+
+    #[test]
+    fn an_in_flight_snapshot_cannot_reinsert_an_ended_offer() {
+        let (a, _, link, _) = setup();
+        let content = offer_content();
+        a.signed_offer(&link, &content);
+        // The HTTP handler already cloned its authorized link. Pause it
+        // before signing, remove the link, then let that request finish.
+        std::thread::scope(|scope| {
+            let (resume, paused) = std::sync::mpsc::channel();
+            let a = &a;
+            let link = &link;
+            let content = &content;
+            let request = scope.spawn(move || {
+                paused.recv().unwrap();
+                a.signed_offer(link, content)
+            });
+            assert!(a.end(&link.id));
+            resume.send(()).unwrap();
+            let event = request.join().unwrap();
+            assert!(read_offer(&event, &link.own_pk()).is_some());
+        });
+        assert!(
+            a.offers.lock().unwrap().is_empty(),
+            "an authorized but removed snapshot must not repopulate the cache"
+        );
+    }
+
+    #[test]
+    fn cached_rollback_offer_recovers_receiver_acceptance_after_clock_catches_up() {
+        for restart_after_setup in [false, true] {
+            let (a, b, a_link, b_link) = setup();
+            let content = OfferContent::default();
+            if !restart_after_setup {
+                // The receiver has already accepted a pre-rollback GET.
+                assert!(b.update_offer(&b_link.id, a.signed_offer(&a_link, &offer_content())));
+            }
+            let a = if restart_after_setup {
+                // Setup's timestamp survives on the receiver even though the
+                // sender loses all in-memory timestamp/cache history.
+                Links::open(a.file.parent().unwrap())
+            } else {
+                a
+            };
+            let receiver = b.by_peer(&b_link.peer).unwrap();
+            let accepted_at = receiver.peer_offer.as_ref().unwrap().created_at.as_secs();
+            // Model the event cached while the clock was two minutes behind.
+            // Real wall time has now caught up; no sleeps or global clock edits.
+            let rolled_back = EventBuilder::new(
+                Kind::from(K_OFFER),
+                serde_json::to_string(&content).unwrap(),
+            )
+            .tags([Tag::identifier("offer")])
+            .custom_created_at(Timestamp::from(accepted_at - 120))
+            .sign_with_keys(&a_link.keys())
+            .unwrap();
+            assert!(!b.update_offer(&b_link.id, rolled_back.clone()));
+            assert!(!b.by_peer(&b_link.peer).unwrap().services().is_empty());
+            a.offers
+                .lock()
+                .unwrap()
+                .insert(a_link.id.clone(), (content.clone(), rolled_back.clone()));
+            let recovered = a.signed_offer(&a_link, &content);
+            assert_ne!(
+                recovered.id, rolled_back.id,
+                "a rejected rollback generation must not stay cached forever"
+            );
+            assert!(b.update_offer(&b_link.id, recovered.clone()));
+            assert!(b.by_peer(&b_link.peer).unwrap().services().is_empty());
+            assert_eq!(a.signed_offer(&a_link, &content), recovered);
+        }
     }
 
     #[test]

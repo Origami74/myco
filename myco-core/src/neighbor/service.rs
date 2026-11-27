@@ -227,7 +227,7 @@ async fn offer(
     };
     // No name in any offer: a nearby peer gets none at all, other links got
     // it in the invitation.
-    axum::Json(super::link::sign_offer(&link.keys(), &svc.offer(&pk), None)).into_response()
+    axum::Json(svc.links.signed_offer(&link, &svc.offer(&pk))).into_response()
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1528,6 +1528,107 @@ mod tests {
         );
         let (status, _) = send(&svc, signed(&nostr::Keys::generate())).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn unchanged_offer_is_reused_across_presence_checks() {
+        let svc = service();
+        let bob = linked(&svc, &home()).await;
+        let path = format!("/nh/{}/offer", bob.peer);
+        let url = format!("{BASE}{path}");
+        let request = || {
+            Request::get(&path)
+                .header("authorization", http_auth(&bob.keys(), "GET", &url, b""))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, first) = send(&svc, request()).await;
+        assert_eq!(status, StatusCode::OK);
+        // Cross a timestamp boundary so re-signing cannot look like reuse.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (status, second) = send(&svc, request()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first, second, "unchanged offers must not be re-signed");
+    }
+
+    #[tokio::test]
+    async fn cached_offer_still_requires_fresh_auth_and_a_live_link() {
+        use base64::Engine as _;
+        let svc = service();
+        let bob = linked(&svc, &home()).await;
+        let path = format!("/nh/{}/offer", bob.peer);
+        let url = format!("{BASE}{path}");
+        let request = |auth: String| {
+            Request::get(&path)
+                .header("authorization", auth)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let auth = http_auth(&bob.keys(), "GET", &url, b"");
+        assert_eq!(send(&svc, request(auth.clone())).await.0, StatusCode::OK);
+        let stale =
+            nostr::EventBuilder::new(nostr::Kind::from(super::super::link::K_HTTP_AUTH), "")
+                .tags([
+                    nostr::Tag::parse(["u", url.as_str()]).unwrap(),
+                    nostr::Tag::parse(["method", "GET"]).unwrap(),
+                ])
+                .custom_created_at(nostr::Timestamp::from(1))
+                .sign_with_keys(&bob.keys())
+                .unwrap();
+        let stale = format!(
+            "Nostr {}",
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&stale).unwrap())
+        );
+        for invalid in [
+            auth, // replay, even though this link has a cached offer
+            stale,
+            "Nostr invalid".into(),
+            http_auth(&nostr::Keys::generate(), "GET", &url, b""),
+            http_auth(&bob.keys(), "POST", &url, b""),
+            http_auth(&bob.keys(), "GET", &format!("{url}/wrong"), b""),
+        ] {
+            assert_eq!(send(&svc, request(invalid)).await.0, StatusCode::FORBIDDEN);
+        }
+        let missing = Request::get(&path).body(Body::empty()).unwrap();
+        assert_eq!(send(&svc, missing).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            send(&svc, request(http_auth(&bob.keys(), "GET", &url, b"")))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert!(svc.links.end(&svc.links.all()[0].id));
+        assert_eq!(
+            send(&svc, request(http_auth(&bob.keys(), "GET", &url, b"")))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_offer_tracks_changed_endpoints_on_the_next_request() {
+        let mut svc = service();
+        let bob = linked(&svc, &home()).await;
+        let path = format!("/nh/{}/offer", bob.peer);
+        let url = format!("{BASE}{path}");
+        let request = || {
+            Request::get(&path)
+                .header("authorization", http_auth(&bob.keys(), "GET", &url, b""))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, before) = send(&svc, request()).await;
+        assert_eq!(status, StatusCode::OK);
+        svc.bases.push("http://new.fips:4873".into());
+        let (status, after) = send(&svc, request()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(before["id"], after["id"]);
+        let event = serde_json::from_value(after).unwrap();
+        assert_eq!(
+            super::super::link::read_offer(&event, &bob.peer),
+            Some((svc.offer(&bob.peer), None))
+        );
     }
 
     #[tokio::test]
