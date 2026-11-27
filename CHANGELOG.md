@@ -237,6 +237,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The state snapshot reuses a device-to-name projection until saved links
   change, without cloning full links. Offers loaded from disk are still
   verified before their device names are used.
+- Avoid display-frame retries when a napplet's gamepad reader is unavailable:
+  retry once per second while focused and pause retries when inactive.
+
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up

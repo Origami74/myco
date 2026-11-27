@@ -176,6 +176,7 @@
   var gamepadSubscribed = false;
   var hostActive = false;
   var gamepadFrame = null;
+  var gamepadRetry = null;
   var lastGamepadState = null;
 
   function unit(value, min) {
@@ -251,6 +252,8 @@
   function gamepadTick(force) {
     if (gamepadFrame !== null) cancelAnimationFrame(gamepadFrame);
     gamepadFrame = null;
+    if (gamepadRetry !== null) clearTimeout(gamepadRetry);
+    gamepadRetry = null;
     if (!gamepadSubscribed || !frame) return;
     var active = hostActive && document.visibilityState === 'visible' &&
       document.hasFocus() && document.activeElement === frame;
@@ -277,13 +280,16 @@
     // Sample every display frame only while there is live input to read: a
     // connected controller and focus. Otherwise the loop sleeps, and the
     // connection, focus and visibility events below wake it. A failing reader
-    // keeps polling so its recovery is seen.
+    // retries once a second, only while the napplet owns focus, so transient
+    // failures recover without a display-frame idle loop.
     var live = false;
     for (var i = 0; i < sample.pads.length; i++) {
       if (sample.pads[i] !== null) { live = true; break; }
     }
-    if (!sample.available || (focused && live)) {
+    if (focused && live) {
       gamepadFrame = requestAnimationFrame(gamepadAnimationTick);
+    } else if (active && !sample.available) {
+      gamepadRetry = setTimeout(function () { gamepadTick(false); }, 1000);
     }
   }
 
@@ -294,6 +300,8 @@
     lastGamepadState = null;
     if (gamepadFrame !== null) cancelAnimationFrame(gamepadFrame);
     gamepadFrame = null;
+    if (gamepadRetry !== null) clearTimeout(gamepadRetry);
+    gamepadRetry = null;
     if (enabled) gamepadTick(true);
   }
 

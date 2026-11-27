@@ -19,7 +19,10 @@ function harness() {
     hasFocus: () => true, addEventListener: on }, window: { addEventListener: on },
     post: state => states.push(state), navigator: { getGamepads() { reads++; return context.pads; } },
     pads: [null, pad], requestAnimationFrame: callback => { frames.set(++next, callback); return next; },
-    cancelAnimationFrame: id => frames.delete(id) };
+    cancelAnimationFrame: id => frames.delete(id),
+    // The unavailable-reader retry timer; tick() fires it like a frame.
+    setTimeout: callback => { frames.set(++next, callback); return next; },
+    clearTimeout: id => frames.delete(id) };
   runInNewContext(reader, context);
   runInNewContext(`var counts = { stringify: 0, from: 0 };
     var stringify = JSON.stringify, from = Array.from;
