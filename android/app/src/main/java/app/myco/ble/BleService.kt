@@ -18,6 +18,7 @@ import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import app.myco.R
@@ -120,6 +121,10 @@ class BleService : Service() {
 
         val client = MycoCore.client(this)
         val r = BleRadio(this)
+        // CREATED does not replay onStop when the observer is registered. Seed
+        // every new radio before native code can start scanning, including an
+        // adapter rebuild while no activity is visible.
+        r.setBackgroundMode(!ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         val handle = NativeCore.bleBridgeNew(client.handle(), r)
         if (handle == 0L) {
             Log.e(TAG, "bleBridgeNew failed")
@@ -144,8 +149,8 @@ class BleService : Service() {
         if (meshOn && !client.state().nodeRunning) {
             client.dispatch(NativeActions.startNode())
         }
-        // Registration replays the current state (onStart fires immediately if the
-        // app is already visible), so the radio starts in the right mode.
+        // Follow subsequent visibility changes; the initial mode was set before
+        // exposing the radio to the bridge above.
         ProcessLifecycleOwner.get().lifecycle.addObserver(visibilityObserver)
         running = true
         // A radio built against an adapter that is off has no listener, no

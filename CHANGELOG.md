@@ -171,6 +171,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   screen opened, so an app opened from its home-screen icon, a share into
   Myco, or a phone just restarted had no mesh until then. It now starts
   with the app, and again after a reboot or an update.
+- **Bluetooth discovery starts in the correct visibility mode.** A service
+  started or rebuilt while the app is backgrounded initializes its radio in
+  low-power scan mode before handing it to native code; visible starts keep
+  low-latency scanning.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up
