@@ -212,6 +212,61 @@ fn kind1() -> Vec<Filter> {
     vec![Filter::new().kind(Kind::TextNote)]
 }
 
+#[tokio::test]
+async fn forwarding_does_not_encode_without_an_eligible_recipient() {
+    let alice = device().await;
+    club(&alice).await;
+    let n = club_id(&alice);
+    let event = note("no recipient");
+    super::wire::EVENT_ENCODINGS.with(|count| count.set(0));
+    alice.neighbors.forward(n, event.clone(), None, 0);
+    assert_eq!(super::wire::EVENT_ENCODINGS.with(|count| count.get()), 0);
+
+    let bob = device().await;
+    join_club(&alice, &bob).await;
+    let link = alice.svc.links.carrying(n)[0].id.clone();
+    super::wire::EVENT_ENCODINGS.with(|count| count.set(0));
+    alice.neighbors.forward(n, event, Some(&link), 0);
+    tokio::task::yield_now().await;
+    assert_eq!(super::wire::EVENT_ENCODINGS.with(|count| count.get()), 0);
+    assert!(bob.neighbors.kept(n, &kind1()).await.is_empty());
+}
+
+#[tokio::test]
+async fn forwarding_encodes_one_payload_for_all_peers() {
+    let alice = device().await;
+    club(&alice).await;
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        let peer = device().await;
+        join_club(&alice, &peer).await;
+        peers.push(peer);
+    }
+    let n = club_id(&alice);
+    let event = note(&"fan-out: \"quoted\" \\ newline\n🦀".repeat(512));
+    super::wire::EVENT_ENCODINGS.with(|count| count.set(0));
+    alice.neighbors.forward(n, event.clone(), None, 0);
+    for peer in &peers {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let received = peer.neighbors.kept(n, &kind1()).await;
+                if !received.is_empty() {
+                    assert_eq!(received, vec![event.clone()]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the peer received the exact event, with no hops to pass it on");
+    }
+    assert_eq!(
+        super::wire::EVENT_ENCODINGS.with(|count| count.get()),
+        1,
+        "fan-out must encode the event once, not once per linked peer"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_publish_crosses_the_link_and_a_pull_brings_it_back() {
     let (alice, bob, alice_addr, bob_addr) = linked_club().await;
@@ -2123,7 +2178,7 @@ async fn pushes_at_any_hop_count_share_one_socket() {
             &link,
             id,
             [0, 2, 1][i % 3],
-            note(text),
+            std::sync::Arc::new(super::wire::PreparedEvent::new(&note(text))),
             Duration::from_secs(20),
             move |took| {
                 let _ = tx.send(took.unwrap_or(false));

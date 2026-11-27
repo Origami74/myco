@@ -1725,17 +1725,23 @@ impl Neighbors {
         if !self.record(n).is_some_and(|r| shared(&r, &event)) {
             return;
         }
+        // Prepare only when a recipient remains after exclusion. All tasks
+        // share the frame, rather than cloning and serializing the full event.
+        let mut prepared = None;
         for link in links.carrying(n) {
             if Some(link.id.as_str()) == except {
                 continue;
             }
+            let prepared = prepared
+                .get_or_insert_with(|| Arc::new(super::wire::PreparedEvent::new(&event)))
+                .clone();
             let links = links.clone();
             let id = link.id.clone();
             super::wire::push(
                 &link,
                 n,
                 ttl,
-                event.clone(),
+                prepared,
                 send_within(&event),
                 move |sent| match sent {
                     Ok(true) => links.mark_seen(&id),
@@ -1999,7 +2005,8 @@ impl NeighborData for Neighbors {
                     return Err(NeighborError::Denied);
                 }
                 let within = send_within(&event);
-                super::wire::push(&link, record.id, 0, event, within, |sent| {
+                let prepared = Arc::new(super::wire::PreparedEvent::new(&event));
+                super::wire::push(&link, record.id, 0, prepared, within, |sent| {
                     if let Err(e) = sent {
                         tracing::debug!(error = %e, "could not reach the peer");
                     }
