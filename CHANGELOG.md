@@ -94,6 +94,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The native VPN reader sleeps until packets or cancellation arrive.** Each
+  tunnel generation has its own cancellation socket, and readers check stop
+  between packets so a busy old tunnel cannot delay replacement. If socket
+  allocation fails, the reader retains its previous timed wait. The writer's
+  bridge wait is unchanged.
+
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

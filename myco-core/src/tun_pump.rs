@@ -10,63 +10,121 @@
 //! ([`start`]) and two native threads read and write it directly, through the
 //! same [`crate::tun_bridge`] entry points.
 //!
-//! The fd is non-blocking (`establish()`'s default) and both threads wait on it
-//! with `poll()` and a timeout, for the reason the Kotlin pump learned the hard
-//! way: a thread blocked in `read()` is not woken by closing the fd, so on a
-//! tunnel restart the old reader could hang holding the old tunnel. Here every
-//! wait is bounded by [`POLL_MS`], so [`stop`] always lets the threads go; each
-//! closes its share of the descriptor as it leaves.
+//! The fd is non-blocking (`establish()`'s default). Closing it does not wake a
+//! blocked reader, so each generation has a private cancellation socket. The
+//! reader polls both descriptors indefinitely; stop closes the socket's peer,
+//! waking the reader even if it has not entered poll yet. If socket allocation
+//! fails, the reader falls back to the old timed wait. The writer retains its
+//! old queue timeout; receiver-lock contention and writing can delay retirement
+//! beyond that timeout. Each thread releases its fd share on exit.
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Longest any wait goes without looking at the stop flag.
+/// Bridge receive timeout and fallback reader poll timeout, not a retirement
+/// bound: acquiring the bridge receiver mutex can take additional time.
 const POLL_MS: i32 = 250;
 
 /// Read buffer. The TUN MTU is at most 1500; this leaves room.
 const READ_BUF: usize = 4096;
 
+#[cfg(test)]
+static READ_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    // Deterministic cancellation at a packet boundary, not a timed flood.
+    static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+    // Pause a lifecycle caller before publication, without sleeping in workers.
+    static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 /// How long a write that finds the TUN queue full waits for room before the
 /// packet is dropped, as a full TUN queue drops it anyway.
 const WRITE_WAIT_MS: i32 = 50;
 
-/// The running pump's stop flag.
-static RUNNING: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+/// One generation's cancellation state. Closing the retained socket endpoint
+/// produces persistent POLLHUP at the reader, with no blocking write or lost wake.
+struct PumpStop {
+    running: Arc<AtomicBool>,
+    _wake: Option<UnixStream>,
+}
+
+impl Drop for PumpStop {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        // `_wake` is closed after publishing the flag.
+    }
+}
+
+static RUNNING: Mutex<Option<PumpStop>> = Mutex::new(None);
 
 /// Start pumping `fd`, replacing any pump already running. Takes ownership:
 /// the descriptor is closed when both threads have stopped.
 pub(crate) fn start(fd: OwnedFd) {
-    stop();
+    // Serialize publication with stop/replacement, not thread retirement: no
+    // joins or packet waits here that could block a lifecycle caller.
+    let mut active = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    drop(active.take());
+    let (wake, cancel) = match UnixStream::pair() {
+        Ok((wake, cancel)) => (Some(wake), Some(cancel)),
+        Err(e) => {
+            // Keep the existing start/JNI contract and forwarding available
+            // under fd pressure; only the idle optimization is unavailable.
+            tracing::warn!(error = %e, "TUN reader cancellation unavailable; using timed wait");
+            (None, None)
+        }
+    };
     let running = Arc::new(AtomicBool::new(true));
     let fd = Arc::new(fd);
     spawn("myco-tun-read", {
         let (fd, running) = (Arc::clone(&fd), Arc::clone(&running));
-        move || read_loop(&fd, &running)
+        move || read_loop(&fd, &running, cancel.as_ref())
     });
     spawn("myco-tun-write", {
         let (fd, running) = (Arc::clone(&fd), Arc::clone(&running));
         move || write_loop(&fd, &running)
     });
-    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(running);
+    #[cfg(test)]
+    BEFORE_PUBLISH.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    *active = Some(PumpStop {
+        running,
+        _wake: wake,
+    });
     crate::tun_bridge::set_tun_attached(true);
     tracing::info!("native TUN pump started");
 }
 
-/// Stop the running pump, if any. Returns at once; the threads notice within
-/// [`POLL_MS`] and close the descriptor as they leave.
+/// Stop the running pump, if any. Returns at once and wakes the reader. The
+/// writer retains its queue timeout and the fallback reader its poll timeout;
+/// neither this call nor [`POLL_MS`] guarantees full descriptor retirement.
 pub(crate) fn stop() {
-    if let Some(running) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        running.store(false, Ordering::Relaxed);
+    let mut active = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pump) = active.take() {
+        drop(pump);
         crate::tun_bridge::set_tun_attached(false);
         tracing::info!("native TUN pump stopping");
     }
 }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
-    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
-        tracing::error!(thread = name, error = %e, "could not start TUN pump thread");
+    match std::thread::Builder::new().name(name.into()).spawn(f) {
+        Ok(thread) => {
+            #[cfg(test)]
+            tests::THREADS.lock().unwrap().push(thread);
+            #[cfg(not(test))]
+            drop(thread);
+        }
+        Err(e) => tracing::error!(thread = name, error = %e, "could not start TUN pump thread"),
     }
 }
 
@@ -77,14 +135,24 @@ enum Ready {
     Gone,
 }
 
-fn wait(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> Ready {
-    let mut pfd = libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd, count 1.
-    let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+fn wait(fd: RawFd, events: libc::c_short, timeout_ms: i32, cancel: Option<RawFd>) -> Ready {
+    let mut pfds = [
+        libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: cancel.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // Keep the writer/fallback syscall identical: poll one descriptor unless
+    // the reader has a cancellation endpoint.
+    let count = if cancel.is_some() { pfds.len() } else { 1 };
+    // SAFETY: `count` is at most the number of initialized pollfd entries.
+    let n = unsafe { libc::poll(pfds.as_mut_ptr(), count as libc::nfds_t, timeout_ms) };
     if n < 0 {
         return if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             Ready::Timeout
@@ -95,7 +163,10 @@ fn wait(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> Ready {
     if n == 0 {
         return Ready::Timeout;
     }
-    if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+    // Cancellation wins even when the TUN is simultaneously readable.
+    if pfds[1].revents != 0
+        || pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+    {
         return Ready::Gone;
     }
     Ready::Yes
@@ -103,20 +174,37 @@ fn wait(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> Ready {
 
 /// TUN → mesh: wait for packets, then read every one that is queued before
 /// waiting again.
-fn read_loop(fd: &OwnedFd, running: &AtomicBool) {
+fn read_loop(fd: &OwnedFd, running: &AtomicBool, cancel: Option<&UnixStream>) {
+    #[cfg(test)]
+    let _exit = tests::ReadExit;
     let raw = fd.as_raw_fd();
     let mut buf = [0u8; READ_BUF];
     while running.load(Ordering::Relaxed) {
-        match wait(raw, libc::POLLIN, POLL_MS) {
+        #[cfg(test)]
+        READ_WAITS.fetch_add(1, Ordering::Relaxed);
+        match wait(
+            raw,
+            libc::POLLIN,
+            if cancel.is_some() { -1 } else { POLL_MS },
+            cancel.map(AsRawFd::as_raw_fd),
+        ) {
             Ready::Timeout => continue,
             Ready::Gone => break,
             Ready::Yes => {}
         }
-        loop {
+        // A busy TUN may never reach WouldBlock. Check cancellation per packet
+        // so replacement cannot leave the old generation draining forever.
+        while running.load(Ordering::Relaxed) {
             // SAFETY: reads at most `buf.len()` bytes into `buf`.
             let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 crate::tun_bridge::send_packet(buf[..n as usize].to_vec());
+                #[cfg(test)]
+                AFTER_READ.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().as_mut() {
+                        hook();
+                    }
+                });
                 continue;
             }
             if n == 0 {
@@ -159,7 +247,7 @@ fn write_packet(fd: RawFd, packet: &[u8]) -> bool {
             std::io::ErrorKind::Interrupted => continue,
             std::io::ErrorKind::WouldBlock if !waited => {
                 waited = true;
-                match wait(fd, libc::POLLOUT, WRITE_WAIT_MS) {
+                match wait(fd, libc::POLLOUT, WRITE_WAIT_MS, None) {
                     Ready::Gone => return false,
                     _ => continue,
                 }
@@ -175,6 +263,467 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixDatagram;
 
+    static READ_EXITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    pub(super) static THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+    fn join_threads() {
+        let threads = std::mem::take(&mut *THREADS.lock().unwrap());
+        let mut panicked = false;
+        for thread in threads {
+            // Join every worker even if an earlier one panicked.
+            panicked |= thread.join().is_err();
+        }
+        if !std::thread::panicking() {
+            assert!(!panicked, "TUN worker panicked");
+        }
+    }
+
+    /// Lives through all teardown, including unwinding. A broken cancellation
+    /// path must fail the process rather than leave detached workers or hang CI.
+    struct Watchdog(
+        Option<std::sync::mpsc::Sender<()>>,
+        Option<std::thread::JoinHandle<()>>,
+    );
+
+    impl Watchdog {
+        fn new() -> Self {
+            let (done, wait) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                if wait.recv_timeout(Duration::from_secs(15)).is_err() {
+                    eprintln!("TUN regression test exceeded its 15-second watchdog");
+                    std::process::abort();
+                }
+            });
+            Self(Some(done), Some(thread))
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(());
+            let _ = self.1.take().unwrap().join();
+        }
+    }
+
+    // Declare after TEST_LOCK so even panic teardown retires every generation
+    // before the bridge can be replaced by another test. Watchdog drops last.
+    struct PumpScope {
+        _watchdog: Watchdog,
+    }
+
+    impl PumpScope {
+        fn new() -> Self {
+            Self {
+                _watchdog: Watchdog::new(),
+            }
+        }
+    }
+
+    impl Drop for PumpScope {
+        fn drop(&mut self) {
+            stop();
+            join_threads();
+        }
+    }
+
+    #[test]
+    fn teardown_waits_for_every_writer() {
+        let _watchdog = Watchdog::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _serial = runtime.block_on(crate::tun_bridge::TEST_LOCK.lock());
+        let (release1, wait1) = std::sync::mpsc::channel();
+        let (release2, wait2) = std::sync::mpsc::channel();
+        THREADS.lock().unwrap().extend([
+            std::thread::spawn(move || wait1.recv().unwrap()),
+            std::thread::spawn(move || wait2.recv().unwrap()),
+        ]);
+        let (done, finished) = std::sync::mpsc::channel();
+        let teardown = std::thread::spawn(move || {
+            join_threads();
+            done.send(()).unwrap();
+        });
+        let early = finished.recv_timeout(Duration::from_millis(30)).is_ok();
+        release1.send(()).unwrap();
+        let after_one = finished.recv_timeout(Duration::from_millis(30)).is_ok();
+        release2.send(()).unwrap();
+        teardown.join().unwrap();
+        // Clean up even in the RED implementation, without orphaning workers.
+        for thread in std::mem::take(&mut *THREADS.lock().unwrap()) {
+            thread.join().unwrap();
+        }
+        assert!(!early, "teardown returned while both writers were blocked");
+        assert!(
+            !after_one,
+            "teardown returned before the second writer exited"
+        );
+    }
+
+    pub(super) struct ReadExit;
+    impl Drop for ReadExit {
+        fn drop(&mut self) {
+            READ_EXITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn await_count(counter: &std::sync::atomic::AtomicUsize, target: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while counter.load(Ordering::Relaxed) < target {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader did not reach count {target}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_overlapping_start_retires_the_unpublished_reader() {
+        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
+        let _pump = PumpScope::new();
+        stop();
+        join_threads();
+        let exits = READ_EXITS.load(Ordering::Relaxed);
+        let waits = READ_WAITS.load(Ordering::Relaxed);
+        let (ours, peer) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let (entered, paused) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let starter = std::thread::spawn(move || {
+            BEFORE_PUBLISH.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                }));
+            });
+            start(ours.into());
+        });
+        paused.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The real reader is waiting, but its cancellation owner is not yet
+        // published. Stop must not miss this in-flight generation.
+        await_count(&READ_WAITS, waits + 1);
+        let (attempted, attempting) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            attempted.send(()).unwrap();
+            stop();
+            done.send(()).unwrap();
+        });
+        attempting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let returned_before_publication = finished.recv_timeout(Duration::from_millis(100)).is_ok();
+        release.send(()).unwrap();
+        starter.join().unwrap();
+        stopper.join().unwrap();
+        let left_running = RUNNING.lock().unwrap().is_some();
+        // Clean up even the split-lock counterfactual before asserting. Do not
+        // let a failing regression leave workers using another test's bridge.
+        stop();
+        join_threads();
+        assert!(
+            !returned_before_publication,
+            "stop returned before the in-flight start published its reader"
+        );
+        assert!(
+            !left_running,
+            "overlapping stop left the new reader running"
+        );
+        assert_eq!(READ_EXITS.load(Ordering::Relaxed), exits + 1);
+        assert!(peer.send(&mesh_packet(1)).is_err(), "TUN fd leaked");
+    }
+
+    #[test]
+    fn socket_allocation_failure_falls_back_to_forwarding_and_stop() {
+        const CHILD: &str = "MYCO_TUN_READER_EMFILE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tun_pump::tests::socket_allocation_failure_falls_back_to_forwarding_and_stop",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .spawn()
+                .unwrap();
+            // The child also has a watchdog; bound the parent independently.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "EMFILE child failed: {status}");
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "EMFILE child exceeded parent deadline"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
+        let _pump = PumpScope::new();
+        // RLIMIT_NOFILE is process-global: use a child so parallel tests and
+        // their existing bridge threads cannot be affected.
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+        let (_in_tx, in_rx) = std::sync::mpsc::channel();
+        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        let (ours, peer) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: valid pointers; only this child's soft limit is changed and
+        // it is restored immediately after the allocation attempt.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        let exhausted = libc::rlimit {
+            rlim_cur: 0,
+            ..limit
+        };
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &exhausted) },
+            0
+        );
+        start(ours.into());
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        assert!(RUNNING.lock().unwrap().as_ref().unwrap()._wake.is_none());
+        peer.send(&mesh_packet(4)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(packet) = out_rx.try_recv() {
+                assert_eq!(packet, mesh_packet(4));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fallback did not forward"
+            );
+            std::thread::yield_now();
+        }
+        stop();
+        await_count(&READ_EXITS, 1);
+        join_threads();
+        assert!(
+            peer.send(&mesh_packet(4)).is_err(),
+            "fallback leaked the TUN fd"
+        );
+        stop();
+    }
+
+    #[test]
+    fn cancellation_before_poll_wins_over_ready_packets() {
+        let _watchdog = Watchdog::new();
+        let (ours, peer) = UnixDatagram::pair().unwrap();
+        peer.send(&mesh_packet(1)).unwrap();
+        let (wake, cancel) = UnixStream::pair().unwrap();
+        drop(wake);
+        let before = std::time::Instant::now();
+        assert!(matches!(
+            wait(ours.as_raw_fd(), libc::POLLIN, -1, Some(cancel.as_raw_fd())),
+            Ready::Gone
+        ));
+        assert!(before.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn idle_reader_cancels_promptly_without_waiting_for_the_writer() {
+        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
+        let _pump = PumpScope::new();
+        let (ours, _peer) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let waits = READ_WAITS.load(Ordering::Relaxed);
+        let exits = READ_EXITS.load(Ordering::Relaxed);
+        start(ours.into());
+        await_count(&READ_WAITS, waits + 1);
+        let before = std::time::Instant::now();
+        stop();
+        await_count(&READ_EXITS, exits + 1);
+        let elapsed = before.elapsed();
+        join_threads();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "reader cancellation took {elapsed:?}"
+        );
+        println!("idle reader cancellation: {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn queued_burst_is_drained_in_order_with_one_poll() {
+        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
+        let _pump = PumpScope::new();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(256);
+        let (_in_tx, in_rx) = std::sync::mpsc::channel();
+        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        let (ours, peer) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        for tag in 0..128 {
+            peer.send(&mesh_packet(tag)).unwrap();
+        }
+        let (wake, cancel) = UnixStream::pair().unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let stop = PumpStop {
+            running: running.clone(),
+            _wake: Some(wake),
+        };
+        let initial = READ_WAITS.load(Ordering::Relaxed);
+        let reader = std::thread::spawn(move || {
+            let mut count = 0;
+            let mut stop = Some(stop);
+            AFTER_READ.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    count += 1;
+                    if count == 128 {
+                        drop(stop.take());
+                    }
+                }))
+            });
+            read_loop(&ours.into(), &running, Some(&cancel));
+        });
+        THREADS.lock().unwrap().push(reader);
+        join_threads();
+        for tag in 0..128 {
+            assert_eq!(out_rx.try_recv().unwrap(), mesh_packet(tag));
+        }
+        assert_eq!(
+            READ_WAITS.load(Ordering::Relaxed) - initial,
+            1,
+            "do not poll per packet"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_restarts_retire_the_reader_under_continuous_load() {
+        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
+        let _pump = PumpScope::new();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(65536);
+        let (_in_tx, in_rx) = std::sync::mpsc::channel();
+        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        let mut worst = Duration::ZERO;
+        let mut received = 0;
+        for _ in 0..12 {
+            let (ours, peer) = UnixDatagram::pair().unwrap();
+            ours.set_nonblocking(true).unwrap();
+            peer.set_nonblocking(true).unwrap();
+            start(ours.into());
+            let feeding = Arc::new(AtomicBool::new(true));
+            let sender = {
+                let feeding = feeding.clone();
+                std::thread::spawn(move || {
+                    let packet = mesh_packet(1);
+                    while feeding.load(Ordering::Relaxed) {
+                        match peer.send(&packet) {
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::yield_now()
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+            };
+            // Receive real traffic before replacing; keep feeding the old TUN
+            // until its reader has exited, so load cannot hide cancellation.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            for _ in 0..1000 {
+                while out_rx.try_recv().is_err() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                received += 1;
+            }
+            let exits = READ_EXITS.load(Ordering::Relaxed);
+            let (new, peer) = UnixDatagram::pair().unwrap();
+            new.set_nonblocking(true).unwrap();
+            let before = std::time::Instant::now();
+            start(new.into());
+            await_count(&READ_EXITS, exits + 1);
+            worst = worst.max(before.elapsed());
+            feeding.store(false, Ordering::Relaxed);
+            sender.join().unwrap();
+            while out_rx.try_recv().is_ok() {}
+            peer.send(&mesh_packet(9)).unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                mesh_packet(9)
+            );
+            stop();
+            await_count(&READ_EXITS, exits + 2);
+            join_threads();
+        }
+        assert!(
+            worst < Duration::from_millis(100),
+            "loaded replacement took {worst:?}"
+        );
+        println!(
+            "12 loaded restarts, {received} packets consumed, worst reader retirement: {worst:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reader_has_no_periodic_wakeups() {
+        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
+        let _pump = PumpScope::new();
+        stop();
+        join_threads();
+        READ_WAITS.store(0, Ordering::Relaxed);
+        let (ours, _peer) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        start(ours.into());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while READ_WAITS.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader never entered wait"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(3 * POLL_MS as u64));
+        let waits = READ_WAITS.load(Ordering::Relaxed);
+        stop();
+        join_threads();
+        assert_eq!(
+            waits, 1,
+            "idle reader must stay in its first wait until cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_a_reader_before_draining_the_remaining_queue() {
+        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
+        let _pump = PumpScope::new();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+        let (_in_tx, in_rx) = std::sync::mpsc::channel();
+        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        let (ours, peer) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        for tag in 1..=8 {
+            peer.send(&mesh_packet(tag)).unwrap();
+        }
+        let (wake, cancel) = UnixStream::pair().unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let stop = PumpStop {
+            running: running.clone(),
+            _wake: Some(wake),
+        };
+        let reader = std::thread::spawn(move || {
+            let mut stop = Some(stop);
+            AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(move || drop(stop.take()))));
+            read_loop(&ours.into(), &running, Some(&cancel));
+        });
+        THREADS.lock().unwrap().push(reader);
+        join_threads();
+        assert_eq!(out_rx.try_recv().unwrap(), mesh_packet(1));
+        assert!(
+            out_rx.try_recv().is_err(),
+            "cancelled reader drained packets after stop"
+        );
+    }
+
     fn mesh_packet(tag: u8) -> Vec<u8> {
         let mut p = vec![0u8; 60];
         p[0] = 0x60; // IPv6
@@ -188,6 +737,7 @@ mod tests {
     #[tokio::test]
     async fn packets_cross_both_ways_and_a_restart_releases_the_old_tunnel() {
         let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
+        let _pump = PumpScope::new();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         crate::tun_bridge::install(out_tx, in_rx, 1143);
@@ -229,16 +779,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got[59], 5);
-        std::thread::sleep(Duration::from_millis(3 * POLL_MS as u64));
+        // Join exactly the retired generation; the replacement is still live.
+        let old: Vec<_> = THREADS.lock().unwrap().drain(..2).collect();
+        for thread in old {
+            thread.join().unwrap();
+        }
         assert!(
             theirs.send(&mesh_packet(1)).is_err(),
             "the old pump should have closed its descriptor"
         );
 
         stop();
-        // Let the threads see the flag and leave before the lock is released:
-        // a writer still waiting on the bridge would take the next test's
-        // packet.
-        std::thread::sleep(Duration::from_millis(3 * POLL_MS as u64));
+        // Observe retirement, not an assumed timeout, before releasing TEST_LOCK.
+        join_threads();
     }
 }
