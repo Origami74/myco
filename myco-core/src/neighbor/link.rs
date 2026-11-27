@@ -1184,6 +1184,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reachability_restoration_retains_wake_before_supervisor_waits() {
+        let d = dir();
+        let links = Links::open(&d);
+        let mut changes = links.watch();
+        // A carrier becomes reachable between the scan and changed().await.
+        assert!(!links.reachable("peer"));
+        links.mark_seen("peer");
+        assert!(changes.has_changed().unwrap());
+        changes.changed().await.unwrap();
+        assert!(links.reachable("peer"));
+        links.mark_seen("peer");
+        assert!(
+            !changes.has_changed().unwrap(),
+            "healthy refresh is not a change"
+        );
+        links
+            .seen
+            .lock()
+            .unwrap()
+            .insert("peer".into(), std::time::Instant::now() - REACHABLE_FOR);
+        assert!(!links.reachable("peer"));
+        links.mark_seen("peer");
+        assert!(
+            changes.has_changed().unwrap(),
+            "expired peer must wake followers"
+        );
+        changes.changed().await.unwrap();
+        assert!(links.reachable("peer"));
+        drop(links);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn hmac_matches_rfc_4231() {
         assert_eq!(

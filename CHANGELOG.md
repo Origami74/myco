@@ -100,6 +100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allocation fails, the reader retains its previous timed wait. The writer's
   bridge wait is unchanged.
 
+- **Neighborhood subscriptions no longer poll every 15 seconds** while idle
+  or following healthy peers. Link changes and completed follows wake the
+  supervisor; failed follows still retry with bounded backoff.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

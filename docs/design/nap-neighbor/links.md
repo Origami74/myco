@@ -152,3 +152,21 @@ refused, and a name is checked again after DNS. Answers are read up to
 Every 30 s, Myco asks each peer for its offer. An answer marks the link
 reachable for 120 s ("Here now") and refreshes the peer's endpoints. It
 carries no name.
+
+## Following neighborhood subscriptions
+
+Each open neighborhood subscription follows its reachable carrying links.
+The supervisor subscribes to link changes before scanning them, so a link
+or restored reachability cannot arrive between the scan and the wait
+unnoticed. With no change or completed child, it stays parked: there is no
+periodic supervisor watchdog, even while healthy follows remain open.
+
+Child tasks are joined, including panics. A task ID identifies each follow
+generation; completion of a removed link's task cannot retire a replacement
+with the same link ID. Short failures retry from 250 ms, doubling up to
+15 s. A follow held for at least 15 s resets that backoff; a panic waits
+15 s before recovery. Removing a link aborts its follow or retry sleeper.
+Closing the subscription aborts all children and its local keeper, even
+if the supervisor has not yet been polled. Presence's 30-second offer
+requests and the outer standing-update watcher are separate, unchanged
+lifecycles.

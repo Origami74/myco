@@ -1661,53 +1661,8 @@ impl Neighbors {
                 }
             }
         });
-        let supervise = tokio::spawn(async move {
-            let _keep = AbortOnDrop(keep);
-            let mut changes = links.watch();
-            // Told when a follow ends (and whether it held a while), so it
-            // is tried again without waiting for anything else to change.
-            let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
-            let mut following: BTreeMap<String, AbortOnDrop> = BTreeMap::new();
-            let mut failures: BTreeMap<String, u32> = BTreeMap::new();
-            loop {
-                let carrying = links.carrying(n);
-                following.retain(|id, task| {
-                    !task.0.is_finished() && carrying.iter().any(|l| &l.id == id)
-                });
-                failures.retain(|id, _| carrying.iter().any(|l| &l.id == id));
-                for link in carrying {
-                    if following.contains_key(&link.id) || !links.reachable(&link.id) {
-                        continue;
-                    }
-                    let id = link.id.clone();
-                    let fails = failures.entry(id.clone()).or_default();
-                    let task = tokio::spawn(follow_link(
-                        links.clone(),
-                        link,
-                        n,
-                        filters.clone(),
-                        tx.clone(),
-                        retry_after(*fails),
-                        ended_tx.clone(),
-                    ));
-                    *fails = fails.saturating_add(1);
-                    following.insert(id, AbortOnDrop(task));
-                }
-                // A link that drops out is retried when it is back in reach,
-                // one that ended after its wait, and a quiet one now and then
-                // in case it never said.
-                tokio::select! {
-                    _ = changes.changed() => {}
-                    Some((id, held)) = ended.recv() => {
-                        if held {
-                            failures.remove(&id);
-                        }
-                    }
-                    _ = tokio::time::sleep(RETRY_FOLLOW) => {}
-                }
-            }
-        });
-        Some((AbortOnDrop(supervise), again))
+        let supervise = follow_supervisor::start(links, n, filters, tx, keep);
+        Some((supervise, again))
     }
 }
 
@@ -1717,65 +1672,57 @@ pub const MAX_LINK_BACKLOG: usize = 1000;
 /// Events a follow holds between the links' sockets and the keeper.
 const FOLLOW_QUEUE: usize = 256;
 
-/// How long a follow that ended `failures` times in a row waits before the
-/// next try: soon at first — a link just set up may not be finished on the
-/// peer's side yet — then longer, up to [`RETRY_FOLLOW`].
-fn retry_after(failures: u32) -> std::time::Duration {
-    std::time::Duration::from_millis(250)
-        .saturating_mul(1u32 << failures.min(10))
-        .min(RETRY_FOLLOW)
-}
+#[path = "follow_supervisor.rs"]
+mod follow_supervisor;
+pub(super) use follow_supervisor::AbortOnDrop;
 
-/// Follow one link until it fails or ends, wait `wait` unless it held a
-/// while, then say so on `ended`: the supervisor in
-/// [`Neighbors::follow_links`] decides whether to try again.
-async fn follow_link(
-    links: Arc<super::link::Links>,
-    link: super::link::Link,
-    n: NeighborhoodId,
-    filters: Vec<Filter>,
-    tx: tokio::sync::mpsc::Sender<(String, Event)>,
-    wait: std::time::Duration,
-    ended: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
-) {
-    let id = link.id.clone();
-    let seen = links.clone();
-    let started = std::time::Instant::now();
-    // This link's events, tagged with it on their way to the keeper.
-    let (link_tx, mut link_rx) = tokio::sync::mpsc::channel::<Event>(FOLLOW_QUEUE);
-    let tag = async {
-        while let Some(event) = link_rx.recv().await {
-            if tx.send((id.clone(), event)).await.is_err() {
-                break;
+impl follow_supervisor::Links for super::link::Links {
+    type Link = super::link::Link;
+    /// Each event with the link it came over: a signal counts against
+    /// that link's budget.
+    type Event = (String, Event);
+    type Filter = Filter;
+    type Neighborhood = NeighborhoodId;
+
+    fn watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch()
+    }
+    fn carrying(&self, n: NeighborhoodId) -> Vec<Self::Link> {
+        self.carrying(n)
+    }
+    fn id(link: &Self::Link) -> &str {
+        &link.id
+    }
+    fn reachable(&self, id: &str) -> bool {
+        self.reachable(id)
+    }
+
+    async fn follow(
+        self: Arc<Self>,
+        link: Self::Link,
+        n: NeighborhoodId,
+        filters: Vec<Filter>,
+        tx: tokio::sync::mpsc::Sender<(String, Event)>,
+    ) {
+        let id = link.id.clone();
+        // This link's events, tagged with it on their way to the keeper.
+        let (link_tx, mut link_rx) = tokio::sync::mpsc::channel::<Event>(FOLLOW_QUEUE);
+        let tag = async {
+            while let Some(event) = link_rx.recv().await {
+                if tx.send((id.clone(), event)).await.is_err() {
+                    break;
+                }
             }
+        };
+        let follow = super::wire::follow(&link, n, &filters, link_tx, || {
+            tracing::info!(link = %id, "following peer");
+            self.mark_seen(&id)
+        });
+        let (result, ()) = tokio::join!(follow, tag);
+        match result {
+            Ok(()) => tracing::info!(link = %id, "stopped following peer"),
+            Err(e) => tracing::info!(link = %id, error = %e, "could not follow peer"),
         }
-    };
-    let follow = super::wire::follow(&link, n, &filters, link_tx, || {
-        tracing::info!(link = %id, "following peer");
-        seen.mark_seen(&id)
-    });
-    let (result, ()) = tokio::join!(follow, tag);
-    match result {
-        Ok(()) => tracing::info!(link = %link.id, "stopped following peer"),
-        Err(e) => tracing::info!(link = %link.id, error = %e, "could not follow peer"),
-    }
-    let held = started.elapsed() >= RETRY_FOLLOW;
-    if !held {
-        tokio::time::sleep(wait).await;
-    }
-    let _ = ended.send((link.id, held));
-}
-
-/// How long before a quiet follow is looked at again, and the longest an
-/// ended one waits to be tried again.
-const RETRY_FOLLOW: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Aborts its task when dropped.
-pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
