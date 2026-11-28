@@ -195,6 +195,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than loading the whole file first. This reduces temporary memory and disk
   work during byte-range requests; it is not a measured battery-life claim.
 
+- **Pending intent requests keep only reply correlation.** Validated invoke
+  and launch requests no longer retain a second copy of the incoming wire
+  fields, including ignored fields. Cloning a pending request keeps the same
+  type, optional ID, validated values and reply behavior without copying those
+  discarded fields.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
