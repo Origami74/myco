@@ -230,7 +230,13 @@ impl BlossomUploader {
     }
 
     /// One `PUT <server>/upload`: what the server confirmed it stored.
-    async fn put(&self, server: &str, blob: &UploadBlob, auth: &str) -> Result<Stored, PutFailure> {
+    async fn put(
+        &self,
+        server: &str,
+        blob: &UploadBlob,
+        auth: &str,
+        payload: &mut Option<axum::body::Bytes>,
+    ) -> Result<Stored, PutFailure> {
         if self.guard
             && (!server.starts_with("https://") || !crate::outbox::dials_public(server).await)
         {
@@ -242,7 +248,11 @@ impl BlossomUploader {
             .map_err(|r| PutFailure::Failed(r.to_string()))?
             .header(reqwest::header::AUTHORIZATION, auth)
             .header(reqwest::header::CONTENT_TYPE, &blob.mime)
-            .body(blob.bytes.clone())
+            .body(
+                payload
+                    .get_or_insert_with(|| axum::body::Bytes::from(blob.bytes.clone()))
+                    .clone(),
+            )
             .send()
             .await
             .map_err(|e| {
@@ -324,9 +334,12 @@ impl BlossomUploader {
 
         let mut failures: Vec<PutFailure> = Vec::new();
         let mut described: Vec<String> = Vec::new();
+        // Copy only once, after signing and the first request's reach checks.
+        // Bytes clones share that allocation across retries and the mirror.
+        let mut payload = None;
         let primary = async {
             for (i, server) in servers.iter().enumerate() {
-                match self.put(server, blob, &header).await {
+                match self.put(server, blob, &header, &mut payload).await {
                     Ok(stored) => return Some((i, stored)),
                     Err(why) => {
                         described.push(why.describe(server));
@@ -356,7 +369,7 @@ impl BlossomUploader {
         // refuses a server that stored anything else).
         let mirror = async {
             for server in servers.iter().skip(i + 1) {
-                if let Ok(copy) = self.put(server, blob, &header).await {
+                if let Ok(copy) = self.put(server, blob, &header, &mut payload).await {
                     return Some(copy.url);
                 }
             }
@@ -593,6 +606,10 @@ fn said_no(e: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
+#[path = "blossom_upload/allocation_tests.rs"]
+mod allocation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use myco_napplet_runtime::testing::{OutboxFixture, TestSigner};
@@ -755,7 +772,7 @@ mod tests {
 
     /// A Blossom server on loopback: `PUT /upload` records what it was sent
     /// and answers with a descriptor — honest, or naming `lie` as the hash.
-    async fn fake_blossom(lie: Option<String>, refuse: bool) -> (String, Seen) {
+    pub(super) async fn fake_blossom(lie: Option<String>, refuse: bool) -> (String, Seen) {
         use axum::{body::Bytes, http::HeaderMap, routing::put, Router};
         let seen: Seen = Arc::default();
         let record = seen.clone();
@@ -803,7 +820,7 @@ mod tests {
 
     /// An uploader over in-memory seams, with `servers` as the defaults.
     /// The returned flag is offline-only.
-    fn uploader(
+    pub(super) fn uploader(
         relay: Arc<dyn RelayBackend>,
         signer: Arc<dyn Signer>,
         servers: Vec<String>,
@@ -823,11 +840,11 @@ mod tests {
         (up, offline)
     }
 
-    fn mem_relay() -> Arc<dyn RelayBackend> {
+    pub(super) fn mem_relay() -> Arc<dyn RelayBackend> {
         Arc::new(nsite_deck::testing::MemRelay::new())
     }
 
-    fn blob(bytes: &[u8]) -> UploadBlob {
+    pub(super) fn blob(bytes: &[u8]) -> UploadBlob {
         UploadBlob {
             bytes: bytes.to_vec(),
             sha256: nsite_deck::sync::sha256_hex(bytes),

@@ -121,6 +121,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Preserve expiry/refund accounting and refuse oversized charges without
   overflowing. This reduces upload-path work, not idle wakeups; no battery
   improvement has been measured.
+### Performance
+
+- Reuse one shared request-body allocation across Blossom upload retries and
+  mirroring instead of copying the entire payload for each server attempt.
 
 ### Added
 
