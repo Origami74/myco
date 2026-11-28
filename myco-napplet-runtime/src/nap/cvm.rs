@@ -195,6 +195,7 @@ impl Cvm {
         let endpoint = Arc::new(Endpoint {
             push: session.streamer().map(|s| s.push.clone()),
             servers: Mutex::new(HashMap::new()),
+            closed: tokio::sync::watch::channel(false).0,
             pending: Arc::new(AtomicU64::new(0)),
         });
         endpoints.insert(id, endpoint.clone());
@@ -240,13 +241,19 @@ impl Cvm {
 struct Endpoint {
     push: Option<Push>,
     servers: Mutex<HashMap<PublicKey, Arc<ServerSession>>>,
+    /// Retained cancellation for startup, synchronized with server admission.
+    closed: tokio::sync::watch::Sender<bool>,
     /// Requests waiting, across this window's servers.
     pending: Arc<AtomicU64>,
 }
 
 impl Endpoint {
     fn shutdown(&self) {
-        let servers: Vec<_> = self.servers.lock().unwrap().drain().collect();
+        let servers: Vec<_> = {
+            let mut servers = self.servers.lock().unwrap();
+            self.closed.send_replace(true);
+            servers.drain().collect()
+        };
         for (_, server) in servers {
             server.shutdown();
         }
@@ -894,6 +901,19 @@ async fn open(
     endpoint: &Arc<Endpoint>,
     server: &ServerRef,
 ) -> Result<Arc<ServerSession>, &'static str> {
+    let mut closed = endpoint.closed.subscribe();
+    tokio::select! {
+        biased;
+        _ = closed.wait_for(|closed| *closed) => Err(SESSION_CLOSED),
+        result = open_session(cvm, endpoint, server) => result,
+    }
+}
+
+async fn open_session(
+    cvm: &Arc<Cvm>,
+    endpoint: &Arc<Endpoint>,
+    server: &ServerRef,
+) -> Result<Arc<ServerSession>, &'static str> {
     if let Some(existing) = endpoint.servers.lock().unwrap().get(&server.pubkey) {
         return Ok(existing.clone());
     }
@@ -953,6 +973,11 @@ async fn open(
     *session.listen.lock().unwrap() = Some(listen);
 
     let mut servers = endpoint.servers.lock().unwrap();
+    // Shutdown and admission use the same lock: no late session can escape
+    // the drain, even if the listen finishes while cancellation is signalled.
+    if *endpoint.closed.borrow() {
+        return Err(SESSION_CLOSED);
+    }
     // Opened twice at once: the first one in wins, the other is dropped.
     if let Some(existing) = servers.get(&server.pubkey) {
         return Ok(existing.clone());

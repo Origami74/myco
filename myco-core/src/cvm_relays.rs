@@ -175,13 +175,15 @@ async fn listen_on(
 ) -> CvmListen {
     let json = filters_json(filters);
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(urls.len().max(1));
-    let mut tasks = Vec::new();
+    // Own tasks before the readiness await: cancelling startup must abort
+    // subscriptions too, not detach their JoinHandles.
+    let mut tasks = AbortOnDrop(Vec::new());
     for url in urls {
         let json = json.clone();
         let deliver = deliver.clone();
         let ready = ready_tx.clone();
         let offline = offline.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.0.push(tokio::spawn(async move {
             // Kept open until the listen is dropped (the task aborted),
             // reconnecting after a relay drops it.
             loop {
@@ -229,7 +231,7 @@ async fn listen_on(
     // Live on one relay is enough to publish: the server answers on the
     // relays it was asked on, and the listen covers all of them.
     let _ = tokio::time::timeout(LISTEN_READY, ready_rx.recv()).await;
-    CvmListen::new(AbortOnDrop(tasks))
+    CvmListen::new(tasks)
 }
 
 /// The publish itself, on relays already cleared for dialling: one task per
@@ -286,6 +288,58 @@ mod tests {
         let url = format!("ws://{}", listener.local_addr().unwrap());
         tokio::spawn(crate::mesh_relay::serve_on(store, listener));
         url
+    }
+
+    /// A real WebSocket peer that records requests but deliberately withholds EOSE.
+    async fn recording_relay() -> (String, mpsc::UnboundedReceiver<serde_json::Value>) {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(frame)) = ws.next().await {
+                let Ok(text) = frame.to_text() else { continue };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                    continue;
+                };
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        (url, rx)
+    }
+
+    async fn next_frame(rx: &mut mpsc::UnboundedReceiver<serde_json::Value>) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("no relay frame before deadline")
+            .expect("relay closed")
+    }
+
+    #[tokio::test]
+    async fn cancelling_listen_before_eose_closes_its_subscription() {
+        let (url, mut frames) = recording_relay().await;
+        let pending = tokio::spawn(async move {
+            listen_on(
+                vec![url],
+                &[Filter::new().kind(Kind::TextNote)],
+                Arc::new(|_| {}),
+                Arc::new(|| false),
+            )
+            .await
+        });
+        let req = next_frame(&mut frames).await;
+        assert_eq!(req[0], "REQ");
+        assert!(!pending.is_finished(), "listen returned without EOSE");
+        pending.abort();
+        assert!(matches!(pending.await, Err(e) if e.is_cancelled()));
+        assert_eq!(
+            next_frame(&mut frames).await,
+            serde_json::json!(["CLOSE", req[1]])
+        );
     }
 
     fn addressed(to: &Keys, n: u32) -> Event {

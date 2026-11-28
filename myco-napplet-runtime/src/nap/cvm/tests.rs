@@ -41,6 +41,35 @@ struct Net {
     /// No relay takes a message with this method (to the auto-initializing
     /// server): published nowhere.
     refuse_method: Mutex<Option<String>>,
+    discovery_gate: Mutex<Option<Arc<StartupGate>>>,
+    listen_gate: Mutex<Option<Arc<StartupGate>>>,
+}
+
+struct StartupGate {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl StartupGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    async fn pause(&self) {
+        self.entered.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+    }
+
+    async fn wait(&self) {
+        tokio::time::timeout(Duration::from_secs(1), self.entered.acquire())
+            .await
+            .expect("startup did not reach the gate")
+            .unwrap()
+            .forget();
+    }
 }
 
 impl Net {
@@ -145,6 +174,10 @@ impl CvmRelays for Net {
         vec![RELAY.to_string()]
     }
     async fn discovery_relays(&self) -> Vec<String> {
+        let gate = self.discovery_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
         let mut out = self.default_relays();
         out.extend(self.user_relays.lock().unwrap().iter().cloned());
         out
@@ -212,7 +245,14 @@ impl CvmRelays for Net {
             .lock()
             .unwrap()
             .push((filters, deliver, alive.clone()));
-        CvmListen::new(alive)
+        // Only this seam's owned handle is cancellation-safe; this does not
+        // assert anything about resources allocated by PoolCvmRelays.
+        let listen = CvmListen::new(alive);
+        let gate = self.listen_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
+        listen
     }
 }
 
@@ -290,6 +330,142 @@ async fn sent(net: &Net, server: &Keys, n: usize) -> Vec<(Event, Value)> {
 fn tools_call(id: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
            "params": {"name": "echo", "arguments": {"x": 1}}})
+}
+
+#[tokio::test]
+async fn closing_a_window_cancels_discovery_before_startup_is_released() {
+    let net = Net::new();
+    let gate = StartupGate::new();
+    *net.discovery_gate.lock().unwrap() = Some(gate.clone());
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let pending = spawn_call(
+        &ctx,
+        &s,
+        req("starting", &Keys::generate(), tools_call(json!(1)), None),
+    );
+    gate.wait().await;
+
+    ctx.cvm.end_window(s.work().session().id().unwrap());
+    let result = tokio::time::timeout(Duration::from_millis(250), pending)
+        .await
+        .expect("window close must cancel discovery without releasing startup")
+        .unwrap();
+    assert_eq!(result["error"], SESSION_CLOSED);
+    assert_eq!(ctx.cvm.open_windows(), 0);
+    assert!(net.published.lock().unwrap().is_empty());
+    assert_eq!(net.live_listeners(), 0);
+
+    gate.release.add_permits(1);
+    tokio::task::yield_now().await;
+    assert!(net.queried_on.lock().unwrap().is_empty());
+    assert!(net.published.lock().unwrap().is_empty());
+    assert_eq!(net.live_listeners(), 0);
+}
+
+#[tokio::test]
+async fn closing_an_endpoint_drops_concurrent_listen_startups() {
+    let net = Net::new();
+    let gate = StartupGate::new();
+    *net.listen_gate.lock().unwrap() = Some(gate.clone());
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let server = Keys::generate();
+    let first = spawn_call(&ctx, &s, req("first", &server, tools_call(json!(1)), None));
+    let second = spawn_call(&ctx, &s, req("second", &server, tools_call(json!(2)), None));
+    gate.wait().await;
+    gate.wait().await;
+    assert_eq!(net.live_listeners(), 2);
+    let endpoint = ctx.cvm.existing_endpoint(&s).unwrap();
+
+    endpoint.shutdown();
+    endpoint.shutdown();
+    for pending in [first, second] {
+        let result = tokio::time::timeout(Duration::from_millis(250), pending)
+            .await
+            .expect("endpoint close must drop listen startup without releasing it")
+            .unwrap();
+        assert_eq!(result["error"], SESSION_CLOSED);
+    }
+    assert_eq!(net.live_listeners(), 0);
+    assert!(net.published.lock().unwrap().is_empty());
+    assert!(endpoint.servers.lock().unwrap().is_empty());
+
+    // Closure is retained even for a subscriber created after shutdown.
+    assert!(matches!(
+        open(
+            &ctx.cvm,
+            &endpoint,
+            &ServerRef {
+                pubkey: server.public_key(),
+                relays: vec![]
+            }
+        )
+        .await,
+        Err(SESSION_CLOSED)
+    ));
+    gate.release.add_permits(2);
+    tokio::task::yield_now().await;
+    assert_eq!(net.live_listeners(), 0);
+    assert!(net.published.lock().unwrap().is_empty());
+    assert!(endpoint.servers.lock().unwrap().is_empty());
+    let id = s.work().session().id().unwrap();
+    ctx.cvm.end_window(id);
+    ctx.cvm.end_window(id);
+    assert_eq!(ctx.cvm.open_windows(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_opens_keep_one_session_and_closing_preserves_other_windows() {
+    let net = Net::new();
+    let gate = StartupGate::new();
+    *net.listen_gate.lock().unwrap() = Some(gate.clone());
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let (other, _) = window();
+    let server = Keys::generate();
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/test"});
+    let first = spawn_call(&ctx, &s, req("first", &server, notification.clone(), None));
+    let second = spawn_call(&ctx, &s, req("second", &server, notification.clone(), None));
+    gate.wait().await;
+    gate.wait().await;
+    gate.release.add_permits(2);
+    for pending in [first, second] {
+        assert!(pending.await.unwrap().get("error").is_none());
+    }
+    assert_eq!(net.live_listeners(), 1);
+    let messages = net.sent_to(&server);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].0.pubkey, messages[1].0.pubkey);
+
+    *net.listen_gate.lock().unwrap() = None;
+    let waiting = spawn_call(
+        &ctx,
+        &other,
+        req(
+            "other",
+            &server,
+            tools_call(json!(3)),
+            Some(json!({"initialize": false})),
+        ),
+    );
+    let messages = sent(&net, &server, 3).await;
+    assert_eq!(net.live_listeners(), 2);
+    let id = s.work().session().id().unwrap();
+    ctx.cvm.end_window(id);
+    ctx.cvm.end_window(id);
+    assert_eq!(ctx.cvm.open_windows(), 1);
+    assert_eq!(net.live_listeners(), 1);
+    net.reply(
+        &server,
+        &messages[2].0,
+        json!({"jsonrpc": "2.0", "id": 3, "result": {}}),
+        vec![],
+    );
+    assert!(waiting.await.unwrap().get("error").is_none());
+    assert_eq!(net.live_listeners(), 1);
+    ctx.cvm.end_window(other.work().session().id().unwrap());
+    assert_eq!(net.live_listeners(), 0);
 }
 
 #[tokio::test]

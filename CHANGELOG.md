@@ -175,6 +175,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   started or rebuilt while the app is backgrounded initializes its radio in
   low-power scan mode before handing it to native code; visible starts keep
   low-latency scanning.
+- **Closing a napplet window cancels ContextVM session startup.** Calls
+  still looking up relays or starting a listen answer `session closed`
+  without waiting for startup to finish. A closed endpoint cannot admit a
+  late session; other windows keep their sessions.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up
