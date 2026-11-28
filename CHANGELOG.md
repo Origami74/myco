@@ -125,6 +125,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Reuse one shared request-body allocation across Blossom upload retries and
   mirroring instead of copying the entire payload for each server attempt.
+### Performance
+
+- Convert incoming internet relay events directly into verified core events,
+  retaining their owned content buffer instead of building an intermediate
+  JSON object. Existing parsing and signature-verification behavior is preserved.
 
 ### Added
 
