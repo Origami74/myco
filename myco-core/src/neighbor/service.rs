@@ -382,7 +382,7 @@ async fn relay_session(
             live = None;
         }
         let idle_at = guard.idle_at();
-        let replies: Vec<serde_json::Value> = tokio::select! {
+        let replies: Vec<String> = tokio::select! {
             // The link ended or stopped carrying `n`: so does this socket.
             still = guard.changed(&link.id, n) => {
                 if !still {
@@ -422,10 +422,10 @@ async fn relay_session(
                         if !neighbors.offer(n).is_some_and(|o| o.relay_write) {
                             vec![serde_json::json!([
                                 "OK", id, false, "restricted: no relay writes here"
-                            ])]
+                            ]).to_string()]
                         } else {
                             let took = neighbors.receive(n, event, &link.id, ttl).await;
-                            vec![serde_json::json!(["OK", id, took, ""])]
+                            vec![serde_json::json!(["OK", id, took, ""]).to_string()]
                         }
                     }
                     Some("REQ") if !neighbors.offer(n).is_some_and(|o| o.relay_read) => {
@@ -436,7 +436,7 @@ async fn relay_session(
                         }
                         vec![serde_json::json!([
                             "CLOSED", sub, "restricted: no relay reads here"
-                        ])]
+                        ]).to_string()]
                     }
                     Some("REQ")
                         if msg.get(1).and_then(|v| v.as_str()).is_some_and(|sub| {
@@ -463,13 +463,13 @@ async fn relay_session(
                             .skip(2)
                             .filter_map(|v| serde_json::from_value(v.clone()).ok())
                             .collect();
-                        let mut out: Vec<serde_json::Value> = neighbors
+                        let mut out: Vec<String> = neighbors
                             .link_backlog(n, &filters)
                             .await
                             .into_iter()
-                            .map(|e| serde_json::json!(["EVENT", sub, e]))
+                            .map(|e| super::frames::delivery(&sub, &e))
                             .collect();
-                        out.push(serde_json::json!(["EOSE", sub]));
+                        out.push(serde_json::json!(["EOSE", sub]).to_string());
                         if let Some(sub) = sub.as_str() {
                             open.insert(sub.to_string(), filters);
                         }
@@ -494,7 +494,7 @@ async fn relay_session(
                     let any = nostr::filter::MatchEventOptions::new();
                     open.iter()
                         .filter(|(_, fs)| fs.iter().any(|f| f.match_event(&kept.event, any)))
-                        .map(|(sub, _)| serde_json::json!(["EVENT", sub, kept.event]))
+                        .map(|(sub, _)| super::frames::delivery(sub, &kept.event))
                         .collect()
                 }
                 Ok(_) => continue,
@@ -513,7 +513,7 @@ async fn relay_session(
             },
         };
         for reply in replies {
-            if socket.send(Message::text(reply.to_string())).await.is_err() {
+            if socket.send(Message::text(reply)).await.is_err() {
                 return;
             }
         }

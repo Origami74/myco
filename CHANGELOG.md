@@ -273,6 +273,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ordering and same-timestamp tie-breaks are unchanged.
 - Neighborhood napplet uploads borrow the decoded file buffer instead of
   cloning it before storage, avoiding an extra copy of up to 16 MiB.
+- **Neighborhood relay events use less temporary memory.** Backlog, live
+  delivery and outgoing posts serialize borrowed events directly, without
+  building an intermediate JSON tree; relay messages and ordering stay the same.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

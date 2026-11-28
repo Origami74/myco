@@ -146,10 +146,8 @@ pub async fn send(link: &Link, n: NeighborhoodId, ttl: u8, event: &Event) -> any
     for url in relay_urls(link) {
         let attempt = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
             let mut ws = open(link, &scoped(&url, n, ttl)).await?;
-            ws.send(Message::text(
-                serde_json::json!(["EVENT", event]).to_string(),
-            ))
-            .await?;
+            ws.send(Message::text(super::frames::publish(event)))
+                .await?;
             while let Some(frame) = ws.next().await {
                 let Message::Text(text) = frame? else {
                     continue;
