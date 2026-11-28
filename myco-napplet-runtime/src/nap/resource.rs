@@ -161,31 +161,38 @@ async fn bytes(ctx: &NapContext, session: &Session, message: &Envelope) -> Envel
     }
 }
 
+/// Validate before borrowing the strings for processing. Scan types before
+/// the size cap: even an oversized batch must report a non-string first.
+fn batch_urls<'a>(
+    message: &'a Envelope,
+    missing: &'static str,
+) -> Result<impl ExactSizeIterator<Item = &'a str>, Failure> {
+    let items = message
+        .field("urls")
+        .and_then(|v| v.as_array())
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| Failure::new("invalid-request", missing))?;
+    if items.iter().any(|item| !item.is_string()) {
+        return Err(Failure::new("invalid-request", "urls must be strings"));
+    }
+    if items.len() > MAX_URLS {
+        return Err(Failure::new(
+            "too-large",
+            format!("at most {MAX_URLS} urls per request"),
+        ));
+    }
+    Ok(items
+        .iter()
+        .map(|item| item.as_str().expect("validated URL string")))
+}
+
 /// `resource.bytesMany` — each URL as if it were its own `bytes`, in order;
 /// one failure never discards its siblings.
 async fn bytes_many(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
-    let urls: Vec<String> = match message.field("urls").and_then(|v| v.as_array()) {
-        Some(items) if !items.is_empty() => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item.as_str() {
-                    Some(url) => out.push(url.to_string()),
-                    None => {
-                        return error_for(message, "invalid-request", Some("urls must be strings"))
-                    }
-                }
-            }
-            out
-        }
-        _ => return error_for(message, "invalid-request", Some("bytesMany needs urls")),
+    let urls = match batch_urls(message, "bytesMany needs urls") {
+        Ok(urls) => urls,
+        Err(e) => return error_for(message, e.code, e.message.as_deref()),
     };
-    if urls.len() > MAX_URLS {
-        return error_for(
-            message,
-            "too-large",
-            Some(&format!("at most {MAX_URLS} urls per request")),
-        );
-    }
 
     let mut items = Vec::with_capacity(urls.len());
     let mut total = 0usize;
@@ -197,7 +204,7 @@ async fn bytes_many(ctx: &NapContext, session: &Session, message: &Envelope) -> 
             }));
             continue;
         }
-        let item = match fetch(ctx, session, &url).await {
+        let item = match fetch(ctx, session, url).await {
             Ok(Fetched { mime, len, sha }) => {
                 record(session, &sha);
                 total += len;
@@ -224,31 +231,13 @@ async fn bytes_many(ctx: &NapContext, session: &Session, message: &Envelope) -> 
 /// `bytes` would refuse. Nothing is transferred, stored, or marked kept.
 /// `available` is `"yes"`, `"no"` or `"unknown"`, a report at this moment.
 async fn check(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
-    let urls: Vec<String> = match message.field("urls").and_then(|v| v.as_array()) {
-        Some(items) if !items.is_empty() => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item.as_str() {
-                    Some(url) => out.push(url.to_string()),
-                    None => {
-                        return error_for(message, "invalid-request", Some("urls must be strings"))
-                    }
-                }
-            }
-            out
-        }
-        _ => return error_for(message, "invalid-request", Some("check needs urls")),
+    let urls = match batch_urls(message, "check needs urls") {
+        Ok(urls) => urls,
+        Err(e) => return error_for(message, e.code, e.message.as_deref()),
     };
-    if urls.len() > MAX_URLS {
-        return error_for(
-            message,
-            "too-large",
-            Some(&format!("at most {MAX_URLS} urls per request")),
-        );
-    }
     let mut items = Vec::with_capacity(urls.len());
     for url in urls {
-        let item = match check_one(ctx, session, &url).await {
+        let item = match check_one(ctx, session, url).await {
             Ok((available, size)) => {
                 let mut item = serde_json::json!({ "url": url, "available": available });
                 if let Some(size) = size {
@@ -367,7 +356,7 @@ async fn keep(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelo
                 message,
                 "invalid-request",
                 Some("keep needs a url or sha256"),
-            )
+            );
         }
     };
     // Keeping is NAP-LOCAL's power, not NAP-RESOURCE's: switching `local` off
@@ -399,7 +388,7 @@ async fn keep(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelo
                 message,
                 "not-found",
                 Some("no longer held here; fetch it again first"),
-            )
+            );
         }
         Err(e) => return error_for(message, "network-error", Some(&e.to_string())),
     };

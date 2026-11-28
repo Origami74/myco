@@ -209,6 +209,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fields, including ignored fields. Cloning a pending request keeps the same
   type, optional ID, validated values and reply behavior without copying those
   discarded fields.
+- Resource batch requests (`bytesMany` and `check`) borrow input URLs instead
+  of copying the batch before validation and processing. Oversized and malformed
+  requests avoid URL copies, with the same errors, validation precedence, and
+  response ordering.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
