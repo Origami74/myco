@@ -212,6 +212,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   links clones only ephemeral links; looking up a nearby device clones only
   its first matching link, rather than every Nearby link.
 
+- **Failed napplet subscriptions stop their background work.** A backlog
+  failure, close, or replacement now cancels that subscription's generation
+  immediately, even while a session snapshot is still reading. A failed old
+  generation cannot stop its replacement or another subscription.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up

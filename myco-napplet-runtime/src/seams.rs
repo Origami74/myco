@@ -465,6 +465,11 @@ impl ScopeOwner {
         Self(ScopeInner::new())
     }
 
+    /// Stop this scope even while session snapshots retain its owner.
+    pub(crate) fn cancel(&self) {
+        self.0.cancel();
+    }
+
     /// The scope this owns.
     pub fn scope(&self) -> WorkScope {
         WorkScope {

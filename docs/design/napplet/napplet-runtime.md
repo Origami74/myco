@@ -633,6 +633,13 @@ What the specs allow shapes how:
   event once: its backlog and its live deliveries share one seen-set (at most 4096 ids). A
   subscription closed, or replaced under the same id, while its backlog is being read gets
   nothing more from that read — the task delivers through its own generation, never by id.
+  Ending a generation also explicitly cancels its `WorkScope`: a failed streamed backlog
+  stops its lanes and releases registered work immediately, even if session read snapshots
+  still retain the scope owner. Replacements have independent scopes; a late failure from
+  an old generation cannot cancel the new one, another id, or the same id in another domain.
+  The generation holds only a weak reference to its owner, so a backlog handle cannot keep
+  work alive after the last session snapshot is dropped. Cancellation callbacks and wakeups
+  run after releasing the generation and subscription-map locks.
   A host without a streamer answers the backlog in the reply, as before. Each remote lane — planned, or
   named by the napplet in `options.relays` (at most 10) — then gets a `REQ` held open for
   the subscription's life: its stored events and then every new one land in the local

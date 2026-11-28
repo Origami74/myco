@@ -363,6 +363,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_backlog_query_error_cancels_work_before_snapshot_release() {
+        let (mut ctx, _) = test_context();
+        ctx.relay = std::sync::Arc::new(FailingRelay);
+        type Work = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+        let held: std::sync::Arc<std::sync::Mutex<Vec<Work>>> = Default::default();
+        let pushed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Envelope>::new()));
+        let push = pushed.clone();
+        let hold = held.clone();
+        let mut s = granted().with_streamer(crate::session::Streamer {
+            push: std::sync::Arc::new(move |frame| push.lock().unwrap().push(frame)),
+            spawn: std::sync::Arc::new(move |work| hold.lock().unwrap().push(work)),
+        });
+        assert!(subscribe(&ctx, &mut s, "feed").await.is_empty());
+        let snapshot = s.clone();
+        let scope = s.sub_work("relay", "feed");
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stopped.clone();
+        scope.on_cancel(move || flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        let backlog = held.lock().unwrap().pop().unwrap();
+        backlog.await;
+
+        assert!(
+            scope.is_cancelled(),
+            "query error left subscription work running"
+        );
+        assert!(snapshot.sub_work("relay", "feed").is_cancelled());
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!s.work().is_cancelled());
+        let frames = pushed.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].msg_type, "relay.closed");
+        assert_eq!(frames[0].field("subId"), Some(&json!("feed")));
+        assert!(frames[0]
+            .field("reason")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("store is closed"));
+    }
+
     /// A streamed backlog read that fails says `.closed`, delivers nothing
     /// more, and frees its slot at the next subscribe.
     #[tokio::test]
