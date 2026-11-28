@@ -76,6 +76,9 @@ pub struct NapContext {
     /// The ContextVM bridge behind NAP-CVM: its relays, and each window's
     /// sessions with servers. One per device. See [`nap::cvm::Cvm`].
     pub cvm: Arc<nap::cvm::Cvm>,
+    /// Peer data channels behind NAP-WEBRTC: the transport, and each
+    /// window's sessions. One per device. See [`nap::webrtc::Webrtc`].
+    pub webrtc: Arc<nap::webrtc::Webrtc>,
 }
 
 /// What to do with an inbound message.
@@ -265,6 +268,7 @@ pub async fn dispatch(ctx: &NapContext, session: &mut Session, message: &Envelop
         "upload" => Outcome::Reply(nap::upload::handle(ctx, session, message).await),
         "fs" => nap::fs::handle(session, message),
         "cvm" => nap::cvm::handle(ctx, session, message).await,
+        "webrtc" => nap::webrtc::handle(ctx, session, message).await,
         // Implemented, granted, established — and still unrouted. Reaching here
         // means the implemented set grew without a handler, which is a bug in
         // this crate rather than anything the napplet did.

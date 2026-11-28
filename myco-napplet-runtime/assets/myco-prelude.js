@@ -39,6 +39,10 @@
 //   `onDelivery`. Published napplets use both, so this takes both. It also
 //   adds `launch(naddr)` (napplet/naps#148): open, or offer to install, one
 //   named napplet.
+// - `window.napplet.webrtc` — replaced whole (NAP-WEBRTC, napplet/naps PR
+//   #59). The vendored build has no `sendBytes` (#145) and none of
+//   discussion #149's `admit`; and its `open` gives up after 30 s, while an
+//   `open` may first wait on the user's consent and a signer app.
 //
 // Same wire as everything else: flat NIP-5D envelopes posted to the parent
 // frame, results correlated by `id`, pushes routed by `subId`. Nothing here is
@@ -88,6 +92,7 @@ var MycoPrelude = (function () {
     if (domains.has("fs") && napplet.fs) installFsPick(napplet, routers);
     if (domains.has("intent")) installIntent(napplet, routers);
     if (domains.has("cvm")) installCvm(napplet, routers);
+    if (domains.has("webrtc")) installWebrtc(napplet, routers);
     return napplet;
   }
 
@@ -856,6 +861,60 @@ var MycoPrelude = (function () {
         return { close: function () { eventHandlers.delete(handler); } };
       },
       registry: registry
+    });
+  }
+
+  // --- NAP-WEBRTC: peer data channels -----------------------------------------
+  //
+  // Sessions, peers and payloads; never SDP, candidates or addresses. Events
+  // are pushed as `webrtc.event` and handed to every `onEvent` handler; the
+  // runtime pushes a session's events only after its `open` has resolved.
+  function installWebrtc(napplet, routers) {
+    var request = requester(routers, [
+      "webrtc.open.result", "webrtc.send.result", "webrtc.sendBytes.result",
+      "webrtc.close.result", "webrtc.admit.result"
+    ]);
+    var handlers = new Set();
+    routers.push(function (msg) {
+      if (msg.type !== "webrtc.event" || typeof msg.event !== "object" || msg.event === null) return;
+      handlers.forEach(function (h) {
+        try { h(msg.event); } catch (e) { console.error("webrtc event handler threw", e); }
+      });
+    });
+    function done(msg, resolve, reject) {
+      if (msg.error !== undefined) reject(new Error(msg.error));
+      else resolve();
+    }
+    napplet.webrtc = Object.freeze({
+      open: function (openRequest) {
+        return request({ type: "webrtc.open", request: openRequest }, function (msg, resolve, reject) {
+          if (msg.error !== undefined) reject(new Error(msg.error));
+          else if (!msg.session) reject(new Error("webrtc open failed"));
+          else resolve({ session: msg.session });
+        }, SIGNING_TIMEOUT_MS);
+      },
+      send: function (sessionId, payload) {
+        return request({ type: "webrtc.send", sessionId: sessionId, payload: payload }, done);
+      },
+      sendBytes: function (sessionId, bytes) {
+        return request({ type: "webrtc.sendBytes", sessionId: sessionId, bytes: bytes }, done);
+      },
+      close: function (sessionId, reason) {
+        var message = { type: "webrtc.close", sessionId: sessionId };
+        if (reason !== undefined) message.reason = reason;
+        return request(message, done);
+      },
+      // #149: answer a `request` event. Nothing reaches a peer before this.
+      admit: function (sessionId, pubkey, accept) {
+        return request(
+          { type: "webrtc.admit", sessionId: sessionId, pubkey: pubkey, accept: accept === true },
+          done
+        );
+      },
+      onEvent: function (handler) {
+        handlers.add(handler);
+        return { close: function () { handlers.delete(handler); } };
+      }
     });
   }
 

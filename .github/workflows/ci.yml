@@ -90,6 +90,9 @@ jobs:
       - name: Controller probe
         run: node myco-napplet-runtime/tests/browser/gamepad-probe.mjs "$RUNNER_TEMP/pw/node_modules/playwright/index.mjs"
 
+      - name: WebRTC binding
+        run: node myco-napplet-runtime/tests/browser/webrtc.mjs
+
   android:
     name: Android — assembleDebug
     runs-on: ubuntu-latest

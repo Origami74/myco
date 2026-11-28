@@ -2347,6 +2347,7 @@ mod tests {
             https_memory: Arc::default(),
             local_uploads: Arc::default(),
             cvm: Arc::default(),
+            webrtc: Default::default(),
             kept_blobs: blobs,
             intents: Arc::new(myco_napplet_runtime::NoIntents),
             uploads: Arc::new(myco_napplet_runtime::NoUploads),

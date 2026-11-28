@@ -2699,6 +2699,9 @@ impl AppRuntime {
                     https_memory: Arc::default(),
                     local_uploads: Arc::default(),
                     cvm,
+                    // NAP-WEBRTC: no transport yet, so every `open` answers
+                    // `signaling unavailable`, and the domain is not offered.
+                    webrtc: Arc::default(),
                     // NAP-INTENT's catalog: the Library, and the user's
                     // defaults.
                     intents: Arc::new(crate::intent::LibraryIntents::new(
