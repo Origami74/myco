@@ -216,6 +216,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure, close, or replacement now cancels that subscription's generation
   immediately, even while a session snapshot is still reading. A failed old
   generation cannot stop its replacement or another subscription.
+- **Cached site syncs skip author-server discovery.** Downloads and update
+  staging look up an author's Blossom servers only when a referenced blob is
+  missing locally, once per operation. Fully cached and empty sites keep their
+  normal progress and activation without that network lookup.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up

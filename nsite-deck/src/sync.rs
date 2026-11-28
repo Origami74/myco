@@ -172,20 +172,24 @@ async fn fetch_blobs(
     let mut present = 0usize;
     progress(present, total);
 
-    // Where to look online: the manifest's own hints, then the servers the
-    // author lists — an app published only to its author's Blossom is found.
     let mut servers = manifest.servers.clone();
-    for server in source.author_servers(&manifest.author).await {
-        if !servers.contains(&server) {
-            servers.push(server);
-        }
-    }
+    let mut discovered_author_servers = false;
 
     for hash in &needed {
         if blobs.has(hash).await {
             present += 1;
             progress(present, total);
             continue;
+        }
+        // Discover only on the first cache miss, once per sync (even if the
+        // author lists no servers). Keep manifest hints ahead of author hints.
+        if !discovered_author_servers {
+            for server in source.author_servers(&manifest.author).await {
+                if !servers.contains(&server) {
+                    servers.push(server);
+                }
+            }
+            discovered_author_servers = true;
         }
         // Retry each blob — a constrained mesh (BLE) link drops transiently, and
         // aborting the whole site on one hiccup is what made syncs read
