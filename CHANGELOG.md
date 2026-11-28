@@ -96,6 +96,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Validate napplet intent payload sizes without allocating a serialized copy;
   stop serialization at the existing 64 KiB limit without changing refusal replies.
+### Performance
+
+- Check napplet event content for NIP-44 payloads using bounded stack scratch
+  space instead of allocating a decoded copy, including for long plaintext.
 
 ### Added
 

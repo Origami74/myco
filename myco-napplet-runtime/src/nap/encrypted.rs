@@ -24,6 +24,10 @@ use nostr::PublicKey;
 
 use crate::seams::{Envelope, Signer};
 
+#[cfg(test)]
+#[path = "../../tests/nip44_shape/mod.rs"]
+mod shape_tests;
+
 /// Whether `content` has the shape of a NIP-44 v2 payload: base64 of a
 /// version byte 2, a nonce, at least one padded block and a MAC.
 ///
@@ -36,10 +40,30 @@ fn looks_like_nip44(content: &str) -> bool {
     if content.len() < 132 || content.starts_with('#') {
         return false;
     }
-    match base64::engine::general_purpose::STANDARD.decode(content) {
-        Ok(bytes) => bytes.len() >= MIN_DECODED && bytes[0] == 2,
-        Err(_) => false,
+    // Split only on complete base64 quanta. Decode into bounded scratch space,
+    // not a content-sized Vec: this gate also sees arbitrarily large plaintext.
+    const CHUNK_ENCODED: usize = 1024;
+    let mut scratch = [0u8; CHUNK_ENCODED / 4 * 3];
+    let mut decoded = 0;
+    let mut remaining = content.as_bytes();
+    while !remaining.is_empty() {
+        let (chunk, rest) = remaining.split_at(remaining.len().min(CHUNK_ENCODED));
+        // STANDARD accepts padding at the end of a decode, but padding before
+        // another chunk is not the end of the whole payload.
+        if !rest.is_empty() && chunk.contains(&b'=') {
+            return false;
+        }
+        let Ok(len) = base64::engine::general_purpose::STANDARD.decode_slice(chunk, &mut scratch)
+        else {
+            return false;
+        };
+        if decoded == 0 && scratch[0] != 2 {
+            return false;
+        }
+        decoded += len;
+        remaining = rest;
     }
+    decoded >= MIN_DECODED
 }
 
 /// Decrypt, in `frame`, every event the user encrypted to themselves.
