@@ -183,12 +183,50 @@
       ? Math.max(min, Math.min(1, value)) : 0;
   }
 
-  function sampleGamepads() {
+  // Compare normalized native values before allocating a detached snapshot.
+  // Browsers may mutate the same Gamepad, axes and button objects in place.
+  function sameGamepadText(value, previous, limit) {
+    var text = String(value);
+    if (previous.length !== Math.min(text.length, limit)) return false;
+    if (text.length <= limit) return text === previous;
+    for (var i = 0; i < limit; i++) {
+      if (text.charCodeAt(i) !== previous.charCodeAt(i)) return false;
+    }
+    return true;
+  }
+
+  function sameGamepad(pad, previous, focused) {
+    if (!pad || !pad.connected) return previous === null;
+    if (!previous || !sameGamepadText(pad.id, previous.id, 128) ||
+        !sameGamepadText(pad.mapping, previous.mapping, 16) ||
+        previous.timestamp !== (focused && Number.isFinite(pad.timestamp) ? Math.max(0, pad.timestamp) : 0) ||
+        previous.axes.length !== Math.min(pad.axes.length, 16) ||
+        previous.buttons.length !== Math.min(pad.buttons.length, 32)) return false;
+    for (var a = 0; a < previous.axes.length; a++) {
+      if (previous.axes[a] !== (focused ? unit(pad.axes[a], -1) : 0)) return false;
+    }
+    for (var b = 0; b < previous.buttons.length; b++) {
+      var button = pad.buttons[b], old = previous.buttons[b];
+      if (old.value !== (focused ? unit(button.value, 0) : 0) ||
+          old.pressed !== (focused && !!button.pressed) ||
+          old.touched !== (focused && (typeof button.touched === 'boolean' ? button.touched : !!button.pressed))) return false;
+    }
+    return true;
+  }
+
+  function sampleGamepads(focused) {
     if (typeof navigator.getGamepads !== 'function') {
       return { available: false, reason: 'unavailable', pads: [] };
     }
     try {
       var native = navigator.getGamepads();
+      var count = Math.min(native.length, 8);
+      var same = lastGamepadState && lastGamepadState.available &&
+        lastGamepadState.focused === focused && lastGamepadState.pads.length === count;
+      for (var slot = 0; same && slot < count; slot++) {
+        same = sameGamepad(native[slot], lastGamepadState.pads[slot], focused);
+      }
+      if (same) return lastGamepadState;
       var pads = [];
       for (var i = 0; i < Math.min(native.length, 8); i++) {
         var pad = native[i];
@@ -214,36 +252,42 @@
     if (gamepadFrame !== null) cancelAnimationFrame(gamepadFrame);
     gamepadFrame = null;
     if (!gamepadSubscribed || !frame) return;
-    var sample = sampleGamepads();
-    var focused = sample.available && hostActive && document.visibilityState === 'visible' &&
+    var active = hostActive && document.visibilityState === 'visible' &&
       document.hasFocus() && document.activeElement === frame;
-    var state = { type: 'gamepad.state', available: sample.available,
-      focused: focused, pads: sample.pads };
-    if (!sample.available) state.reason = sample.reason;
-    if (!focused) {
-      state.pads.forEach(function (pad) {
-        if (!pad) return;
-        pad.timestamp = 0;
-        pad.axes = pad.axes.map(function () { return 0; });
-        pad.buttons = pad.buttons.map(function () {
-          return { value: 0, pressed: false, touched: false };
+    var sample = sampleGamepads(active);
+    var focused = sample.available && active;
+    if (sample !== lastGamepadState && (force || !lastGamepadState || sample.available ||
+        sample.reason !== lastGamepadState.reason)) {
+      var state = { type: 'gamepad.state', available: sample.available,
+        focused: focused, pads: sample.pads };
+      if (!sample.available) state.reason = sample.reason;
+      if (!focused) {
+        state.pads.forEach(function (pad) {
+          if (!pad) return;
+          pad.timestamp = 0;
+          pad.axes = pad.axes.map(function () { return 0; });
+          pad.buttons = pad.buttons.map(function () {
+            return { value: 0, pressed: false, touched: false };
+          });
         });
-      });
-    }
-    var serialized = JSON.stringify(state);
-    if (force || serialized !== lastGamepadState) {
-      lastGamepadState = serialized;
+      }
+      lastGamepadState = state;
       post(state);
     }
     // Sample every display frame only while there is live input to read: a
     // connected controller and focus. Otherwise the loop sleeps, and the
     // connection, focus and visibility events below wake it. A failing reader
     // keeps polling so its recovery is seen.
-    var live = sample.pads.some(function (pad) { return pad !== null; });
+    var live = false;
+    for (var i = 0; i < sample.pads.length; i++) {
+      if (sample.pads[i] !== null) { live = true; break; }
+    }
     if (!sample.available || (focused && live)) {
-      gamepadFrame = requestAnimationFrame(function () { gamepadTick(false); });
+      gamepadFrame = requestAnimationFrame(gamepadAnimationTick);
     }
   }
+
+  function gamepadAnimationTick() { gamepadTick(false); }
 
   function setGamepadSubscription(enabled) {
     gamepadSubscribed = enabled;

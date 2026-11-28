@@ -1395,8 +1395,12 @@ The trusted shell owns one native reader per WebView and sends snapshots directl
 to its napplet using structured clone. Values never make a per-frame JNI round
 trip. Native input remains denied to napplet frames, including nested frames.
 Snapshots are deduplicated and sampled once per animation frame only while there
-is live input: a connected controller and focus. Otherwise the reader sleeps, and
-focus, visibility and connection events wake it for an immediate check, so a
+is live input: a connected controller and focus. The reader compares bounded,
+normalized native fields directly against its last detached snapshot before
+allocating snapshot objects or arrays. Unchanged connected frames do not serialize
+state or copy axes/buttons; same-object native mutations and timestamp-only
+changes still publish a new snapshot. With no controller or focus, the reader
+sleeps, and focus, visibility and connection events wake it for an immediate check, so a
 window with no controller costs nothing per frame. A failing reader keeps
 polling so its recovery is seen. Slots are capped at
 8, axes at 16 and buttons at 32, with bounded identifiers and clamped values.

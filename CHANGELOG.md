@@ -35,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Search all eligible local neighborhood scopes before fetching app, site, or
   release blobs from linked peers. A local hit avoids an unnecessary transfer
   and the incidental scoped write in an earlier neighborhood.
+### Performance
+
+- Connected, unchanged gamepad input is compared directly against a detached
+  snapshot without rebuilding arrays or serializing state each display frame.
+  Native input is still sampled every frame; timestamp-only changes remain visible.
 
 ### Added
 
