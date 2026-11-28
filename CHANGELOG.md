@@ -276,6 +276,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Neighborhood relay events use less temporary memory.** Backlog, live
   delivery and outgoing posts serialize borrowed events directly, without
   building an intermediate JSON tree; relay messages and ordering stay the same.
+- **Loopback relay backlogs encode one frame at a time.** Avoid keeping a
+  second, JSON-encoded copy of the backlog; stop encoding when a send fails.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
