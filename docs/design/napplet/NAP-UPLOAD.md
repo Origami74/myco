@@ -183,6 +183,14 @@ the napplet.
 Rust treats the decoded bytes as untrusted: cap checked again, hash computed
 itself, type sniffed when none was given.
 
+Typed-array and DataView inputs use their exact byte range without copying
+an ordinary backing buffer: the shell encodes synchronously before yielding,
+preserving the previous view snapshot while delivery remains asynchronous.
+Shared backing buffers retain the copy so concurrent writers cannot change the
+snapshot during encoding. This removes one payload-sized allocation (up to
+16 MiB) on the ordinary typed-view path, not the base64/JSON copies or idle
+work; no battery saving is quantified.
+
 ## Policy
 
 Per napplet, the spec's three policies are:

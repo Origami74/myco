@@ -380,7 +380,20 @@
     } else if (ArrayBuffer.isView(data)) {
       size = data.byteLength;
       read = function () {
-        return Promise.resolve(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+        // Encode before yielding: the old slice snapshotted views here too.
+        // A byte view keeps offsets (including DataView) without a payload copy.
+        try {
+          var buffer = data.buffer;
+          // Other agents can write shared memory during encoding. Keep its
+          // existing private snapshot; only ordinary buffers take the fast path.
+          if (typeof SharedArrayBuffer !== 'undefined' && buffer instanceof SharedArrayBuffer) {
+            return Promise.resolve(buffer.slice(data.byteOffset, data.byteOffset + size));
+          }
+          request.dataBase64 = toBase64(new Uint8Array(buffer, data.byteOffset, size));
+          return Promise.resolve(); // Already encoded; retain asynchronous delivery.
+        } catch (error) {
+          return Promise.reject(error);
+        }
       };
     }
     // Not bytes at all: Rust says so.
@@ -390,7 +403,8 @@
       return Promise.resolve(carried);
     }
     return read().then(function (buffer) {
-      request.dataBase64 = toBase64(new Uint8Array(buffer));
+      // Views were encoded synchronously; Blob/ArrayBuffer reads resolve bytes.
+      if (buffer !== undefined) request.dataBase64 = toBase64(new Uint8Array(buffer));
       return carried;
     }).catch(function () {
       // Unreadable (a revoked or failed blob), or too big to encode here:

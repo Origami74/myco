@@ -138,6 +138,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Count event-cache JSON bytes without retaining a payload-sized JSON buffer
   during ingest and startup reconciliation; cache budget estimates are unchanged.
+### Changed
+
+- **Less copying for typed-view uploads.** NAP-UPLOAD encodes ordinary
+  typed-array and DataView byte ranges without an extra payload-sized buffer
+  copy (up to 16 MiB). View snapshots, asynchronous delivery and the size cap
+  are preserved; shared buffers still take a snapshot copy.
 
 ### Added
 
