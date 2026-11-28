@@ -80,6 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Relay and outbox event results now move their serialized event into the
   response envelope instead of allocating a second JSON copy. Event fields
   and optional relay hints are unchanged.
+### Performance
+
+- Napplet delivery ledgers set Bloom-filter bits directly instead of allocating
+  temporary index vectors for each newly recorded event or blob. Filter growth,
+  membership checks and the memory cap are unchanged.
 
 ### Added
 
