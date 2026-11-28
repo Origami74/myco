@@ -3173,13 +3173,7 @@ impl AppRuntime {
         let link_names: std::collections::HashMap<String, String> = self
             .link_service
             .as_ref()
-            .map(|svc| {
-                svc.links
-                    .all()
-                    .into_iter()
-                    .filter_map(|l| Some((l.device_npub()?, l.name.clone()?)))
-                    .collect()
-            })
+            .map(|svc| svc.links.peer_names())
             .unwrap_or_default();
 
         // Lane-origin overrides (npub → observed lane, e.g. "aware" vs the

@@ -233,6 +233,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - LAN advertising retries stop when Network discovery is switched off or Wi-Fi
   disconnects; late mDNS registration callbacks cannot restart an obsolete advert.
 
+- **Unchanged peer names no longer recheck signed offers on every UI poll.**
+  The state snapshot reuses a device-to-name projection until saved links
+  change, without cloning full links. Offers loaded from disk are still
+  verified before their device names are used.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up

@@ -279,9 +279,20 @@ pub fn sign_offer(keys: &Keys, content: &OfferContent, name: Option<&str>) -> Ev
     .expect("signs")
 }
 
+#[cfg(test)]
+std::thread_local! {
+    // Per-thread work counts keep unrelated parallel tests out of regressions.
+    static PROJECTION_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// An offer from `peer_pk`, checked: their kind, their key, a valid
 /// signature. `None` otherwise.
 pub fn read_offer(event: &Event, peer_pk: &str) -> Option<(OfferContent, Option<String>)> {
+    #[cfg(test)]
+    PROJECTION_WORK.with(|work| {
+        let (reads, clones) = work.get();
+        work.set((reads + 1, clones));
+    });
     if event.kind.as_u16() != K_OFFER || event.pubkey.to_hex() != peer_pk {
         return None;
     }
@@ -607,6 +618,9 @@ pub enum Refused {
 pub struct Links {
     file: PathBuf,
     saved: Mutex<Saved>,
+    /// Derived only from saved links. Lock saved before this cache; invalidate
+    /// under that same lock so readers cannot publish a stale projection.
+    peer_names: Mutex<Option<std::collections::HashMap<String, String>>>,
     /// When each link last answered or called, this run only.
     seen: Mutex<BTreeMap<String, std::time::Instant>>,
     /// When each ephemeral link's device was last directly in reach, and
@@ -701,6 +715,7 @@ impl Links {
         Self {
             file,
             saved: Mutex::new(saved),
+            peer_names: Mutex::default(),
             seen: Mutex::default(),
             direct: Mutex::default(),
             changes: tokio::sync::watch::channel(0).0,
@@ -751,6 +766,9 @@ impl Links {
         if *saved == before {
             return out;
         }
+        // Every saved mutation goes through here, including ephemeral links.
+        // Invalidate even if persisting fails: the in-memory links changed.
+        *self.peer_names.lock().unwrap() = None;
         let persisted = Persisted {
             links: saved
                 .links
@@ -825,7 +843,34 @@ impl Links {
     }
 
     pub fn all(&self) -> Vec<Link> {
-        self.saved.lock().unwrap().links.clone()
+        let saved = self.saved.lock().unwrap();
+        #[cfg(test)]
+        PROJECTION_WORK.with(|work| {
+            let (reads, clones) = work.get();
+            work.set((reads, clones + saved.links.len()));
+        });
+        saved.links.clone()
+    }
+
+    /// Names supplied by linked peers, keyed by their verified device npub.
+    /// Unchanged reads clone only this narrow map, not links or offer metadata.
+    /// Reopened offers are still verified on the first projection. Collection
+    /// follows link order: the last named link for a device wins.
+    pub fn peer_names(&self) -> std::collections::HashMap<String, String> {
+        let saved = self.saved.lock().unwrap();
+        let mut cache = self.peer_names.lock().unwrap();
+        cache
+            .get_or_insert_with(|| {
+                saved
+                    .links
+                    .iter()
+                    .filter_map(|l| {
+                        let name = l.name.as_ref()?;
+                        Some((l.device_npub()?, name.clone()))
+                    })
+                    .collect()
+            })
+            .clone()
     }
 
     /// The link whose peer is `peer_pk` and whose own key is `own_pk`: two
@@ -1386,6 +1431,211 @@ mod tests {
         assert!(links.reachable("peer"));
         drop(links);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn device_content(npub: &str) -> OfferContent {
+        let mut content = offer_content();
+        content.services[0].url = format!("ws://{npub}.fips:4870");
+        content
+    }
+
+    #[test]
+    fn unchanged_peer_names_do_no_offer_reads_or_link_clones() {
+        use nostr::nips::nip19::ToBech32;
+        let (a, _, link, peer_link) = setup();
+        let npub = Keys::generate().public_key().to_bech32().unwrap();
+        assert!(a.update_offer(
+            &link.id,
+            sign_offer(&peer_link.keys(), &device_content(&npub), Some("Bob"))
+        ));
+        let expected = std::collections::HashMap::from([(npub, "Bob".to_string())]);
+        assert_eq!(a.peer_names(), expected);
+        PROJECTION_WORK.with(|work| work.set((0, 0)));
+        for _ in 0..32 {
+            assert_eq!(a.peer_names(), expected);
+        }
+        PROJECTION_WORK.with(|work| {
+            assert_eq!(
+                work.get(),
+                (0, 0),
+                "warm projection must not read offers or clone links"
+            )
+        });
+    }
+
+    fn legacy_peer_names(links: &Links) -> std::collections::HashMap<String, String> {
+        links
+            .all()
+            .into_iter()
+            .filter_map(|l| Some((l.device_npub()?, l.name.clone()?)))
+            .collect()
+    }
+
+    #[test]
+    fn peer_names_follow_updates_rejections_removal_and_reopen() {
+        use nostr::nips::nip19::ToBech32;
+        let (a, _, link, peer_link) = setup();
+        assert!(a.peer_names().is_empty());
+        let first = Keys::generate().public_key().to_bech32().unwrap();
+        let second = Keys::generate().public_key().to_bech32().unwrap();
+        let signed = |npub: &str, name, at| {
+            let event = sign_offer(&peer_link.keys(), &device_content(npub), name);
+            EventBuilder::new(event.kind, event.content)
+                .tags(event.tags)
+                .custom_created_at(Timestamp::from(at))
+                .sign_with_keys(&peer_link.keys())
+                .unwrap()
+        };
+        let old = signed(&first, Some(" First "), now() + 1);
+        assert!(a.update_offer(&link.id, old.clone()));
+        assert_eq!(
+            a.peer_names(),
+            std::collections::HashMap::from([(first.clone(), "First".into())])
+        );
+        let newer = signed(&second, Some("Second"), now() + 2);
+        assert!(a.update_offer(&link.id, newer.clone()));
+        let expected = std::collections::HashMap::from([(second.clone(), "Second".into())]);
+        assert_eq!(a.peer_names(), expected);
+        assert!(!a.update_offer(&link.id, old));
+        let mut forged = newer;
+        forged.content = serde_json::to_string(&device_content(&first)).unwrap();
+        assert!(
+            !a.update_offer(&link.id, forged),
+            "same id, altered content is not trusted"
+        );
+        assert!(!a.update_offer(
+            &link.id,
+            sign_offer(&Keys::generate(), &device_content(&first), Some("Wrong"))
+        ));
+        assert_eq!(a.peer_names(), expected);
+        // A nameless newer offer changes the endpoint but retains the stored name.
+        assert!(a.update_offer(&link.id, signed(&first, None, now() + 3)));
+        let expected = std::collections::HashMap::from([(first, "Second".into())]);
+        assert_eq!(a.peer_names(), expected);
+        let reopened = Links::open(a.file.parent().unwrap());
+        PROJECTION_WORK.with(|w| w.set((0, 0)));
+        assert_eq!(reopened.peer_names(), expected);
+        PROJECTION_WORK.with(|w| {
+            assert_eq!(
+                w.get(),
+                (1, 0),
+                "persisted offer verified without cloning links"
+            )
+        });
+        assert!(reopened.end(&link.id));
+        assert!(reopened.peer_names().is_empty());
+        assert!(Links::open(a.file.parent().unwrap())
+            .peer_names()
+            .is_empty());
+    }
+
+    #[test]
+    fn peer_names_validate_saved_offers_and_preserve_link_order() {
+        use nostr::nips::nip19::ToBech32;
+        let (a, _, template, peer_link) = setup();
+        let npub = Keys::generate().public_key().to_bech32().unwrap();
+        let valid = sign_offer(&peer_link.keys(), &device_content(&npub), Some("Signed"));
+        let mut fixtures = Vec::new();
+        let mut push = |name: Option<&str>, event: Option<Event>, peer: String| {
+            let mut link = template.clone();
+            link.id = token();
+            link.name = name.map(str::to_string);
+            link.peer_offer = event;
+            link.peer = peer;
+            fixtures.push(link);
+        };
+        push(Some("First"), Some(valid.clone()), template.peer.clone());
+        push(None, Some(valid.clone()), template.peer.clone());
+        push(Some("Missing"), None, template.peer.clone());
+        let mut forged = valid.clone();
+        forged.content.push(' '); // Retains the genuine event id/signature.
+        push(Some("Forged"), Some(forged), template.peer.clone());
+        push(
+            Some("Wrong key"),
+            Some(valid.clone()),
+            Keys::generate().public_key().to_hex(),
+        );
+        let wrong_kind = EventBuilder::new(Kind::TextNote, valid.content.clone())
+            .sign_with_keys(&peer_link.keys())
+            .unwrap();
+        push(Some("Wrong kind"), Some(wrong_kind), template.peer.clone());
+        let malformed = EventBuilder::new(Kind::from(K_OFFER), "not json")
+            .sign_with_keys(&peer_link.keys())
+            .unwrap();
+        push(Some("Malformed"), Some(malformed), template.peer.clone());
+        push(
+            Some("Not a device"),
+            Some(sign_offer(&peer_link.keys(), &offer_content(), None)),
+            template.peer.clone(),
+        );
+        push(Some("Last"), Some(valid), template.peer.clone());
+        a.change(|s| s.links = fixtures);
+        let reopened = Links::open(a.file.parent().unwrap());
+        let expected = std::collections::HashMap::from([(npub, "Last".to_string())]);
+        assert_eq!(legacy_peer_names(&reopened), expected);
+        assert_eq!(reopened.peer_names(), expected);
+        assert_eq!(reopened.peer_names(), expected);
+        let last = reopened.all().last().unwrap().id.clone();
+        assert!(reopened.end(&last));
+        assert_eq!(reopened.peer_names(), legacy_peer_names(&reopened));
+        assert_eq!(reopened.peer_names().values().next().unwrap(), "First");
+    }
+
+    #[test]
+    fn peer_names_invalidate_for_every_saved_change_but_not_reachability() {
+        use nostr::nips::nip19::ToBech32;
+        let (a, _, link, peer_link) = setup();
+        let npub = Keys::generate().public_key().to_bech32().unwrap();
+        assert!(a.update_offer(
+            &link.id,
+            sign_offer(&peer_link.keys(), &device_content(&npub), Some("Bob"))
+        ));
+        let expected = a.peer_names();
+        let assert_rebuilt = || {
+            PROJECTION_WORK.with(|w| w.set((0, 0)));
+            assert_eq!(a.peer_names(), expected);
+            PROJECTION_WORK.with(|w| assert_eq!(w.get(), (1, 0)));
+        };
+        let n = NeighborhoodId::random();
+        a.set_neighborhoods(&link.id, &[n], &[]);
+        assert_rebuilt();
+        let pending = NeighborhoodId::random();
+        a.hold_pending(
+            &link.id,
+            vec![Shared {
+                id: pending,
+                name: "Pending".into(),
+            }],
+        );
+        assert_rebuilt();
+        a.resolve_pending(&link.id, pending, true);
+        assert_rebuilt();
+        let invitation = a.invite(vec![], vec![], INVITE_TTL_SECS);
+        assert_rebuilt();
+        assert!(a.revoke(&invitation.pk));
+        assert_rebuilt();
+        PROJECTION_WORK.with(|w| w.set((0, 0)));
+        a.mark_seen(&link.id);
+        a.mark_direct(
+            &link.id,
+            super::super::nearby::Reach::Radio,
+            std::time::Instant::now(),
+        );
+        a.set_neighborhoods(&link.id, &[n], &[]); // unchanged
+        assert!(!a.end("missing"));
+        assert_eq!(a.peer_names(), expected);
+        PROJECTION_WORK.with(|w| assert_eq!(w.get(), (0, 0)));
+        let ephemeral = a
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&peer_link.keys(), &device_content(&npub), Some("Nearby")),
+                BTreeSet::new(),
+                &npub,
+            )
+            .unwrap();
+        assert_eq!(a.peer_names().get(&npub).unwrap(), "Nearby");
+        assert!(a.end(&ephemeral.id));
+        assert_eq!(a.peer_names(), expected);
     }
 
     #[test]
