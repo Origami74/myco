@@ -2036,7 +2036,7 @@ impl NeighborData for Neighbors {
         &self,
         napplet: &NappletIdentity,
         address: &str,
-        bytes: Vec<u8>,
+        bytes: &[u8],
         sha256: &str,
     ) -> Result<(), NeighborError> {
         let (target, record) = self.target(napplet, address)?;
@@ -2046,7 +2046,7 @@ impl NeighborData for Neighbors {
         // `blob_hops` pushes nothing yet: links do not forward blobs, so an
         // upload stays here until a peer asks for it.
         self.scoped
-            .add_blob(record.id, &bytes, sha256)
+            .add_blob(record.id, bytes, sha256)
             .await
             .map_err(failed)
     }
@@ -2441,7 +2441,7 @@ mod tests {
         let other = create(&n, "Other").await;
         let bytes = b"club picture".to_vec();
         let sha = nsite_deck::sha256_hex(&bytes);
-        n.upload(&app(), &club, bytes.clone(), &sha).await.unwrap();
+        n.upload(&app(), &club, &bytes, &sha).await.unwrap();
         assert_eq!(n.blob(&app(), &club, &sha).await.unwrap(), Some(bytes));
         assert_eq!(n.blob(&app(), &other, &sha).await.unwrap(), None);
     }
@@ -2574,13 +2574,13 @@ mod tests {
         for i in 0..3u8 {
             let bytes = vec![i; 40];
             let sha = nsite_deck::sha256_hex(&bytes);
-            n.upload(&app(), &club, bytes, &sha).await.unwrap();
+            n.upload(&app(), &club, &bytes, &sha).await.unwrap();
         }
         let first = nsite_deck::sha256_hex(&[0u8; 40]);
         assert_eq!(n.blob(&app(), &club, &first).await.unwrap(), None);
         let big = vec![9u8; 101];
         let sha = nsite_deck::sha256_hex(&big);
-        assert!(n.upload(&app(), &club, big, &sha).await.is_err());
+        assert!(n.upload(&app(), &club, &big, &sha).await.is_err());
     }
 
     /// Records the blobs it was told to delete.
@@ -2606,7 +2606,7 @@ mod tests {
         n.publish(&app(), &club, note("club only")).await.unwrap();
         let bytes = b"club picture".to_vec();
         let sha = nsite_deck::sha256_hex(&bytes);
-        n.upload(&app(), &club, bytes, &sha).await.unwrap();
+        n.upload(&app(), &club, &bytes, &sha).await.unwrap();
 
         let id = n.records()[0].id;
         n.forget_content(id).await;

@@ -488,7 +488,7 @@ async fn keep_in_neighborhood(
     }
     match ctx
         .neighbor
-        .upload(napplet, addr, blob.bytes.clone(), &blob.sha256)
+        .upload(napplet, addr, &blob.bytes, &blob.sha256)
         .await
     {
         Ok(()) => Ok(()),
@@ -701,6 +701,30 @@ mod tests {
         )
         .await;
         assert_eq!(unknown["error"], "unknown upload");
+    }
+
+    #[tokio::test]
+    async fn keeping_in_a_neighborhood_borrows_the_original_bytes() {
+        let (mut ctx, uploads) = test_context_with_uploads();
+        let neighbor = Arc::new(crate::nap::neighbor::testing::MemNeighbors::household());
+        ctx.neighbor = neighbor.clone();
+        let s = session(&["upload", "neighbor"]);
+        let blob = parse(&upload_msg(json!({"dataBase64": b64(PNG)})))
+            .unwrap()
+            .blob;
+        let original = blob.bytes.as_ptr() as usize;
+        let addr = crate::nap::neighbor::address::format("h2c", None);
+
+        assert_eq!(keep_in_neighborhood(&ctx, &s, &addr, &blob).await, Ok(()));
+
+        assert_eq!(
+            *neighbor.upload_pointers.lock().unwrap(),
+            vec![original],
+            "the host must receive the original upload buffer, not a clone"
+        );
+        assert_eq!(neighbor.blobs.lock().unwrap()[&blob.sha256], blob.bytes);
+        assert_eq!(blob.bytes, PNG);
+        assert!(uploads.uploaded().is_empty());
     }
 
     /// No server took it — offline-only, no internet, no server, every one

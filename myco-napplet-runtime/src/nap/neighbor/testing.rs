@@ -24,6 +24,8 @@ pub struct MemNeighbors {
     pub blobs: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     /// What was published, per address.
     pub published: Mutex<Vec<(String, nostr::Event)>>,
+    /// Upload buffer addresses observed on entry, before copying into storage.
+    pub upload_pointers: Mutex<Vec<usize>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -65,6 +67,7 @@ impl MemNeighbors {
             decline: false,
             blobs: Mutex::default(),
             published: Mutex::default(),
+            upload_pointers: Mutex::default(),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -145,12 +148,19 @@ impl NeighborData for MemNeighbors {
         &self,
         _napplet: &NappletIdentity,
         address: &str,
-        bytes: Vec<u8>,
+        bytes: &[u8],
         sha256: &str,
     ) -> Result<(), NeighborError> {
         self.addressed(address)?;
         self.record(format!("upload {sha256}"));
-        self.blobs.lock().unwrap().insert(sha256.to_string(), bytes);
+        self.upload_pointers
+            .lock()
+            .unwrap()
+            .push(bytes.as_ptr() as usize);
+        self.blobs
+            .lock()
+            .unwrap()
+            .insert(sha256.to_string(), bytes.to_vec());
         Ok(())
     }
 

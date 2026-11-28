@@ -369,7 +369,7 @@ async fn a_blob_kept_in_the_neighborhood_is_fetched_over_the_link() {
     let sha = sha256_hex(&bytes);
     alice
         .neighbors
-        .upload(&app(), &alice_addr, bytes.clone(), &sha)
+        .upload(&app(), &alice_addr, &bytes, &sha)
         .await
         .unwrap();
 
@@ -400,7 +400,7 @@ async fn a_blob_outside_the_neighborhood_is_not_served() {
     let sha = sha256_hex(&bytes);
     alice
         .neighbors
-        .upload(&app(), other.address.as_ref().unwrap(), bytes, &sha)
+        .upload(&app(), other.address.as_ref().unwrap(), &bytes, &sha)
         .await
         .unwrap();
 
@@ -745,7 +745,7 @@ async fn whether_a_neighbor_has_a_blob_is_asked_without_fetching_it() {
     let sha = sha256_hex(&bytes);
     alice
         .neighbors
-        .upload(&app(), &alice_addr, bytes, &sha)
+        .upload(&app(), &alice_addr, &bytes, &sha)
         .await
         .unwrap();
 

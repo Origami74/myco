@@ -145,12 +145,13 @@ pub trait NeighborData: Send + Sync {
 
     /// Keep a blob in the scope `address` names (a neighborhood; a peer
     /// address is refused), and carry it on as that neighborhood's policy
-    /// says. `sha256` is already the bytes' hash.
+    /// says. `sha256` is already the bytes' hash. The bytes are borrowed for
+    /// the duration of the call; hosts that retain them must make their own copy.
     async fn upload(
         &self,
         napplet: &NappletIdentity,
         address: &str,
-        bytes: Vec<u8>,
+        bytes: &[u8],
         sha256: &str,
     ) -> Result<(), NeighborError> {
         let _ = (napplet, address, bytes, sha256);
