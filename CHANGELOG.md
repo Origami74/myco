@@ -45,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build the shell's neighborhood view from an owned display-only link snapshot,
   without cloning link secrets or signed service offers on each state poll.
   Link ordering, pending shares, nearby counts and live reachability are unchanged.
+### Changed
+
+- Repeated reads of the newest protected cache entry no longer mark its
+  unchanged index for a full snapshot rewrite. Other reads still update cache
+  eviction order normally.
 
 ### Added
 

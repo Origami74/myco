@@ -133,11 +133,18 @@ impl Slru {
 
     /// Record an access. A probation entry's first access moves it to the
     /// young end of probation; its second promotes it to protected. A
-    /// protected entry moves to the young end. Returns whether `key` is held.
+    /// protected entry moves to the young end. Reading that end again is a
+    /// no-op: its order is unchanged, so it need not dirty a full snapshot.
+    /// Returns whether `key` is held.
     pub fn touch(&mut self, key: &[u8; 32]) -> bool {
         let Some(meta) = self.entries.get_mut(key) else {
             return false;
         };
+        if meta.segment == Segment::Protected
+            && self.protected.last_key_value().map(|(_, key)| key) == Some(key)
+        {
+            return true;
+        }
         self.next_tick += 1;
         let tick = self.next_tick;
         let promote = match meta.segment {
@@ -415,15 +422,24 @@ mod tests {
     fn touch_hashes_a_held_key_once() {
         let mut s = Slru::new(1000);
         assert!(s.insert(k(7), 10, Some(100)));
-        // First probation hit, promotion, then two protected refreshes. The
-        // budget deliberately avoids demotion, which needs its own lookup.
+        // First probation hit, promotion, then two older protected refreshes.
+        // The budget deliberately avoids demotion, which needs its own lookup.
         for expected_segment in [
             Segment::Probation,
             Segment::Protected,
             Segment::Protected,
             Segment::Protected,
         ] {
+            if expected_segment == Segment::Protected
+                && s.entries[&k(7)].segment == Segment::Protected
+            {
+                // Make k(7) older so this access must still reorder and dirty.
+                s.insert(k(9), 10, None);
+                s.touch(&k(9));
+                s.touch(&k(9));
+            }
             s.take_dirty();
+            let tick = s.next_tick;
             HASHES.with(|count| count.set(0));
             assert!(s.touch(&k(7)));
             assert_eq!(
@@ -432,8 +448,9 @@ mod tests {
                 "a non-demoting hit should not rehash to update metadata"
             );
             assert_eq!(s.entries[&k(7)].segment, expected_segment);
+            assert_eq!(s.next_tick, tick + 1);
             assert!(s.take_dirty());
-            assert_eq!(s.bytes(), 10);
+            assert_eq!(s.bytes(), s.len() as u64 * 10);
             assert_eq!(s.expired(100), vec![k(7)]);
         }
         let before = s.encode();
@@ -448,6 +465,84 @@ mod tests {
 
     fn k(n: u8) -> [u8; 32] {
         [n; 32]
+    }
+
+    #[test]
+    fn repeated_newest_protected_reads_do_not_dirty_snapshots() {
+        let mut s = Slru::new(1_000_000);
+        for n in 1..=200 {
+            s.insert(k(n), 10, Some(500));
+        }
+        // Both probation hits remain meaningful, even for the newest entry.
+        s.take_dirty();
+        assert!(s.touch(&k(200)));
+        assert!(s.take_dirty(), "first access must persist its hit count");
+        assert!(s.touch(&k(200)));
+        assert!(s.take_dirty(), "second access must persist promotion");
+        let snapshot = s.encode();
+        let tick = s.next_tick;
+        for _ in 0..1_000 {
+            HASHES.with(|count| count.set(0));
+            assert!(s.touch(&k(200)));
+            assert_eq!(HASHES.with(Cell::get), 1, "MRU reads still use one lookup");
+            assert!(
+                !s.take_dirty(),
+                "reading the newest protected entry must not schedule a full snapshot write"
+            );
+        }
+        assert_eq!(s.encode(), snapshot);
+        assert_eq!(s.next_tick, tick, "a no-op must not consume recency ticks");
+        assert_eq!(s.bytes(), 2_000);
+        assert_eq!(s.expired(500).len(), 200);
+    }
+
+    #[test]
+    fn protected_refresh_still_changes_eviction_order() {
+        let mut s = Slru::new(100);
+        for n in 1..=3 {
+            s.insert(k(n), 10, None);
+            s.touch(&k(n));
+            s.touch(&k(n));
+        }
+        s.take_dirty();
+        assert!(s.touch(&k(1)), "refresh an older protected entry");
+        assert!(s.take_dirty());
+        assert_eq!(
+            s.protected.values().copied().collect::<Vec<_>>(),
+            vec![k(2), k(3), k(1)]
+        );
+        assert!(s.touch(&k(1)));
+        assert!(!s.take_dirty());
+        // A new probation entry must not make the protected MRU meaningful.
+        s.insert(k(4), 10, None);
+        s.take_dirty();
+        assert!(s.touch(&k(1)));
+        assert!(!s.take_dirty());
+        assert!(!s.touch(&k(99)));
+        assert!(!s.take_dirty());
+        // Lowering the cap still demotes the oldest protected entries.
+        s.set_limit(30);
+        assert_eq!(s.evict_over_limit(), vec![k(4)]);
+        assert_eq!(s.evict_to(10), vec![k(2), k(3)]);
+        assert!(s.contains(&k(1)));
+    }
+
+    #[test]
+    fn snapshot_reload_keeps_hot_protected_reads_clean() {
+        let dir = std::env::temp_dir().join(format!("myco-slru-hot-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.bin");
+        let mut s = Slru::new(1_000);
+        s.insert(k(1), 10, Some(500));
+        s.touch(&k(1));
+        s.touch(&k(1));
+        write_snapshot(&path, &s.encode()).unwrap();
+        let mut back = Slru::load(&path, 1_000).unwrap();
+        assert!(back.touch(&k(1)));
+        assert!(!back.take_dirty());
+        assert_eq!(back.encode(), s.encode());
+        assert_eq!(back.expired(500), vec![k(1)]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
