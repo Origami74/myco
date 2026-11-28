@@ -1356,6 +1356,7 @@ internal fun capabilityWording(domain: String): Capability = when (domain) {
     "upload" -> Capability("Upload files", "Put files on your Blossom servers, signed as you, where anyone with the link can see them")
     "fs" -> Capability("Files", "Open files you choose, and save files where you choose")
     "cvm" -> Capability("Remote tools", "Call tools on ContextVM servers over the internet. What it sends them leaves this phone")
+    "webrtc" -> Capability("Direct connections", "Connect straight to other people's devices to play or share live. They can see your network address")
     "gamepad" -> Capability("Game controllers", "Read connected controllers while this app has focus")
     "notify" -> Capability("Notifications", "Send you notifications")
     "theme" -> Capability("Theme", "Match your colours")

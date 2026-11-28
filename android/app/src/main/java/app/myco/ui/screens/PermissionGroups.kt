@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.HorizontalDivider
@@ -78,6 +79,7 @@ private val PART_TIER = mapOf(
     "fs" to Tier.Sensitive,
     "notify" to Tier.Sensitive,
     "cvm" to Tier.Sensitive,
+    "webrtc" to Tier.Sensitive,
 )
 
 /** Every app has these; no switch. */
@@ -118,6 +120,12 @@ private val GROUPS = listOf(
         domains = listOf("intent", "inc", "link"),
     ),
     PermissionGroup("Notifications", Icons.Filled.Notifications, "Send you notifications.", domains = listOf("notify")),
+    PermissionGroup(
+        "Direct connections", Icons.Filled.Share,
+        "Connect straight to other people's devices to play or share live.",
+        note = "The people it connects to can see your network address.",
+        domains = listOf("webrtc"),
+    ),
     PermissionGroup(
         "Remote tools", Icons.Filled.Build,
         "Call tools on ContextVM servers over the internet.",

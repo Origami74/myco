@@ -487,13 +487,18 @@ async fn without_a_transport_open_says_signaling_unavailable() {
 }
 
 #[tokio::test]
-async fn not_offered_until_the_build_implements_it() {
+async fn offered_but_refused_without_the_grant() {
     let (ca, _) = two();
-    let mut s = Session::new(NappletIdentity::new("duo", "hash"), ["webrtc"]);
+    let mut s = Session::new(NappletIdentity::new("duo", "hash"), ["relay"]);
     s.on_ready();
-    assert!(!IMPLEMENTED_DOMAINS.contains(&"webrtc"));
+    assert!(IMPLEMENTED_DOMAINS.contains(&"webrtc"));
     let out = dispatch(&ca, &mut s, &open_req("o", room("r"))).await;
-    assert_eq!(out, Outcome::Ignore);
+    let Outcome::Reply(r) = out else {
+        panic!("{out:?}")
+    };
+    let r = serde_json::to_value(&r[0]).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("not granted"), "{r}");
+    assert_eq!(ca.webrtc.open_sessions(), 0);
 }
 
 /// A transport the test drives by hand: it hands back the events callback

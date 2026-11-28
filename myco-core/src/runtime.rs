@@ -2662,6 +2662,9 @@ impl AppRuntime {
                 outbox.clone(),
             ));
 
+            // NAP-WEBRTC plans signaling relays through the same outbox.
+            let webrtc_outbox: Arc<dyn myco_napplet_runtime::OutboxResolver> = outbox.clone();
+
             // NAP-CVM: ContextVM servers over the shared relay pool, under
             // offline-only and the private-address check. Discovery reads the
             // user's own relays too, as the outbox holds them.
@@ -2675,7 +2678,7 @@ impl AppRuntime {
 
             let host = Arc::new(
                 crate::napplet::NappletHost::new(myco_napplet_runtime::dispatch::NapContext {
-                    signer,
+                    signer: signer.clone(),
                     relay: content.relay(),
                     // NAP-RELAY's publish, NAP-OUTBOX's lanes and plans: one
                     // service, so the pool, offline-only and the internet
@@ -2699,9 +2702,25 @@ impl AppRuntime {
                     https_memory: Arc::default(),
                     local_uploads: Arc::default(),
                     cvm,
-                    // NAP-WEBRTC: no transport yet, so every `open` answers
-                    // `signaling unavailable`, and the domain is not offered.
-                    webrtc: Arc::default(),
+                    // NAP-WEBRTC: webrtc-rs peer connections, signaling on
+                    // the user's relays through the shared pool, under
+                    // offline-only like every other relay dial.
+                    webrtc: Arc::new(myco_napplet_runtime::nap::webrtc::Webrtc::new(Arc::new(
+                        crate::webrtc::CoreWebrtc::new(
+                            Arc::new(crate::cvm_relays::PoolCvmRelays::new(
+                                content.clone(),
+                                signer.clone(),
+                                webrtc_outbox.clone(),
+                            )),
+                            signer.clone(),
+                            Some(webrtc_outbox),
+                            Vec::new(),
+                            crate::webrtc::DEFAULT_STUN
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect(),
+                        ),
+                    ))),
                     // NAP-INTENT's catalog: the Library, and the user's
                     // defaults.
                     intents: Arc::new(crate::intent::LibraryIntents::new(

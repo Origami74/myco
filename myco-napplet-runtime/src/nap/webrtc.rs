@@ -102,7 +102,7 @@ impl Scope {
     }
 
     /// Whether `pubkey` may be a peer of a session with this scope.
-    fn allows(&self, pubkey: &str) -> bool {
+    pub fn allows(&self, pubkey: &str) -> bool {
         match self {
             Scope::Direct { pubkey: only } => only == pubkey,
             Scope::Room { peers: None, .. } => true,

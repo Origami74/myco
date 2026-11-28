@@ -26,6 +26,8 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
+webrtc = { workspace = true }
+bytes = "1"
 base64 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 # Nearby files: filedrop's envelope (AES-256-GCM), so the napplet opens them.

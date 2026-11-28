@@ -1208,7 +1208,10 @@ mod tests {
         );
         let node = parse_advert(&event, NOW).unwrap();
         assert_eq!(node.npub, keys.public_key().to_bech32().unwrap());
-        assert_eq!(node.udp, vec!["217.77.8.91:2121".parse().unwrap()]);
+        assert_eq!(
+            node.udp,
+            vec!["217.77.8.91:2121".parse::<SocketAddr>().unwrap()]
+        );
         assert_eq!(node.dial_addr(), Some("217.77.8.91:2121".parse().unwrap()));
         assert_eq!(node.valid_until, NOW + 3000);
     }
