@@ -208,6 +208,31 @@ impl BlobStore for BlobCache {
         Ok(bytes)
     }
 
+    /// A bounded hit has the same LRU and stale-index behavior as a full read.
+    async fn get_range(
+        &self,
+        sha256_hex: &str,
+        offset: u64,
+        length: u64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        if !self.contains(sha256_hex) {
+            return Ok(None);
+        }
+        let Some(key) = parse_key(sha256_hex) else {
+            return Ok(None);
+        };
+        let bytes = self.store.get_range(sha256_hex, offset, length).await?;
+        // An unsatisfiable interval does not mean the blob itself disappeared.
+        let missing = bytes.is_none() && !self.store.has(sha256_hex).await;
+        let mut index = self.index.lock().unwrap();
+        if bytes.is_some() {
+            index.touch(&key);
+        } else if missing {
+            index.remove(&key);
+        }
+        Ok(bytes)
+    }
+
     async fn size(&self, sha256_hex: &str) -> anyhow::Result<Option<u64>> {
         if !self.contains(sha256_hex) {
             return Ok(None);

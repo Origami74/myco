@@ -88,7 +88,16 @@ mirroring how `fips-core` abstracts its radio behind `BleIo`:
   - **`RelayBackend`** — store/query manifest events. The default is the embedded
     `myco-relay`; **Citrine-forward is just an alternate `RelayBackend`** (§2.1).
   - **`BlobStore`** — `get` / `has` / `put` blobs by sha256, backed by
-    `myco-blossom` (§2.2).
+    `myco-blossom` (§2.2). `size` and `get_range(offset, length)` let the
+    gateway answer single byte ranges without reading the entire blob. The
+    file store seeks and reads only that interval; the cache and tiered view
+    forward it while retaining cache-hit accounting and kept-store fallback.
+    Existing alternate stores inherit a full-read compatibility default.
+    Invalid ranges return 416 before reading a body; full responses and custom
+    404 pages keep their existing behavior. Range reads use the same
+    verified-on-write, immutable-file trust model as full reads; they do not
+    rehash part of a blob. This avoids whole-blob allocations during media
+    seeking, without changing radio scheduling or WebView warming.
 - **transport seams** (provided by `myco-core` over FIPS):
   - **`PeerSource`** — *pull / reconcile*: `fetch_manifest(author, dTag)`,
     `fetch_blob(sha256)`, and `reconcile(filter)` (negentropy / NIP-77 set

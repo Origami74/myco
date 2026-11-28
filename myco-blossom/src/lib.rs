@@ -413,6 +413,43 @@ impl BlobStore for FsBlobStore {
         }
     }
 
+    async fn get_range(
+        &self,
+        sha256_hex: &str,
+        offset: u64,
+        length: u64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| anyhow::anyhow!("blob range overflow"))?;
+        let length = usize::try_from(length)?;
+        // Unlike a path, a hash cannot escape the content-addressed directory.
+        if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let path = self.blob_path(&sha256_hex.to_ascii_lowercase());
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        // Use the opened inode, not a second pathname lookup: atomic replacement
+        // or unlink cannot mix metadata from one immutable blob with another.
+        if end > file.metadata()?.len() {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length)?;
+        bytes.resize(length, 0);
+        match file.read_exact(&mut bytes) {
+            Ok(()) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// From the file's metadata: a size question must not cost a read of
     /// the whole blob, which is exactly what a caller with a cap asks it to
     /// avoid.

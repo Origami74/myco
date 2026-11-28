@@ -185,6 +185,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Cache reads count expired events without copying their IDs.** Limited
   queries still leave room for live results before the expiry sweep, but
   counting due entries no longer allocates a temporary list.
+- **Media seeks read only the requested part of a local nsite file**, rather
+  than loading the whole file first. This reduces temporary memory and disk
+  work during byte-range requests; it is not a measured battery-life claim.
+
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

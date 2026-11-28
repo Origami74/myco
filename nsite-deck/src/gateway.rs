@@ -226,16 +226,45 @@ pub async fn serve_cached(
         None => return GatewayResponse::html(404, gateway_404_page(&normalized)),
     };
 
-    match blobs.get(&hash).await {
-        Ok(Some(bytes)) => {
-            let ctype = if status == 404 {
-                "text/html; charset=utf-8"
-            } else {
-                content_type::from_path(&normalized)
-            }
-            .to_string();
-            build_body_response(status, ctype, bytes, range)
-        }
+    let ctype = if status == 404 {
+        "text/html; charset=utf-8"
+    } else {
+        content_type::from_path(&normalized)
+    }
+    .to_string();
+    // Custom 404 pages ignore Range, just as full responses always have.
+    let mut response_status = status;
+    let mut headers = vec![("Accept-Ranges".to_string(), "bytes".to_string())];
+    let body = if let Some(range) = range.filter(|_| status == 200) {
+        let total = match blobs.size(&hash).await {
+            Ok(Some(total)) => total,
+            Ok(None) => return GatewayResponse::html(503, loading_page("Loading…")),
+            Err(e) => return GatewayResponse::html(500, format!("<h1>500</h1><pre>{e}</pre>")),
+        };
+        let Some((start, end)) = parse_byte_range(range, total) else {
+            return GatewayResponse {
+                status: 416,
+                content_type: "text/plain; charset=utf-8".to_string(),
+                body: Vec::new(),
+                headers: vec![("Content-Range".to_string(), format!("bytes */{total}"))],
+            };
+        };
+        response_status = 206;
+        headers.push((
+            "Content-Range".to_string(),
+            format!("bytes {start}-{end}/{total}"),
+        ));
+        blobs.get_range(&hash, start, end - start + 1).await
+    } else {
+        blobs.get(&hash).await
+    };
+    match body {
+        Ok(Some(bytes)) => GatewayResponse {
+            status: response_status,
+            content_type: ctype,
+            body: bytes,
+            headers,
+        },
         // Present in the manifest + passed the all-present check, but the blob
         // read failed (corruption / race) — treat as still incomplete.
         Ok(None) => GatewayResponse::html(503, loading_page("Loading…")),
@@ -300,55 +329,10 @@ pub fn normalize_path(path: &str) -> String {
     path
 }
 
-/// Build a 200 (or 206 for a satisfiable Range) body response, with
-/// `Accept-Ranges: bytes` so media seeking works.
-fn build_body_response(
-    status: u16,
-    content_type: String,
-    bytes: Vec<u8>,
-    range: Option<&str>,
-) -> GatewayResponse {
-    let total = bytes.len();
-    let mut headers = vec![("Accept-Ranges".to_string(), "bytes".to_string())];
-
-    if status == 200 {
-        if let Some(spec) = range.and_then(|r| parse_byte_range(r, total)) {
-            let (start, end) = spec; // inclusive
-            let slice = bytes[start..=end].to_vec();
-            headers.push((
-                "Content-Range".to_string(),
-                format!("bytes {start}-{end}/{total}"),
-            ));
-            return GatewayResponse {
-                status: 206,
-                content_type,
-                body: slice,
-                headers,
-            };
-        }
-        if range.is_some() {
-            // A Range header we couldn't satisfy.
-            return GatewayResponse {
-                status: 416,
-                content_type: "text/plain; charset=utf-8".to_string(),
-                body: Vec::new(),
-                headers: vec![("Content-Range".to_string(), format!("bytes */{total}"))],
-            };
-        }
-    }
-
-    GatewayResponse {
-        status,
-        content_type,
-        body: bytes,
-        headers,
-    }
-}
-
 /// Parse a single `bytes=start-end` range against a known length → inclusive
 /// `(start, end)`. Supports an open end (`bytes=500-`); ignores multi-range and
 /// suffix ranges (returns `None` → caller serves the full body / 416).
-fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
     let spec = header.strip_prefix("bytes=")?.trim();
     if spec.contains(',') {
         return None; // multi-range unsupported
@@ -357,8 +341,8 @@ fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
     if start_s.is_empty() {
         return None; // suffix range (bytes=-N) unsupported
     }
-    let start: usize = start_s.trim().parse().ok()?;
-    let end: usize = if end_s.trim().is_empty() {
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = if end_s.trim().is_empty() {
         total.checked_sub(1)?
     } else {
         end_s.trim().parse().ok()?

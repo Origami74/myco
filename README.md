@@ -47,6 +47,9 @@ with no signal. Once you have it, you can hand it on to the next person.
 All of this is tested with every phone in airplane mode and Bluetooth on
 ([the runbook](docs/how-to/run-two-device-demo.md)).
 
+Once installed, media byte-range requests read only the requested part of a
+local nsite file, avoiding a whole-file load when seeking.
+
 What Myco does not do yet:
 
 - It is **Android only** (Android 10 or newer, 64-bit ARM phones).
