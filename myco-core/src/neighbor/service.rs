@@ -376,7 +376,7 @@ async fn relay_session(
     // The live feed, held only while a subscription is open: one held and
     // not read would pin the feed's events, and fall behind it so the next
     // `REQ` closed at once.
-    let mut live: Option<tokio::sync::broadcast::Receiver<super::data::Kept>> = None;
+    let mut live: Option<super::data::ScopedLive> = None;
     loop {
         if open.is_empty() {
             live = None;
@@ -455,7 +455,7 @@ async fn relay_session(
                         // Before the backlog is read, so nothing kept
                         // meanwhile is missed.
                         if live.is_none() {
-                            live = Some(neighbors.live_events());
+                            live = Some(neighbors.live_events_in(n));
                         }
                         let sub = msg.get(1).cloned().unwrap_or_default();
                         let filters: Vec<nostr::Filter> = msg
@@ -522,7 +522,7 @@ async fn relay_session(
 
 /// The next on the live feed, or never without one.
 async fn next_kept(
-    live: &mut Option<tokio::sync::broadcast::Receiver<super::data::Kept>>,
+    live: &mut Option<super::data::ScopedLive>,
 ) -> Result<super::data::Kept, tokio::sync::broadcast::error::RecvError> {
     match live {
         Some(live) => live.recv().await,

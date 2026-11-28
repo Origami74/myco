@@ -550,6 +550,8 @@ pub struct Scoped {
     live: broadcast::Sender<Kept>,
     /// Signals passed on lately and what each link may still pass.
     signals: Mutex<Signals>,
+    /// Only neighborhoods with live listeners have a bus.
+    live_scopes: Mutex<HashMap<NeighborhoodId, broadcast::Sender<Kept>>>,
 }
 
 /// Events the live feed holds for a receiver that is behind; one further
@@ -709,6 +711,36 @@ pub fn is_signal(event: &Event) -> bool {
     SIGNAL_KINDS.contains(&event.kind.as_u16())
 }
 
+/// A scope listener removes its bus when the last listener goes away.
+pub(super) struct ScopedLive {
+    rx: Option<broadcast::Receiver<Kept>>,
+    scoped: Weak<Scoped>,
+    n: NeighborhoodId,
+}
+
+impl ScopedLive {
+    pub(super) async fn recv(&mut self) -> Result<Kept, broadcast::error::RecvError> {
+        self.rx.as_mut().unwrap().recv().await
+    }
+}
+
+impl Drop for ScopedLive {
+    fn drop(&mut self) {
+        if let Some(scoped) = self.scoped.upgrade() {
+            let mut buses = scoped.live_scopes.lock().unwrap();
+            // Drop under the same lock as subscribe: simultaneous last drops
+            // cannot leave an abandoned sender, or remove a new listener's bus.
+            drop(self.rx.take());
+            if buses
+                .get(&self.n)
+                .is_some_and(|tx| tx.receiver_count() == 0)
+            {
+                buses.remove(&self.n);
+            }
+        }
+    }
+}
+
 /// Longest [`Neighbors::ask_links`] waits for the links' answers.
 const ASK_LINKS_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -751,6 +783,7 @@ impl Scoped {
             me: me.clone(),
             live: broadcast::channel(LIVE_FEED).0,
             signals: Mutex::new(Signals::default()),
+            live_scopes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -905,7 +938,7 @@ impl Scoped {
             hops: 0,
             ..provenance
         };
-        let _ = self.live.send(Kept {
+        self.announce(Kept {
             n,
             event,
             provenance,
@@ -941,7 +974,7 @@ impl Scoped {
             }
             self.table.lock().unwrap().upgrade(&key, n, merged);
             self.changed();
-            let _ = self.live.send(Kept {
+            self.announce(Kept {
                 n,
                 event,
                 provenance: merged,
@@ -1011,7 +1044,7 @@ impl Scoped {
             hops: 0,
             ..provenance
         };
-        let _ = self.live.send(Kept {
+        self.announce(Kept {
             n,
             event,
             provenance,
@@ -1222,12 +1255,40 @@ impl Scoped {
         self.live.subscribe()
     }
 
+    /// Only events kept in `n`, including provenance upgrades for links.
+    fn live_in(&self, n: NeighborhoodId) -> ScopedLive {
+        let mut buses = self.live_scopes.lock().unwrap();
+        let rx = buses
+            .entry(n)
+            .or_insert_with(|| broadcast::channel(LIVE_FEED).0)
+            .subscribe();
+        ScopedLive {
+            rx: Some(rx),
+            scoped: self.me.clone(),
+            n,
+        }
+    }
+
+    fn announce(&self, kept: Kept) {
+        // Do not hold the registry lock while waking listeners.
+        let tx = self.live_scopes.lock().unwrap().get(&kept.n).cloned();
+        if let Some(tx) = tx {
+            // No event clone for an absent global listener, or another scope.
+            if self.live.receiver_count() > 0 {
+                let _ = self.live.send(kept.clone());
+            }
+            let _ = tx.send(kept);
+        } else {
+            let _ = self.live.send(kept);
+        }
+    }
+
     fn feed(&self, id: NeighborhoodId) -> myco_napplet_runtime::seams::PulledEvents {
-        let rx = self.live.subscribe();
+        let rx = self.live_in(id);
         Box::pin(futures_util::stream::unfold(rx, move |mut rx| async move {
             loop {
                 match rx.recv().await {
-                    Ok(kept) if kept.n == id && !kept.again => return Some((kept.event, rx)),
+                    Ok(kept) if !kept.again => return Some((kept.event, rx)),
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
@@ -1492,10 +1553,14 @@ impl Neighbors {
         events
     }
 
-    /// New events kept in any neighborhood, for the link relay's open
-    /// subscriptions.
+    /// New events kept in any neighborhood, for the update receiver.
     pub(super) fn live_events(&self) -> broadcast::Receiver<Kept> {
         self.scoped.live()
+    }
+
+    /// New events kept in `n`, for the link relay's open subscriptions.
+    pub(super) fn live_events_in(&self, n: NeighborhoodId) -> ScopedLive {
+        self.scoped.live_in(n)
     }
 
     /// Whether an event just kept may follow a linked peer's open `REQ`:
@@ -1984,6 +2049,248 @@ impl NeighborData for Neighbors {
             .add_blob(record.id, &bytes, sha256)
             .await
             .map_err(failed)
+    }
+}
+
+#[cfg(test)]
+mod scoped_live_tests {
+    use super::*;
+    use futures_util::task::ArcWake;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+    impl ArcWake for Wakes {
+        fn wake_by_ref(me: &Arc<Self>) {
+            me.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn open() -> (PathBuf, Arc<Scoped>) {
+        let dir = std::env::temp_dir().join(format!(
+            "myco-scoped-live-{}",
+            NeighborhoodId::random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scoped = Scoped::open(
+            &dir,
+            Arc::new(MemStores::default()),
+            Arc::new(nsite_deck::testing::MemBlobs::new()),
+        );
+        (dir, scoped)
+    }
+
+    fn note(text: &str) -> Event {
+        nostr::EventBuilder::text_note(text)
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scoped_upgrades_reach_links_and_global_but_not_the_feed() {
+        let (dir, scoped) = open();
+        let b = NeighborhoodId::random();
+        let mut feed = scoped.feed(b);
+        let mut link = scoped.live_in(b);
+        let mut global = scoped.live();
+        let event = note("B");
+        assert_eq!(
+            scoped
+                .add(b, event.clone(), Provenance::pulled(), None)
+                .await
+                .unwrap(),
+            Added::New
+        );
+        let wakes = Arc::new(Wakes::default());
+        let waker = futures_util::task::waker(wakes);
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(feed.as_mut().poll_next(&mut cx), Poll::Ready(Some(e)) if e.id == event.id)
+        );
+        assert!(!link.recv().await.unwrap().again);
+        assert!(!global.try_recv().unwrap().again);
+        let provenance = Provenance::pushed(3, true);
+        assert_eq!(
+            scoped
+                .add(b, event.clone(), provenance, Some("source"))
+                .await
+                .unwrap(),
+            Added::Upgraded
+        );
+        for kept in [link.recv().await.unwrap(), global.try_recv().unwrap()] {
+            assert_eq!(kept.n, b);
+            assert_eq!(kept.event.id, event.id);
+            assert_eq!(kept.provenance, provenance);
+            assert_eq!(kept.from.as_deref(), Some("source"));
+            assert!(kept.again);
+        }
+        assert!(feed.as_mut().poll_next(&mut cx).is_pending());
+        assert_eq!(
+            scoped
+                .add(b, event, Provenance::pulled(), None)
+                .await
+                .unwrap(),
+            Added::Already
+        );
+        assert!(matches!(
+            link.rx.as_mut().unwrap().try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            global.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        drop(link);
+        drop(feed);
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_scopes_flood_cannot_lag_a_feed_or_link() {
+        let (dir, scoped) = open();
+        let a = NeighborhoodId::random();
+        let b = NeighborhoodId::random();
+        let mut feed = scoped.feed(b);
+        let mut link = scoped.live_in(b);
+        scoped
+            .add(b, note("B first"), Provenance::pulled(), None)
+            .await
+            .unwrap();
+        for i in 0..300 {
+            scoped
+                .add(a, note(&format!("A {i}")), Provenance::pulled(), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(link.recv().await.unwrap().event.content, "B first");
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(feed.as_mut().poll_next(&mut cx), Poll::Ready(Some(e)) if e.content == "B first")
+        );
+        drop(link);
+        drop(feed);
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_scope_retains_256_events() {
+        let (dir, scoped) = open();
+        let b = NeighborhoodId::random();
+        let mut link = scoped.live_in(b);
+        for i in 0..257 {
+            scoped
+                .add(b, note(&i.to_string()), Provenance::pulled(), None)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            link.recv().await,
+            Err(broadcast::error::RecvError::Lagged(1))
+        ));
+        for i in 1..257 {
+            assert_eq!(link.recv().await.unwrap().event.content, i.to_string());
+        }
+        drop(link);
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn last_listener_removes_its_bus_even_without_polling() {
+        let (dir, scoped) = open();
+        let b = NeighborhoodId::random();
+        let one = scoped.feed(b);
+        let two = scoped.live_in(b);
+        assert_eq!(scoped.live_scopes.lock().unwrap().len(), 1);
+        drop(one);
+        assert_eq!(scoped.live_scopes.lock().unwrap().len(), 1);
+        drop(two);
+        assert!(scoped.live_scopes.lock().unwrap().is_empty());
+        for _ in 0..300 {
+            drop(scoped.feed(NeighborhoodId::random()));
+        }
+        assert!(scoped.live_scopes.lock().unwrap().is_empty());
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listeners_do_not_keep_the_store_alive() {
+        let (dir, scoped) = open();
+        let mut feed = scoped.feed(NeighborhoodId::random());
+        let mut link = scoped.live_in(NeighborhoodId::random());
+        let weak = Arc::downgrade(&scoped);
+        drop(scoped);
+        assert!(weak.upgrade().is_none());
+        assert!(matches!(
+            link.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            feed.as_mut().poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_last_drops_remove_the_bus() {
+        let (dir, scoped) = open();
+        let b = NeighborhoodId::random();
+        for _ in 0..32 {
+            let one = scoped.live_in(b);
+            let two = scoped.live_in(b);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|threads| {
+                for listener in [one, two] {
+                    let barrier = barrier.clone();
+                    threads.spawn(move || {
+                        barrier.wait();
+                        drop(listener);
+                    });
+                }
+            });
+            assert!(scoped.live_scopes.lock().unwrap().is_empty());
+        }
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_feed_is_not_woken_by_another_neighborhood() {
+        let (dir, scoped) = open();
+        let a = NeighborhoodId::random();
+        let b = NeighborhoodId::random();
+        let mut feed = scoped.feed(b);
+        let wakes = Arc::new(Wakes::default());
+        let waker = futures_util::task::waker(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(feed.as_mut().poll_next(&mut cx).is_pending());
+        let mut global = scoped.live();
+        scoped
+            .add(a, note("A"), Provenance::pulled(), None)
+            .await
+            .unwrap();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0, "unrelated scope woke B");
+        assert_eq!(global.try_recv().unwrap().n, a);
+        scoped
+            .add(b, note("B"), Provenance::pulled(), None)
+            .await
+            .unwrap();
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        assert!(
+            matches!(feed.as_mut().poll_next(&mut cx), Poll::Ready(Some(e)) if e.content == "B")
+        );
+        assert_eq!(global.try_recv().unwrap().n, b);
+        drop(feed);
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

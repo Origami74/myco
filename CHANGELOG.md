@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   builds a temporary membership index on each tick, including while disabled
   or offline. Connection selection, owned-link disconnection, and retry
   timing are unchanged.
+### Performance
+
+- Neighborhood live feeds and link relay sessions receive only their own
+  neighborhood's events, avoiding unrelated wakeups and event clones. Quiet
+  neighborhoods no longer lose pending live events to another scope's traffic.
 
 ### Added
 
