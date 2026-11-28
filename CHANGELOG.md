@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduce idle UDP descriptor fan-out polling while fencing already-received
+  socket announcements across node replacement and withdrawal. LAN and Aware
+  descriptor delivery remains event-driven; sockets remain owned by the node.
+
 ### Added
 
 - **Direct connections for apps (NAP-WEBRTC).** A napplet can open a data

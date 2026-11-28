@@ -44,7 +44,6 @@
 
 use std::collections::HashMap;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -110,12 +109,14 @@ type Lanes = Mutex<HashMap<String, Arc<Lane>>>;
 
 static LANES: OnceLock<Lanes> = OnceLock::new();
 
-/// Bumped by every [`install`]; a fan-out thread exits once it is no longer the
-/// current generation, so a node rebuild cannot leave two threads competing.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Serializes install/withdrawal with validation and publication. Lock order:
+/// generation -> registry -> lane. Never held across receiver waits.
+static GENERATION: Mutex<u64> = Mutex::new(0);
 
-/// How often a fan-out thread wakes to re-check whether it has been superseded.
-const FANOUT_POLL: Duration = Duration::from_millis(250);
+/// Idle reap interval for superseded workers. Delivery and producer disconnect
+/// wake immediately. Silent superseded workers may linger this long plus
+/// scheduling delay; rapid installs can temporarily accumulate workers.
+const FANOUT_POLL: Duration = Duration::from_secs(4);
 
 fn lanes() -> &'static Lanes {
     LANES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -136,7 +137,11 @@ fn lane(instance: &str) -> Arc<Lane> {
 /// radio, each on its own `HandlerThread` — and a shared single-consumer
 /// channel would let either swallow the other's announcement.
 pub fn install(receiver: Receiver<AppOwnedUdpSocket>) {
-    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = {
+        let mut current = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+        *current += 1;
+        *current
+    };
     std::thread::Builder::new()
         .name("myco-udp-fd-fanout".to_string())
         .spawn(move || fan_out(receiver, generation))
@@ -145,11 +150,21 @@ pub fn install(receiver: Receiver<AppOwnedUdpSocket>) {
 
 fn fan_out(receiver: Receiver<AppOwnedUdpSocket>, generation: u64) {
     loop {
-        if GENERATION.load(Ordering::SeqCst) != generation {
+        if *GENERATION.lock().unwrap_or_else(|e| e.into_inner()) != generation {
             return; // superseded by a newer node
         }
         match receiver.recv_timeout(FANOUT_POLL) {
             Ok(socket) => {
+                #[cfg(test)]
+                tests::pause_at("received", &socket);
+                // Hold the gate until publication completes. Otherwise a
+                // withdrawal between validation and announce resurrects an fd.
+                let current = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+                if *current != generation {
+                    return;
+                }
+                #[cfg(test)]
+                tests::pause_at("validated", &socket);
                 // A `Single` UDP config has no instance name; Myco's own config
                 // never produces one, but the seam allows it, so give it a key
                 // of its own rather than silently filing it under a lane.
@@ -171,8 +186,13 @@ fn fan_out(receiver: Receiver<AppOwnedUdpSocket>, generation: u64) {
 ///
 /// A radio waiting in [`next_fd`] is handed `-1` under a new version and must
 /// drop the number it holds — the socket behind it is about to close.
+/// Invalidates the current fan-out generation as well: queued or in-flight
+/// notifications cannot resurrect a withdrawn descriptor. A subsequent node
+/// must call [`install`] with its fresh receiver before publishing again.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn withdraw_all() {
+    let mut current = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+    *current += 1;
     let lanes: Vec<Arc<Lane>> = lanes()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -206,10 +226,310 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
+    static TEST_GATE: Mutex<()> = Mutex::new(());
+
+    struct Pause {
+        stage: &'static str,
+        instance: &'static str,
+        arrived: std::sync::mpsc::Sender<()>,
+        resume: Receiver<()>,
+    }
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+
+    pub(super) fn pause_at(stage: &str, socket: &AppOwnedUdpSocket) {
+        let pause = {
+            let mut slot = PAUSE.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|p| p.stage == stage && socket.instance.as_deref() == Some(p.instance))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            pause.arrived.send(()).unwrap();
+            pause.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+
+    fn pause_worker(
+        stage: &'static str,
+        instance: &'static str,
+    ) -> (Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (arrived, observed) = channel();
+        let (resume, continued) = channel();
+        let mut slot = PAUSE.lock().unwrap();
+        assert!(slot.is_none());
+        *slot = Some(Pause {
+            stage,
+            instance,
+            arrived,
+            resume: continued,
+        });
+        (observed, resume)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_exit(worker: &std::path::Path, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while worker.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not exit within {timeout:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn withdrawal_fences_a_descriptor_already_received() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = channel();
+        let worker = installed_worker(rx);
+        tx.send(AppOwnedUdpSocket {
+            instance: Some("withdraw-race".into()),
+            fd: 71,
+        })
+        .unwrap();
+        let (version, fd) = next_fd("withdraw-race", 0, Duration::from_secs(2));
+        assert_eq!(fd, 71);
+        let (arrived, resume) = pause_worker("received", "withdraw-race");
+        tx.send(AppOwnedUdpSocket {
+            instance: Some("withdraw-race".into()),
+            fd: 72,
+        })
+        .unwrap();
+        arrived.recv_timeout(Duration::from_secs(2)).unwrap();
+        withdraw_all();
+        let withdrawn = next_fd("withdraw-race", version, Duration::ZERO);
+        resume.send(()).unwrap();
+        drop(tx);
+        wait_for_exit(&worker, Duration::from_secs(2));
+        assert_eq!(withdrawn, (version + 1, -1));
+        assert_eq!(
+            next_fd("withdraw-race", 0, Duration::ZERO),
+            withdrawn,
+            "withdrawal must fence an already-received borrowed fd"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn installed_worker(rx: Receiver<AppOwnedUdpSocket>) -> std::path::PathBuf {
+        let tasks = || {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect::<Vec<_>>()
+        };
+        let before = tasks();
+        install(rx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(path) = tasks().into_iter().find(|p| {
+                !before.contains(p)
+                    && std::fs::read_to_string(p.join("comm"))
+                        .unwrap_or_default()
+                        .starts_with("myco-udp-fd")
+            }) {
+                return path;
+            }
+            assert!(std::time::Instant::now() < deadline, "worker did not start");
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn withdrawal_serializes_with_a_validated_publication() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = channel();
+        let worker = installed_worker(rx);
+        let (arrived, resume) = pause_worker("validated", "publish-race");
+        tx.send(AppOwnedUdpSocket {
+            instance: Some("publish-race".into()),
+            fd: 73,
+        })
+        .unwrap();
+        arrived.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (started_tx, started) = channel();
+        let (done_tx, done) = channel();
+        let withdrawing = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            withdraw_all();
+            done_tx.send(()).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let returned_while_publishing = done.recv_timeout(Duration::from_millis(200)).is_ok();
+        resume.send(()).unwrap();
+        drop(tx);
+        withdrawing.join().unwrap();
+        wait_for_exit(&worker, Duration::from_secs(2));
+        assert_eq!(
+            next_fd("publish-race", 0, Duration::ZERO).1,
+            -1,
+            "validated publication must finish before withdrawal can return"
+        );
+        assert!(
+            !returned_while_publishing,
+            "withdrawal returned during publication"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installed_live_worker_does_not_poll_at_quarter_second_intervals() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = channel();
+        let worker = installed_worker(rx);
+        tx.send(AppOwnedUdpSocket {
+            instance: Some("idle-test".into()),
+            fd: 91,
+        })
+        .unwrap();
+        assert_eq!(next_fd("idle-test", 0, Duration::from_secs(2)).1, 91);
+        let switches = || {
+            std::fs::read_to_string(worker.join("status"))
+                .unwrap()
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("voluntary_ctxt_switches:")
+                        .map(|v| v.trim().parse::<u64>().unwrap())
+                })
+                .unwrap()
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let before = switches();
+        std::thread::sleep(Duration::from_millis(1100));
+        let wakeups = switches() - before;
+        eprintln!("installed connected worker: {wakeups} voluntary context switches in 1100 ms");
+        drop(tx);
+        assert!(
+            wakeups <= 1,
+            "idle worker woke {wakeups} times; expected at most 1"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacement_fences_received_old_fd_without_delaying_fresh_same_number_fd() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (old_tx, old_rx) = channel();
+        let worker = installed_worker(old_rx);
+        old_tx
+            .send(AppOwnedUdpSocket {
+                instance: Some("replace-race".into()),
+                fd: 81,
+            })
+            .unwrap();
+        let (version, fd) = next_fd("replace-race", 0, Duration::from_secs(2));
+        assert_eq!(fd, 81);
+        let (arrived, resume) = pause_worker("received", "replace-race");
+        old_tx
+            .send(AppOwnedUdpSocket {
+                instance: Some("replace-race".into()),
+                fd: 82,
+            })
+            .unwrap();
+        arrived.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (fresh_tx, fresh_rx) = channel();
+        install(fresh_rx);
+        fresh_tx
+            .send(AppOwnedUdpSocket {
+                instance: Some("replace-race".into()),
+                fd: 81,
+            })
+            .unwrap();
+        let fresh = next_fd("replace-race", version, Duration::from_millis(500));
+        resume.send(()).unwrap();
+        drop(old_tx);
+        wait_for_exit(&worker, Duration::from_secs(2));
+        assert_eq!(fresh, (version + 1, 81));
+        assert_eq!(
+            next_fd("replace-race", 0, Duration::ZERO),
+            fresh,
+            "old worker must not overwrite the replacement"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disconnect_exits_promptly_without_withdrawing_borrowed_fd() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = channel();
+        let worker = installed_worker(rx);
+        tx.send(AppOwnedUdpSocket {
+            instance: Some("disconnect".into()),
+            fd: 84,
+        })
+        .unwrap();
+        let announced = next_fd("disconnect", 0, Duration::from_secs(2));
+        assert_eq!(announced.1, 84);
+        drop(tx);
+        wait_for_exit(&worker, Duration::from_millis(500));
+        // Channel ownership is not socket ownership. Only explicit withdrawal
+        // invalidates the retained fd, as in the existing runtime contract.
+        assert_eq!(next_fd("disconnect", 0, Duration::ZERO), announced);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_superseded_worker_is_reaped_within_four_seconds_plus_margin() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (old_tx, old_rx) = channel();
+        let worker = installed_worker(old_rx);
+        // Establish that the empty-channel worker is actually asleep before
+        // replacement, rather than accidentally testing the pre-receive check.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !std::fs::read_to_string(worker.join("wchan"))
+            .unwrap()
+            .contains("futex")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker never blocked in recv"
+            );
+            std::thread::yield_now();
+        }
+        let (fresh_tx, fresh_rx) = channel();
+        install(fresh_rx);
+        wait_for_exit(&worker, Duration::from_secs(5));
+        drop(old_tx);
+        drop(fresh_tx);
+    }
+
+    #[test]
+    fn fresh_install_after_withdrawal_reannounces_same_number() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let retained = lane("restart-after-withdraw");
+        retained.announce(85);
+        withdraw_all();
+        let withdrawn = next_fd("restart-after-withdraw", 0, Duration::ZERO);
+        assert_eq!(withdrawn, (2, -1));
+        let (tx, rx) = channel();
+        install(rx);
+        tx.send(AppOwnedUdpSocket {
+            instance: Some("restart-after-withdraw".into()),
+            fd: 85,
+        })
+        .unwrap();
+        assert_eq!(
+            next_fd(
+                "restart-after-withdraw",
+                withdrawn.0,
+                Duration::from_millis(500)
+            ),
+            (3, 85)
+        );
+    }
+
     /// The registry is process-global, so tests use instance names of their own
     /// rather than the real `"lan"` / `"aware"` ones.
     #[test]
     fn each_lane_only_ever_sees_its_own_descriptor() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = channel();
         install(rx);
 
@@ -264,6 +584,7 @@ mod tests {
     /// lanes of the test above, which runs in parallel on the same registry.
     #[test]
     fn a_withdrawn_lane_reports_no_socket_under_a_new_version() {
+        let _guard = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
         let lane = lane("test-withdraw");
         lane.withdraw(); // never announced: nothing to withdraw
         assert_eq!(

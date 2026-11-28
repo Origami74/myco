@@ -70,6 +70,24 @@ UDP session would never get a fresh dial hint. While the browse is
 live, every resolved node is re-pushed each 60 s; the core's
 alternate-path gates make redundant pushes no-ops for healthy peers.
 
+## Borrowed UDP descriptor delivery
+
+The Rust `udp_fd_bridge` fans node socket announcements out to independent
+LAN and Aware lanes. Descriptors remain borrowed: the bridge neither closes
+nor duplicates them. Node teardown must call `withdraw_all` before closing
+sockets; channel disconnection alone does not withdraw retained descriptors.
+
+Installation and withdrawal share a generation gate with publication. An old
+worker cannot publish after either invalidates its generation, even if it
+already received the announcement. This does not revoke values a consumer
+already returned or serialize Android's subsequent `bindSocket` call.
+
+An idle worker waits up to four seconds before checking for supersession;
+new announcements and channel disconnection wake it immediately. Silent
+superseded workers can linger for four seconds plus scheduling delay, so rapid
+node replacements can temporarily accumulate workers. This reduces periodic
+idle wakeups, not worker count, and is not a measured battery-life claim.
+
 ## Observability
 
 The Dev screen's **WI-FI AP (!FIPS)** panel shows Wi-Fi/SSID state,
