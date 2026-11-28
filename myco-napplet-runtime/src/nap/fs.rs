@@ -754,13 +754,15 @@ fn try_read(session: &Session, message: &Envelope) -> Result<Value, &'static str
     // The size now, not before: a file that grew under the read is not at
     // its end yet.
     let size = entry.bytes.size().unwrap_or(size);
-    Ok(json!({
-        "data": base64::engine::general_purpose::STANDARD.encode(&buf),
+    let mut result = json!({
         "offset": offset,
         "bytesRead": got,
         "eof": offset + got as u64 >= size,
         "size": size,
-    }))
+    });
+    // Move the encoded String: json! would serialize it by reference and copy it.
+    result["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(&buf));
+    Ok(result)
 }
 
 /// How a write lands.

@@ -218,6 +218,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of copying the batch before validation and processing. Oversized and malformed
   requests avoid URL copies, with the same errors, validation precedence, and
   response ordering.
+- **Napplet file reads avoid an extra base64 copy.** `fs.read` moves its
+  encoded data into the response instead of allocating a second payload-sized
+  string; range, EOF and empty-read responses are unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
