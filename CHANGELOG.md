@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reduce idle UDP descriptor fan-out polling while fencing already-received
   socket announcements across node replacement and withdrawal. LAN and Aware
   descriptor delivery remains event-driven; sockets remain owned by the node.
+### Performance
+
+- Reuse each neighborhood link's derived signing keys across presence checks,
+  authenticated requests and link snapshots instead of repeatedly parsing the
+  stored secret. Persisted links and authentication behavior are unchanged.
 
 ### Added
 

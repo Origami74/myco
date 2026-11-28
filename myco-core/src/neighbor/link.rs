@@ -441,6 +441,17 @@ fn verify_http_auth(header: &str, method: &str, url: &str, body: &[u8]) -> Optio
 
 // --- the store ------------------------------------------------------------------
 
+/// Derived from the immutable secret, shared even by clones made before first use.
+#[derive(Clone, Default)]
+struct SigningKeys(std::sync::Arc<std::sync::OnceLock<Keys>>);
+
+// Cache warmth is not part of a link's persisted value; `secret` determines it.
+impl PartialEq for SigningKeys {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// One link, from this side. `Debug` leaves the secret key out.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -449,6 +460,8 @@ pub struct Link {
     pub id: String,
     /// This side's link secret key, hex.
     secret: String,
+    #[serde(skip)]
+    signing_keys: SigningKeys,
     /// The other side's link public key, hex.
     pub peer: String,
     /// Neighborhoods carried on the link.
@@ -497,7 +510,14 @@ impl std::fmt::Debug for Link {
 
 impl Link {
     pub fn keys(&self) -> Keys {
-        Keys::parse(&self.secret).expect("stored secret is valid")
+        self.signing_keys
+            .0
+            .get_or_init(|| {
+                #[cfg(test)]
+                tests::KEY_DERIVATIONS.with(|count| count.set(count.get() + 1));
+                Keys::parse(&self.secret).expect("stored secret is valid")
+            })
+            .clone()
     }
 
     pub fn own_pk(&self) -> String {
@@ -887,6 +907,7 @@ impl Links {
             let link = Link {
                 id: token(),
                 secret: keys.secret_key().to_secret_hex(),
+                signing_keys: SigningKeys::default(),
                 peer: request.pk.clone(),
                 neighborhoods: carried.clone(),
                 peer_offer: Some(request.offer.clone()),
@@ -957,6 +978,7 @@ impl Links {
         let link = Link {
             id: token(),
             secret: joining.keys.secret_key().to_secret_hex(),
+            signing_keys: SigningKeys::default(),
             peer: joining.peer,
             neighborhoods: carried,
             peer_offer: Some(response.offer.clone()),
@@ -986,6 +1008,7 @@ impl Links {
         let link = Link {
             id: token(),
             secret: keys.secret_key().to_secret_hex(),
+            signing_keys: SigningKeys::default(),
             peer,
             neighborhoods,
             peer_offer: Some(peer_offer),
@@ -1165,6 +1188,102 @@ impl Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        pub(super) static KEY_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn link_keys_derive_once_across_repeated_calls_and_cold_clones() {
+        let (_, _, link, _) = setup();
+        let clone = link.clone();
+        KEY_DERIVATIONS.with(|count| count.set(0));
+        for _ in 0..128 {
+            assert_eq!(link.keys().public_key(), clone.keys().public_key());
+            assert_eq!(link.own_pk(), clone.own_pk());
+        }
+        assert_eq!(KEY_DERIVATIONS.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn link_key_cache_shares_identity_with_store_clones() {
+        let (store, _, link, _) = setup();
+        let clone = link.clone();
+        let stored = store.by_peer(&link.peer).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &link.signing_keys.0,
+            &clone.signing_keys.0
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &link.signing_keys.0,
+            &stored.signing_keys.0
+        ));
+        let _ = clone.keys();
+        let first = link.signing_keys.0.get().unwrap();
+        for _ in 0..128 {
+            let _ = stored.keys();
+            assert!(std::ptr::eq(first, stored.signing_keys.0.get().unwrap()));
+        }
+    }
+
+    #[test]
+    fn link_key_cache_does_not_change_serialization_or_equality() {
+        let (_, _, link, _) = setup();
+        let before = serde_json::to_value(&link).unwrap();
+        let cold: Link = serde_json::from_value(before.clone()).unwrap();
+        assert!(cold.signing_keys.0.get().is_none());
+        let _ = link.keys();
+        assert!(link == cold, "cache warmth must not change equality");
+        assert!(serde_json::to_value(&link).unwrap() == before);
+        assert!(before.get("signingKeys").is_none());
+        assert!(before["secret"].as_str() == Some(link.secret.as_str()));
+        assert!(!std::sync::Arc::ptr_eq(
+            &link.signing_keys.0,
+            &cold.signing_keys.0
+        ));
+        assert_eq!(link.own_pk(), cold.own_pk());
+        assert!(link == cold);
+        assert!(serde_json::to_value(&cold).unwrap() == before);
+    }
+
+    #[test]
+    fn distinct_link_secrets_keep_distinct_caches_and_values() {
+        let (_, _, link, peer_link) = setup();
+        let mut other = serde_json::to_value(&link).unwrap();
+        other["secret"] = serde_json::Value::String(peer_link.secret.clone());
+        let other: Link = serde_json::from_value(other).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &link.signing_keys.0,
+            &other.signing_keys.0
+        ));
+        assert_ne!(link.own_pk(), other.own_pk());
+        assert!(link != other, "secret remains part of equality");
+    }
+
+    #[test]
+    fn reused_link_keys_sign_valid_offers_and_http_auth() {
+        let (_, _, link, _) = setup();
+        let pk = link.own_pk();
+        let clone = link.clone();
+        for signer in [&link, &clone] {
+            let event = sign_offer(&signer.keys(), &offer_content(), Some("Alice"));
+            assert!(event.verify().is_ok());
+            assert!(read_offer(&event, &pk).is_some());
+            let url = "http://a.fips:4873/nh/presence";
+            let header = http_auth(&signer.keys(), "GET", url, b"");
+            assert_eq!(check_http_auth(&header, "GET", url, b""), Some(pk.clone()));
+        }
+    }
+
+    #[test]
+    fn warmed_link_debug_keeps_signing_secrets_redacted() {
+        let (_, _, link, _) = setup();
+        let _ = link.keys();
+        let shown = format!("{link:?}");
+        assert!(shown.contains("<redacted>"));
+        assert!(!shown.contains(&link.secret));
+        assert!(!shown.contains("signing_keys"));
+    }
 
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("myco-links-{}", token()));
