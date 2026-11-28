@@ -392,6 +392,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cache check for a runtime and a free write slot before cloning events.
   A saturated event cache still lets the independent keep-seen tap save
   profiles, relay lists and manifests.
+- **ContextVM relay replays no longer repeatedly notify an app or reopen an
+  answered server request.** Each window/server session remembers the last
+  1024 admitted inner event IDs, including messages rewrapped for encryption.
+  This is a bounded replay window; older evicted events may be delivered again.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up

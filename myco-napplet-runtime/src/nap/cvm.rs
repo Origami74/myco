@@ -94,6 +94,9 @@ const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Request events one session remembers as expired, so what still arrives
 /// for them is dropped rather than delivered as an event.
 const EXPIRED_MEMORY: usize = 256;
+/// Inner event ids remembered per window/server session. Best-effort replay
+/// window, not a forever guarantee: an evicted event may be admitted again.
+const RECEIVED_MEMORY: usize = 1024;
 /// Server requests one session holds for the napplet to answer. What a
 /// server sends beyond that is dropped, not delivered: the server picks the
 /// pace, so the bound is the runtime's.
@@ -312,6 +315,10 @@ struct State {
     /// Requests that timed out or were closed: what still arrives for them
     /// is dropped.
     expired: VecDeque<EventId>,
+    /// Inbound inner events already admitted in this server session.
+    received: HashSet<EventId>,
+    /// Admission order; duplicates do not refresh their place in the window.
+    received_order: VecDeque<EventId>,
     /// Whether to gift-wrap what is sent (CEP-4).
     encrypt: bool,
     /// Whether anything was sent yet — the first message carries the
@@ -390,6 +397,19 @@ impl ServerSession {
         if wrapped || supports_encryption {
             state.encrypt = true;
         }
+        if !state.received.insert(inner.id) {
+            return;
+        }
+        // Plaintext signatures are checked by the transport; wrapped inner
+        // signatures by unwrap. Admit only after those checks and JSON-RPC
+        // parsing, atomically with the state changes below. Outer wrap ids
+        // cannot identify replays of the same inner event in fresh wraps.
+        if state.received_order.len() >= RECEIVED_MEMORY {
+            if let Some(oldest) = state.received_order.pop_front() {
+                state.received.remove(&oldest);
+            }
+        }
+        state.received_order.push_back(inner.id);
         let has_id = message.get("id").is_some_and(|id| !id.is_null());
         let method = message.get("method").and_then(Value::as_str);
         match (method, has_id) {
