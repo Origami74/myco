@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every blob's name and metadata, keeping memory bounded for large caches.
   Orphaned compressed variants and interrupted-write temporary files are
   cleared too.
+### Performance
+
+- Selective relay cleanup lists event IDs without copying every stored
+  event's content and tags into memory before deciding what to keep.
 
 ### Added
 

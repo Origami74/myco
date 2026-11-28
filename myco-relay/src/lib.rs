@@ -295,8 +295,10 @@ impl RelayStore {
             .unwrap()
             .retain(|(_, id)| keep.contains(id));
         self.rewrite_expiring_log();
-        let all = match self.db.query(Filter::new()).await {
-            Ok(events) => events,
+        // Retention only needs IDs; do not materialize every event's content
+        // and tags just to discard them while selecting deletions.
+        let all = match self.db.negentropy_items(Filter::new()).await {
+            Ok(items) => items,
             Err(e) => {
                 tracing::error!(error = %e, "relay store: retain could not list events");
                 return;
@@ -304,8 +306,8 @@ impl RelayStore {
         };
         let drop: Vec<nostr::EventId> = all
             .into_iter()
-            .filter(|e| !keep.contains(&e.id.to_bytes()))
-            .map(|e| e.id)
+            .filter(|(id, _)| !keep.contains(&id.to_bytes()))
+            .map(|(id, _)| id)
             .collect();
         if drop.is_empty() {
             return;
