@@ -69,6 +69,92 @@ var MycoPrelude = (function () {
   // event may then be published anyway, behind the napplet's back.
   var SIGNING_TIMEOUT_MS = 300000;
 
+  // One native timer for all of this supplement's pending calls. Nothing is
+  // armed when idle. An indexed min-heap removes answered requests (and their
+  // closures) immediately, without a scan or a tombstone kept until expiry.
+  var requestDeadlines = deadlineQueue();
+  function deadlineQueue() {
+    var heap = [];
+    var timer = null;
+    var armedAt = null;
+    function swap(a, b) {
+      var entry = heap[a];
+      heap[a] = heap[b];
+      heap[b] = entry;
+      heap[a].index = a;
+      heap[b].index = b;
+    }
+    function up(i) {
+      while (i > 0) {
+        var parent = (i - 1) >> 1;
+        if (heap[parent].at <= heap[i].at) break;
+        swap(i, parent);
+        i = parent;
+      }
+    }
+    function down(i) {
+      while (2 * i + 1 < heap.length) {
+        var child = 2 * i + 1;
+        if (child + 1 < heap.length && heap[child + 1].at < heap[child].at) child++;
+        if (heap[i].at <= heap[child].at) break;
+        swap(i, child);
+        i = child;
+      }
+    }
+    function remove(entry) {
+      var i = entry.index;
+      if (i < 0) return;
+      var last = heap.pop();
+      entry.index = -1;
+      if (i < heap.length) {
+        heap[i] = last;
+        last.index = i;
+        if (i > 0 && last.at < heap[(i - 1) >> 1].at) up(i);
+        else down(i);
+      }
+    }
+    function arm() {
+      var at = heap.length ? heap[0].at : null;
+      if (at === armedAt) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      armedAt = at;
+      if (at !== null) {
+        // Round up: a fractional performance.now() must not turn a deadline
+        // into an early timeout or a string of zero-delay callbacks.
+        timer = setTimeout(expire, Math.max(1, Math.ceil(at - performance.now())));
+      }
+    }
+    function expire() {
+      timer = null;
+      armedAt = null;
+      var now = performance.now();
+      // A throttled WebView can wake late. Drain all overdue entries once,
+      // rather than scheduling one callback per expired request.
+      while (heap.length && heap[0].at <= now) {
+        var entry = heap[0];
+        remove(entry);
+        entry.fire();
+      }
+      arm();
+    }
+    return {
+      add: function (fire, ms) {
+        // Match the browser timer's signed 32-bit delay conversion. In
+        // particular, an overflowing CVM timeout must not create a huge wait.
+        var entry = { at: performance.now() + Math.max(0, ms | 0), fire: fire, index: heap.length };
+        heap.push(entry);
+        up(entry.index);
+        arm();
+        return entry;
+      },
+      cancel: function (entry) {
+        remove(entry);
+        arm();
+      }
+    };
+  }
+
   function install(options) {
     var domains = new Set((options && options.domains) || []);
     var napplet = window.napplet || (window.napplet = {});
@@ -281,7 +367,7 @@ var MycoPrelude = (function () {
       var p = pending.get(msg.id);
       if (!p) return;
       pending.delete(msg.id);
-      clearTimeout(p.timeout);
+      requestDeadlines.cancel(p.timeout);
       var result = { ok: msg.ok };
       if (msg.event !== undefined) result.event = msg.event;
       if (msg.eventId !== undefined) result.eventId = msg.eventId;
@@ -293,7 +379,7 @@ var MycoPrelude = (function () {
     napplet.outbox.publish = function publish(template, options) {
       var id = crypto.randomUUID();
       return new Promise(function (resolve, reject) {
-        var timeout = setTimeout(function () {
+        var timeout = requestDeadlines.add(function () {
           if (pending.delete(id)) reject(new Error("outbox.publish timed out"));
         }, SIGNING_TIMEOUT_MS);
         pending.set(id, { resolve: resolve, timeout: timeout });
@@ -302,7 +388,7 @@ var MycoPrelude = (function () {
         try {
           postCloneable(message);
         } catch (e) {
-          clearTimeout(timeout);
+          requestDeadlines.cancel(timeout);
           pending.delete(id);
           reject(e);
         }
@@ -382,11 +468,17 @@ var MycoPrelude = (function () {
       var id = crypto.randomUUID();
       message.id = id;
       return new Promise(function (resolve, reject) {
-        var timeout = setTimeout(function () {
+        var timeout = requestDeadlines.add(function () {
           if (pending.delete(id)) reject(new Error(message.type + " timed out"));
         }, timeoutMs || REQUEST_TIMEOUT_MS);
         pending.set(id, { resolve: resolve, reject: reject, timeout: timeout, project: project });
-        window.parent.postMessage(message, "*");
+        try {
+          window.parent.postMessage(message, "*");
+        } catch (e) {
+          requestDeadlines.cancel(timeout);
+          pending.delete(id);
+          reject(e);
+        }
       });
     }
 
@@ -402,7 +494,7 @@ var MycoPrelude = (function () {
       var p = pending.get(msg.id);
       if (!p) return;
       pending.delete(msg.id);
-      clearTimeout(p.timeout);
+      requestDeadlines.cancel(p.timeout);
       if (typeof msg.error === "string") {
         p.reject(new Error(msg.error));
         return;
@@ -947,14 +1039,14 @@ var MycoPrelude = (function () {
       var p = pending.get(msg.id);
       if (!p) return;
       pending.delete(msg.id);
-      clearTimeout(p.timeout);
+      requestDeadlines.cancel(p.timeout);
       p.settle(msg);
     });
     return function request(message, settle, timeoutMs, onLate) {
       var id = crypto.randomUUID();
       message.id = id;
       return new Promise(function (resolve, reject) {
-        var timeout = setTimeout(function () {
+        var timeout = requestDeadlines.add(function () {
           if (pending.delete(id)) {
             if (onLate) {
               if (late.size >= 16) late.delete(late.keys().next().value);
@@ -970,7 +1062,7 @@ var MycoPrelude = (function () {
         try {
           postCloneable(message);
         } catch (e) {
-          clearTimeout(timeout);
+          requestDeadlines.cancel(timeout);
           pending.delete(id);
           reject(e);
         }

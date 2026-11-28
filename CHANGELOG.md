@@ -170,6 +170,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   skip unchanged intent collections until their next expiry is due. Payload,
   chooser, install-wait and invocation-cooldown expiry rules are unchanged;
   closing a window still cleans up its intent state immediately.
+- **Napplets share one pending-request timeout timer** across Myco's bridge
+  extensions, instead of one per call. Answers release deadlines immediately;
+  a delayed WebView callback expires overdue calls in one batch. Existing wait
+  limits are unchanged, and the timer is absent when no calls are waiting.
 
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
