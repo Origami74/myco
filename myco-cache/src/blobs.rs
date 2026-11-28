@@ -266,7 +266,9 @@ impl BlobStore for BlobCache {
 /// A 64-hex sha256 as index key; `None` for anything else.
 fn parse_key(sha256_hex: &str) -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
-    hex::decode_to_slice(sha256_hex.to_ascii_lowercase(), &mut key).ok()?;
+    // The decoder accepts either hex case; normalizing first would allocate
+    // on every index lookup, including misses and invalid input.
+    hex::decode_to_slice(sha256_hex, &mut key).ok()?;
     Some(key)
 }
 
