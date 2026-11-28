@@ -509,3 +509,70 @@ async fn a_silent_peer_is_let_go() {
     .await
     .expect("the socket was not freed");
 }
+
+#[tokio::test]
+async fn udp_datagrams_cross_between_two_stacks() {
+    let (a, b) = pair(lossless);
+    let sa = a.bind_udp(0).unwrap();
+    let sb = b.bind_udp(4000).unwrap();
+    assert_eq!(sb.local_addr(), at(B, 4000));
+    assert!(a.shared.ephemeral.contains(&sa.local_addr().port()));
+
+    sa.send_to(b"ping", at(B, 4000)).unwrap();
+    let (got, from) = tokio::time::timeout(WAIT, sb.recv_from()).await.unwrap();
+    assert_eq!(got, b"ping");
+    assert_eq!(from, sa.local_addr());
+
+    // A datagram a few times the MTU travels whole: FIPS fragments, not us.
+    let big = vec![7u8; 4000];
+    sb.send_to(&big, from).unwrap();
+    let (got, _) = tokio::time::timeout(WAIT, sa.recv_from()).await.unwrap();
+    assert_eq!(got, big);
+}
+
+#[tokio::test]
+async fn udp_to_an_unbound_port_is_not_claimed_and_ports_free_on_drop() {
+    let (a, b) = stack_pair_raw();
+    let sa = a.bind_udp(5000).unwrap();
+    assert!(a.bind_udp(5000).is_err(), "one socket per port");
+    let packet = udp::tests_packet(at(B, 9), at(A, 5001), b"x");
+    assert!(!a.claims(&packet), "nothing on 5001");
+    let packet = udp::tests_packet(at(B, 9), at(A, 5000), b"x");
+    assert!(a.claims(&packet));
+    drop(sa);
+    assert!(!a.claims(&packet), "freed with the socket");
+    assert!(a.bind_udp(5000).is_ok());
+    drop(b);
+}
+
+#[tokio::test]
+async fn udp_reaches_mesh_addresses_only() {
+    let (a, _b) = stack_pair_raw();
+    let s = a.bind_udp(0).unwrap();
+    let err = s
+        .send_to(b"x", "[2001:db8::1]:3478".parse().unwrap())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable);
+}
+
+#[tokio::test]
+async fn a_full_udp_inbox_drops_rather_than_grows() {
+    let (a, _rx) = stack(A);
+    let s = a.bind_udp(6000).unwrap();
+    for i in 0..UDP_QUEUE + 10 {
+        let p = udp::tests_packet(at(B, 1), at(A, 6000), &[i as u8]);
+        assert!(a.offer(p).is_ok());
+    }
+    assert_eq!(a.dropped(), 10);
+    for i in 0..UDP_QUEUE {
+        let (got, _) = s.recv_from().await;
+        assert_eq!(got, vec![i as u8]);
+    }
+}
+
+/// Two stacks not wired to each other.
+fn stack_pair_raw() -> (Netstack, Netstack) {
+    let (a, _) = stack(A);
+    let (b, _) = stack(B);
+    (a, b)
+}

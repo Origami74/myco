@@ -41,8 +41,9 @@
 //!
 //! ## What it is not
 //!
-//! TCP only, over IPv6 only — the only thing FIPS's IPv6 shim carries that an
-//! app's own services use. Of ICMPv6 it reads only "destination unreachable"
+//! TCP over IPv6, plus plain UDP datagrams ([`Netstack::bind_udp`], for
+//! WebRTC's ICE on the mesh) — what FIPS's IPv6 shim carries that an app's
+//! own services use. Of ICMPv6 it reads only "destination unreachable"
 //! for its own dials, which ends the dial at once
 //! ([`io::ErrorKind::HostUnreachable`]). No path-MTU discovery: the stack sends
 //! at most [`IPV6_MIN_MTU`]-byte packets, which FIPS carries over any path
@@ -173,6 +174,9 @@ struct Shared {
     egress: Egress,
     /// Inbound packets dropped because the queue was full.
     dropped: AtomicUsize,
+    /// UDP ports and their inboxes. Apart from `state`: UDP never needs the
+    /// TCP driver.
+    udp: Mutex<udp::Ports>,
 }
 
 struct State {
@@ -321,6 +325,7 @@ impl Netstack {
             wake: Notify::new(),
             egress,
             dropped: AtomicUsize::new(0),
+            udp: Mutex::new(udp::Ports::default()),
         });
         handle.spawn(drive(shared.clone()));
         Self {
@@ -352,6 +357,11 @@ impl Netstack {
         if let Some((port, _)) = unreachable_dial(packet, &self.shared.addr) {
             return self.shared.ephemeral.contains(&port);
         }
+        // 40-byte fixed header, then (with no extension headers) UDP's ports.
+        if packet[6] == 17 {
+            let port = u16::from_be_bytes([packet[42], packet[43]]);
+            return self.shared.udp_bound(port);
+        }
         // 40-byte fixed header, then (with no extension headers) TCP's ports.
         if packet[6] != 6 {
             return false;
@@ -371,6 +381,14 @@ impl Netstack {
     pub fn offer(&self, packet: Vec<u8>) -> Result<(), Vec<u8>> {
         if !self.claims(&packet) {
             return Err(packet);
+        }
+        if packet[6] == 17 {
+            // Claimed but malformed (length, checksum): dropped here, as the
+            // port is ours and nobody else's to hand it to.
+            if !self.shared.deliver_udp(&packet) {
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
         }
         {
             let mut state = self.shared.lock();
@@ -1054,6 +1072,9 @@ impl TxToken for Tx<'_> {
         result
     }
 }
+
+mod udp;
+pub use udp::{UdpSocket, UDP_QUEUE};
 
 #[cfg(test)]
 mod tests;
