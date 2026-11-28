@@ -516,6 +516,24 @@ site is **still syncing** — the gateway shows the loading page (§4.3) rather 
 serving a half-present site. Once all referenced blobs are present the site is
 servable direct, instantly, with no further network — including fully offline.
 
+**Parsed-manifest reuse.** The app's `Content` instance owns a `ManifestCache`
+used by `gateway_get`. After the per-request newest-slot lookup, an unchanged,
+ingress-verified event ID reuses an `Arc<Manifest>` instead of allocating its
+path map and computing its aggregate again for every asset. The cache retains
+at most 32 manifests, admitting only events with at most 64 KiB of input string
+bytes, 1,024 tags and 4,096 tag values. These bound retained payload and structure,
+not exact allocator bytes; oversized manifests still parse and serve uncached.
+Eviction removes the lowest event ID (not LRU); concurrent requests may retain
+an evicted `Arc` until they finish. Parsing and asynchronous store operations
+happen outside the cache lock. Invalid manifests are not cached.
+
+Only parsing is memoized: every request still selects the current backend's
+newest event and checks all referenced blobs. Replacing/removing a manifest or
+evicting even an unrequested blob therefore takes effect on the next request.
+No blob bytes, readiness decisions, network responses, WebView instances or
+warm-up policy are cached or changed here. A verified ID/content binding is
+required from the relay's ingress path; the cache is not an event verifier.
+
 ### 4.3 Manifest missing or site incomplete — fetch, then serve
 
 If the manifest is absent, or the "all blobs present?" check fails, the gateway

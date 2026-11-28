@@ -55,6 +55,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Custom Blossom size preflights use HEAD metadata instead of downloading and
   hashing the full blob. Servers without usable HEAD metadata retain verified
   GET fallback; subsequent content reads still verify the requested hash.
+### Performance
+
+- Reuse bounded, instance-owned parsed nsite manifests across gateway asset
+  requests, avoiding repeated path-map construction and aggregate computation.
+  Manifest selection and all-blob readiness checks still run on every request;
+  site updates, removals and missing blobs remain immediately visible.
 
 ### Added
 

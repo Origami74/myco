@@ -8,7 +8,9 @@
 //! served once **all** its referenced blobs are present; until then the gateway
 //! returns a small loading page (HTTP 503) so a half-synced site never renders.
 
+use nostr::{Event, EventId};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use crate::content_type;
 use crate::host::{self, SiteAddr};
@@ -59,13 +61,45 @@ pub async fn readiness(
     blobs: &dyn BlobStore,
     addr: &SiteAddr,
 ) -> anyhow::Result<Readiness> {
+    // Drop the throwaway cache before unwrapping so the compatibility API
+    // does not deep-clone a parsed manifest that has no long-lived owner.
+    let readiness = {
+        let cache = ManifestCache::default();
+        readiness_cached(relay, blobs, addr, &cache).await?
+    };
+    Ok(match readiness {
+        SharedReadiness::Ready(m) => Readiness::Ready(unwrap_manifest(m)),
+        SharedReadiness::ManifestMissing => Readiness::ManifestMissing,
+        SharedReadiness::Incomplete {
+            manifest,
+            present,
+            total,
+        } => Readiness::Incomplete {
+            manifest: unwrap_manifest(manifest),
+            present,
+            total,
+        },
+    })
+}
+
+fn unwrap_manifest(m: Arc<Manifest>) -> Manifest {
+    Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())
+}
+
+/// Recheck the selected slot and every blob on every request; only parsing is memoized.
+pub async fn readiness_cached(
+    relay: &dyn RelayBackend,
+    blobs: &dyn BlobStore,
+    addr: &SiteAddr,
+    cache: &ManifestCache,
+) -> anyhow::Result<SharedReadiness> {
     let kind = kind_for(addr.d_tag.as_deref());
     let event =
         crate::seams::newest_in_slot(relay, kind, &addr.author, addr.d_tag.as_deref()).await?;
     let Some(event) = event else {
-        return Ok(Readiness::ManifestMissing);
+        return Ok(SharedReadiness::ManifestMissing);
     };
-    let manifest = Manifest::from_event(event)?;
+    let manifest = cache.parse(event)?;
 
     let unique: HashSet<&str> = manifest.blob_hashes().collect();
     let total = unique.len();
@@ -76,14 +110,73 @@ pub async fn readiness(
         }
     }
     if present == total {
-        Ok(Readiness::Ready(manifest))
+        Ok(SharedReadiness::Ready(manifest))
     } else {
-        Ok(Readiness::Incomplete {
+        Ok(SharedReadiness::Incomplete {
             manifest,
             present,
             total,
         })
     }
+}
+
+/// Parsed-manifest reuse for one gateway instance, keyed by verified event ID.
+///
+/// The relay seam must return events whose ID and signature were verified by
+/// its storage/ingress path. This is not a verifier: trusting a caller-supplied
+/// ID without verified contents would allow cache aliasing. Parsing is private
+/// so gateway callers cannot insert arbitrary events directly.
+///
+/// Retains at most 32 entries, each admitted only with <=64 KiB of input string
+/// bytes, <=1024 tags and <=4096 tag values. Together these bound both payload
+/// and structural allocations (including the event and parsed path/metadata
+/// copies); these are admission budgets, not an exact allocator-byte meter.
+/// Oversized manifests still serve, but are not retained. Eviction is by lowest
+/// event ID, not recency. In-flight request Arcs can outlive eviction.
+#[derive(Default)]
+pub struct ManifestCache {
+    entries: Mutex<BTreeMap<EventId, Arc<Manifest>>>,
+}
+
+impl ManifestCache {
+    fn parse(&self, event: Event) -> anyhow::Result<Arc<Manifest>> {
+        let id = event.id;
+        if let Some(m) = self.entries.lock().unwrap().get(&id) {
+            return Ok(Arc::clone(m));
+        }
+        let string_bytes = event
+            .tags
+            .iter()
+            .flat_map(|tag| tag.as_slice())
+            .fold(event.content.len(), |n, value| {
+                n.saturating_add(value.len())
+            });
+        let values = event
+            .tags
+            .iter()
+            .fold(0usize, |n, tag| n.saturating_add(tag.as_slice().len()));
+        let retain = string_bytes <= 64 * 1024 && event.tags.len() <= 1024 && values <= 4096;
+        let manifest = Arc::new(Manifest::from_event(event)?);
+        if !retain {
+            return Ok(manifest);
+        }
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() == 32 && !entries.contains_key(&id) {
+            entries.pop_first();
+        }
+        Ok(Arc::clone(entries.entry(id).or_insert(manifest)))
+    }
+}
+
+/// Readiness with a shared parsed manifest.
+pub enum SharedReadiness {
+    Ready(Arc<Manifest>),
+    ManifestMissing,
+    Incomplete {
+        manifest: Arc<Manifest>,
+        present: usize,
+        total: usize,
+    },
 }
 
 /// Serve one request for `http://<host>.nsite/<path>` direct from the local
@@ -96,16 +189,28 @@ pub async fn serve(
     path: &str,
     range: Option<&str>,
 ) -> GatewayResponse {
+    serve_cached(relay, blobs, host, path, range, &ManifestCache::default()).await
+}
+
+/// Serve using an instance's parsed-manifest cache, without memoizing readiness.
+pub async fn serve_cached(
+    relay: &dyn RelayBackend,
+    blobs: &dyn BlobStore,
+    host: &str,
+    path: &str,
+    range: Option<&str>,
+    cache: &ManifestCache,
+) -> GatewayResponse {
     let Some(addr) = host::resolve_host(host) else {
         return GatewayResponse::html(404, not_in_library_page(host));
     };
 
-    let manifest = match readiness(relay, blobs, &addr).await {
-        Ok(Readiness::Ready(m)) => m,
-        Ok(Readiness::ManifestMissing) => {
+    let manifest = match readiness_cached(relay, blobs, &addr, cache).await {
+        Ok(SharedReadiness::Ready(m)) => m,
+        Ok(SharedReadiness::ManifestMissing) => {
             return GatewayResponse::html(503, loading_page("Loading…"));
         }
-        Ok(Readiness::Incomplete { present, total, .. }) => {
+        Ok(SharedReadiness::Incomplete { present, total, .. }) => {
             return GatewayResponse::html(
                 503,
                 loading_page(&format!("Loading… {present}/{total} files")),
@@ -298,6 +403,10 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
+
+#[cfg(test)]
+#[path = "gateway_cache_tests.rs"]
+mod cache_tests;
 
 #[cfg(test)]
 mod tests {

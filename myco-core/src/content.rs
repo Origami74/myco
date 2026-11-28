@@ -467,6 +467,8 @@ pub struct Content {
     /// and the store behind them may be a custom Blossom server. Content
     /// addressed, so an entry is never stale; one per installed icon.
     icon_memo: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    /// Bounded parsed manifests only; slot selection and blob readiness stay live.
+    gateway_manifests: gateway::ManifestCache,
     /// Keeps profiles, relay lists and manifests seen from outside in the
     /// embedded store. `None` with a custom relay: browsing is not written to
     /// someone else's relay, where "Clear local database" could not clear it.
@@ -780,6 +782,7 @@ impl Content {
             active_path,
             napplet_status: Mutex::new(HashMap::new()),
             icon_memo: Mutex::new(HashMap::new()),
+            gateway_manifests: gateway::ManifestCache::default(),
             keep_seen,
             remembering: Arc::new(tokio::sync::Semaphore::new(REMEMBER_IN_FLIGHT)),
         })
@@ -1068,12 +1071,13 @@ impl Content {
         path: &str,
         range: Option<&str>,
     ) -> GatewayResponse {
-        gateway::serve(
+        gateway::serve_cached(
             &self.active_backend(),
             self.blobs.as_ref(),
             host,
             path,
             range,
+            &self.gateway_manifests,
         )
         .await
     }
