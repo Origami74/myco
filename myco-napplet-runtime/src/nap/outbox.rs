@@ -751,11 +751,12 @@ fn merge(
 /// disclose. The local relay is never a hint: nothing outside this device
 /// could use its address.
 fn result_with_hints(event: &Event, hints: &[String]) -> serde_json::Value {
-    let mut out = serde_json::json!({ "event": event_json(event) });
+    let mut out = serde_json::Map::new();
+    out.insert("event".into(), event_json(event));
     if !hints.is_empty() {
-        out["sidecar"] = serde_json::json!({ "relayHints": hints });
+        out.insert("sidecar".into(), serde_json::json!({ "relayHints": hints }));
     }
-    out
+    serde_json::Value::Object(out)
 }
 
 fn plan_json(plan: &RelayPlan) -> serde_json::Value {

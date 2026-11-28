@@ -559,7 +559,9 @@ fn failed(message: &Envelope, error: impl Into<String>) -> Envelope {
 
 /// A `RelayEventResult`: the raw event, and no sidecar we can honestly fill in.
 pub(crate) fn result_of(event: &nostr::Event) -> serde_json::Value {
-    serde_json::json!({ "event": event_json(event) })
+    let mut out = serde_json::Map::new();
+    out.insert("event".into(), event_json(event));
+    serde_json::Value::Object(out)
 }
 
 /// The `filters` field, as NIP-01 filters.

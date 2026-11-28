@@ -75,6 +75,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Selective relay cleanup lists event IDs without copying every stored
   event's content and tags into memory before deciding what to keep.
+### Changed
+
+- Relay and outbox event results now move their serialized event into the
+  response envelope instead of allocating a second JSON copy. Event fields
+  and optional relay hints are unchanged.
 
 ### Added
 
