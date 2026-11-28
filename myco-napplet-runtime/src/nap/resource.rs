@@ -286,7 +286,7 @@ async fn check_one(
         }
         // Held here: what `bytes` would sniff and refuse, refused here too.
         if let Ok(Some(raw)) = ctx.blobs.get(&sha).await {
-            if sniff_mime(&raw) == "image/svg+xml" {
+            if sniff_before_text(&raw) == "image/svg+xml" {
                 return Err(Failure::new(
                     "blocked-by-policy",
                     "SVG is not delivered raw by this runtime",
@@ -1020,6 +1020,31 @@ fn scheme_of(url: &str) -> &str {
 /// Enough of the magic numbers for what napplets actually load — pictures,
 /// sound, documents, text — with `application/octet-stream` for the rest.
 pub fn sniff_mime(bytes: &[u8]) -> &'static str {
+    let mime = sniff_before_text(bytes);
+    if mime != "application/octet-stream" {
+        return mime;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("<?xml") {
+            return "application/xml";
+        }
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && serde_json::from_str::<serde_json::Value>(text).is_ok()
+        {
+            return "application/json";
+        }
+        if trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html") {
+            return "text/html";
+        }
+        return "text/plain";
+    }
+    "application/octet-stream"
+}
+
+/// Classify binary magic and the HTML/SVG policy before text MIME parsing.
+/// Availability checks need only the SVG verdict, not a discarded JSON tree.
+fn sniff_before_text(bytes: &[u8]) -> &'static str {
     const fn starts(bytes: &[u8], magic: &[u8]) -> bool {
         bytes.len() >= magic.len() && {
             let mut i = 0;
@@ -1117,21 +1142,6 @@ pub fn sniff_mime(bytes: &[u8]) -> &'static str {
     }
     if head_is_text && bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg")) {
         return "image/svg+xml";
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with("<?xml") {
-            return "application/xml";
-        }
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && serde_json::from_str::<serde_json::Value>(text).is_ok()
-        {
-            return "application/json";
-        }
-        if trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html") {
-            return "text/html";
-        }
-        return "text/plain";
     }
     "application/octet-stream"
 }
