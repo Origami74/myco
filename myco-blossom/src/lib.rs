@@ -341,6 +341,18 @@ impl FsBlobStore {
         removed
     }
 
+    /// Delete all blobs and compressed variants without first collecting an
+    /// inventory or reading per-blob metadata. Also removes temporary files.
+    /// This performs blocking I/O: async callers should use a blocking worker.
+    pub fn wipe_sync(&self) -> anyhow::Result<()> {
+        for entry in std::fs::read_dir(&self.root)?.filter_map(Result::ok) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        let _ = std::fs::remove_dir_all(self.zstd_dir());
+        self.stats.state.lock().unwrap().reset(BlobStats::default());
+        Ok(())
+    }
+
     /// Every stored blob as `(sha256 hex, bytes, modified)`, for a cache
     /// rebuilding its index from the directory.
     pub fn list(&self) -> Vec<(String, u64, std::time::SystemTime)> {
@@ -485,12 +497,7 @@ impl BlobStore for FsBlobStore {
     }
 
     async fn wipe(&self) -> anyhow::Result<()> {
-        for entry in std::fs::read_dir(&self.root)?.filter_map(Result::ok) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-        let _ = std::fs::remove_dir_all(self.zstd_dir());
-        self.stats.state.lock().unwrap().reset(BlobStats::default());
-        Ok(())
+        self.wipe_sync()
     }
 }
 

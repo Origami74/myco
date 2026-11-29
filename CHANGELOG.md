@@ -65,6 +65,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Stream precompressed Blossom downloads in bounded chunks instead of retaining
   the whole compressed APK in memory for a slow or disconnected peer.
+### Changed
+
+- Clearing the blob cache deletes files directly instead of first collecting
+  every blob's name and metadata, keeping memory bounded for large caches.
+  Orphaned compressed variants and interrupted-write temporary files are
+  cleared too.
 
 ### Added
 

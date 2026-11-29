@@ -98,12 +98,9 @@ impl BlobCache {
     pub async fn clear(&self) -> anyhow::Result<()> {
         self.index.lock().unwrap().clear();
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
-            for (hash, _, _) in store.list() {
-                store.remove(&hash);
-            }
-        })
-        .await?;
+        // A wipe needs neither the startup inventory nor per-blob metadata.
+        // Keep the directory walk and deletion entirely off the async worker.
+        tokio::task::spawn_blocking(move || store.wipe_sync()).await??;
         self.save_snapshot().await;
         Ok(())
     }
@@ -306,6 +303,31 @@ mod tests {
         let big = cache.put(&[2u8; 2_000]).await.unwrap();
         assert!(!cache.has(&big).await);
         assert!(cache.has(&small).await, "a big blob pushed out the rest");
+    }
+
+    #[tokio::test]
+    async fn clear_removes_orphaned_variants_and_temporary_files() {
+        let cache = BlobCache::scratch(8_000);
+        let blobs = cache.dir.join("blobs");
+        let variants = cache.store.zstd_dir();
+        std::fs::create_dir_all(&variants).unwrap();
+        // A cancelled write or an earlier deletion can leave these behind;
+        // clearing the cache must not need a live blob inventory to find them.
+        std::fs::write(blobs.join(".tmp-interrupted"), b"partial").unwrap();
+        std::fs::write(variants.join("0".repeat(64)), b"orphan").unwrap();
+
+        cache.clear().await.unwrap();
+
+        assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 0);
+        assert_eq!(cache.stats().count, 0);
+        assert_eq!(cache.stats().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn clear_propagates_directory_open_failure() {
+        let cache = BlobCache::scratch(8_000);
+        std::fs::remove_dir(cache.dir.join("blobs")).unwrap();
+        assert!(cache.clear().await.is_err());
     }
 
     #[tokio::test]
