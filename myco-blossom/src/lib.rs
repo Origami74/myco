@@ -68,7 +68,7 @@ struct Stats {
     generation: u64,
     /// While a walk runs: each blob mutated meanwhile, and its size after the
     /// last mutation (`None` = removed).
-    pending: HashMap<String, Option<u64>>,
+    pending: HashMap<[u8; 32], Option<u64>>,
 }
 
 #[derive(Default)]
@@ -99,12 +99,14 @@ impl StatsCell {
 
     /// The walk itself, claimed by [`Stats::claim`]. Runs without the lock.
     fn walk(&self, root: &Path, generation: u64) {
-        let mut found: HashMap<String, u64> = HashMap::new();
+        let mut found: HashMap<[u8; 32], u64> = HashMap::new();
         if let Ok(rd) = std::fs::read_dir(root) {
             for entry in rd.filter_map(Result::ok).filter(is_blob_name) {
                 if let Some(name) = entry.file_name().to_str() {
                     let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    found.insert(name.to_ascii_lowercase(), len);
+                    if let Some(hash) = stats_key(name) {
+                        found.insert(hash, len);
+                    }
                 }
             }
         }
@@ -143,7 +145,9 @@ impl Stats {
             k.bytes += len;
         }
         if self.scanning {
-            self.pending.insert(hash.to_string(), Some(len));
+            if let Some(hash) = stats_key(hash) {
+                self.pending.insert(hash, Some(len));
+            }
         }
     }
 
@@ -154,7 +158,9 @@ impl Stats {
             k.bytes = k.bytes.saturating_sub(len);
         }
         if self.scanning {
-            self.pending.insert(hash.to_string(), None);
+            if let Some(hash) = stats_key(hash) {
+                self.pending.insert(hash, None);
+            }
         }
     }
 
@@ -164,6 +170,14 @@ impl Stats {
         self.generation += 1;
         self.pending.clear();
     }
+}
+
+/// Compact, case-insensitive identity for the transient statistics maps.
+/// Store paths and public hashes remain hex strings.
+fn stats_key(hash: &str) -> Option<[u8; 32]> {
+    let mut key = [0; 32];
+    hex::decode_to_slice(hash, &mut key).ok()?;
+    Some(key)
 }
 
 impl FsBlobStore {
@@ -498,6 +512,136 @@ impl BlobStore for FsBlobStore {
 
     async fn wipe(&self) -> anyhow::Result<()> {
         self.wipe_sync()
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct CountingAllocator;
+    thread_local! {
+        static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    // Count only allocations on the test's thread, not concurrent tests.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.with(|count| {
+                if let Some(n) = count.get() {
+                    count.set(Some(n + 1));
+                }
+            });
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    #[test]
+    fn walk_reconciles_case_equivalent_pending_changes() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("myco-stats-{}-{unique}", std::process::id()));
+        // Fail on a collision rather than deleting another run's directory.
+        std::fs::create_dir(&dir).unwrap();
+        let a = "ab".repeat(32);
+        let b = "cd".repeat(32);
+        let c = "ef".repeat(32);
+        std::fs::write(dir.join(a.to_ascii_uppercase()), [0; 11]).unwrap();
+        std::fs::write(dir.join(&a), [0; 11]).unwrap();
+        std::fs::write(dir.join(&b), [0; 13]).unwrap();
+        std::fs::write(dir.join(".tmp-incomplete"), [0; 100]).unwrap();
+        std::fs::write(dir.join("z".repeat(64)), [0; 100]).unwrap();
+        let cell = StatsCell::default();
+        let generation = {
+            let mut stats = cell.state.lock().unwrap();
+            let generation = stats.claim();
+            stats.added(&a.to_ascii_uppercase(), 17);
+            stats.removed(&a, 17);
+            stats.added(&a.to_ascii_uppercase(), 19);
+            stats.removed(&b.to_ascii_uppercase(), 13);
+            stats.added(&c, 23);
+            generation
+        };
+        cell.walk(&dir, generation);
+        let stats = cell.state.lock().unwrap();
+        assert_eq!(
+            stats.known,
+            Some(BlobStats {
+                count: 2,
+                bytes: 42
+            })
+        );
+        assert!(!stats.scanning);
+        assert!(stats.pending.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bulk_reset_supersedes_an_inflight_walk() {
+        let cell = StatsCell::default();
+        let expected = BlobStats {
+            count: 5,
+            bytes: 77,
+        };
+        let generation = {
+            let mut stats = cell.state.lock().unwrap();
+            let generation = stats.claim();
+            stats.added(&"ab".repeat(32), 19);
+            stats.reset(expected);
+            generation
+        };
+        cell.walk(Path::new("/nonexistent-myco-stats-reset"), generation);
+        assert_eq!(cell.state.lock().unwrap().known, Some(expected));
+        // Once known, scan must leave the figures alone even for a missing dir.
+        cell.scan(Path::new("/nonexistent-myco-stats-reset"));
+        assert_eq!(cell.state.lock().unwrap().known, Some(expected));
+    }
+
+    #[test]
+    fn compact_keys_validate_hex_without_allocating() {
+        let lower = "a1".repeat(32);
+        let upper = lower.to_ascii_uppercase();
+        ALLOCATIONS.with(|count| count.set(Some(0)));
+        let a = stats_key(&lower);
+        let b = stats_key(&upper);
+        let allocations = ALLOCATIONS.with(|count| count.replace(None).unwrap());
+        assert_eq!(a, Some([0xa1; 32]));
+        assert_eq!(a, b);
+        assert_eq!(allocations, 0);
+        assert_eq!(stats_key("abc"), None);
+        assert_eq!(stats_key(&"z".repeat(64)), None);
+        assert_eq!(stats_key(&"é".repeat(32)), None);
+    }
+
+    #[test]
+    fn pending_mutations_do_not_allocate_hash_strings() {
+        let hashes: Vec<_> = (0..256).map(|n| format!("{n:064x}")).collect();
+        let mut stats = Stats::default();
+        stats.claim();
+        stats.pending.reserve(hashes.len());
+        ALLOCATIONS.with(|count| count.set(Some(0)));
+        for hash in &hashes {
+            stats.added(hash, 17);
+            stats.removed(hash, 17);
+            stats.added(hash, 23);
+        }
+        let allocations = ALLOCATIONS.with(|count| count.replace(None).unwrap());
+        assert_eq!(stats.pending.len(), hashes.len());
+        assert!(stats.pending.values().all(|size| *size == Some(23)));
+        assert_eq!(
+            allocations, 0,
+            "reserved mutation tracking must not allocate per hash"
+        );
     }
 }
 

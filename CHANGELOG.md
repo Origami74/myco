@@ -329,6 +329,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and deletions sharing a slot look up its previous contents once per save
   attempt, and each candidate ID is checked once afterward. Every incoming
   event is still submitted; replacement, deletion and retry rules are unchanged.
+- Blossom storage-statistics scans keep compact binary hash keys instead of
+  allocating and retaining a hex string per blob, including concurrent writes
+  reconciled with the scan. Blob paths and reported totals are unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
