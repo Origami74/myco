@@ -484,6 +484,38 @@ impl Table {
         if !over {
             return Vec::new();
         }
+        if !blobs {
+            let target = quota.events / 10 * 9;
+            let count = usage.events.saturating_sub(target);
+            // Borrow candidates; only keys leaving this scope need owning.
+            let victims: Vec<String> = {
+                let mut candidates: Vec<(bool, u64, &str)> = self
+                    .keys
+                    .iter()
+                    .filter(|(key, _)| !is_blob(key))
+                    .filter_map(|(key, ns)| ns.get(&n).map(|h| (h.mine, h.seq, key.as_str())))
+                    .collect();
+                let count = count.min(candidates.len());
+                if count < candidates.len() {
+                    candidates.select_nth_unstable(count);
+                }
+                candidates.truncate(count);
+                // Others' first, then oldest, with the original key tie-break
+                // and orphan-return order even when sequence values coincide.
+                candidates.sort_unstable();
+                candidates
+                    .into_iter()
+                    .map(|(_, _, key)| key.to_owned())
+                    .collect()
+            };
+            let mut orphans = Vec::new();
+            for key in victims {
+                if self.remove(&key, n) {
+                    orphans.push(key);
+                }
+            }
+            return orphans;
+        }
         // Others' first, oldest first, then this device's own: a peer
         // pushing thousands of events must not evict what we published
         // (posts, shared update manifests) while its own are left.
@@ -514,6 +546,65 @@ impl Table {
         }
         orphans
     }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+
+    #[test]
+    fn event_victims_preserve_ties_ownership_and_shared_scopes() {
+        // A table test needs only distinct ids, not the name derivation.
+        let n = eviction_test_id(1);
+        let other = eviction_test_id(2);
+        let mut table = Table::default();
+        for (key, mine) in [("c", false), ("a", false), ("b", false), ("own", true)] {
+            table.insert(key, n, Provenance { mine, hops: 2 }, 0);
+            table.keys.get_mut(key).unwrap().get_mut(&n).unwrap().seq = 1;
+        }
+        table.insert("a", other, Provenance::default(), 0);
+        table.insert("blob:keep", n, Provenance::default(), 42);
+        let orphans = table.evict(
+            n,
+            Quota {
+                events: 3,
+                bytes: 0,
+            },
+            false,
+        );
+        assert_eq!(orphans, ["b", "c", "own"]);
+        assert!(table.get("a", n).is_none());
+        assert!(table.get("a", other).is_some());
+        assert!(table.get("blob:keep", n).is_some());
+        assert_eq!(table.usage[&n].events, 0);
+        assert_eq!(table.usage[&n].bytes, 42);
+        assert_eq!(table.usage[&other].events, 1);
+    }
+
+    #[test]
+    fn event_quota_rounds_before_multiplying_and_is_inclusive() {
+        let n = eviction_test_id(1);
+        let mut table = Table::default();
+        for i in 0..11 {
+            table.insert(&format!("event-{i:02}"), n, Provenance::default(), 0);
+        }
+        let quota = Quota {
+            events: 11,
+            bytes: 0,
+        };
+        assert!(table.evict(n, quota, false).is_empty());
+        table.insert("event-11", n, Provenance::default(), 0);
+        assert_eq!(
+            table.evict(n, quota, false),
+            ["event-00", "event-01", "event-02"]
+        );
+        assert_eq!(table.usage[&n].events, 9);
+    }
+}
+
+#[cfg(test)]
+fn eviction_test_id(byte: u8) -> NeighborhoodId {
+    NeighborhoodId::from_hex(&format!("{byte:02x}").repeat(32)).unwrap()
 }
 
 /// Neighborhood events: their store, which neighborhood each belongs to and

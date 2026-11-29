@@ -303,6 +303,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The custom remote relay backend serializes outgoing NIP-01 EVENT, REQ and
   CLOSE frames directly from borrowed data, avoiding an intermediate JSON tree.
   Socket handling and relay response policy are unchanged.
+- Neighborhood event-quota eviction selects victims before cloning keys and
+  sorts only those victims, preserving eviction order and blob quotas while
+  avoiding allocations for events that stay in scope.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
