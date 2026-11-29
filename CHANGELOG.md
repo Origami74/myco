@@ -278,6 +278,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   building an intermediate JSON tree; relay messages and ordering stay the same.
 - **Loopback relay backlogs encode one frame at a time.** Avoid keeping a
   second, JSON-encoded copy of the backlog; stop encoding when a send fails.
+- **Neighborhood receive decoding avoids intermediate JSON copies.** Incoming
+  events and subscription filters deserialize directly from the parsed frame,
+  retaining owned Nostr values and existing signature checks.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

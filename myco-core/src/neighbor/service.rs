@@ -413,7 +413,7 @@ async fn relay_session(
                     Some("EVENT") => {
                         let Some(event) = msg
                             .get(1)
-                            .and_then(|v| serde_json::from_value::<nostr::Event>(v.clone()).ok())
+                            .and_then(|v| nostr::Event::deserialize(v).ok())
                         else {
                             continue;
                         };
@@ -461,7 +461,7 @@ async fn relay_session(
                         let filters: Vec<nostr::Filter> = msg
                             .iter()
                             .skip(2)
-                            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                            .filter_map(|v| nostr::Filter::deserialize(v).ok())
                             .collect();
                         let mut out: Vec<String> = neighbors
                             .link_backlog(n, &filters)

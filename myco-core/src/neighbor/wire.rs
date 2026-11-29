@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use nostr::{Event, Filter};
+use serde::Deserialize as _;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -566,7 +567,7 @@ pub async fn pull_into(
                             tracing::debug!(url, "pull cut at {MAX_PULL_EVENTS} events");
                             break;
                         }
-                        if let Ok(e) = serde_json::from_value::<Event>(v[2].clone()) {
+                        if let Ok(e) = Event::deserialize(&v[2]) {
                             if e.verify().is_ok() && tx.send(e).is_ok() {
                                 sent += 1;
                             }
@@ -687,6 +688,7 @@ mod shared {
 
     use super::super::id::NeighborhoodId;
     use super::super::link::Link;
+    use serde::Deserialize as _;
     use super::{open, relay_urls, scoped, EXCHANGE_TIMEOUT, SUBS_PER_SOCKET, SUB_BEHIND};
 
     pub(super) enum Cmd {
@@ -947,7 +949,7 @@ mod shared {
                     match v[0].as_str() {
                         Some("EVENT") => {
                             let Some(sub) = subs.get(key) else { continue };
-                            let Ok(event) = serde_json::from_value::<Event>(v[2].clone()) else { continue };
+                            let Ok(event) = Event::deserialize(&v[2]) else { continue };
                             if event.verify().is_err() {
                                 continue;
                             }
