@@ -230,6 +230,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   string; range, EOF and empty-read responses are unchanged.
 - Napplet resource availability checks no longer build a temporary JSON tree
   for held JSON blobs; SVG blocking and delivered MIME types are unchanged.
+- Capability-call session snapshots now share identity, grants, implemented
+  domains and INC topics instead of copying their strings and sets. Grant
+  replacement and copy-on-write topic updates preserve each snapshot's view;
+  subscription ownership and cancellation are unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

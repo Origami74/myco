@@ -300,15 +300,17 @@ impl SubscriptionHandle {
 pub struct Session {
     /// Controller subscription policy; native snapshots remain in the shell.
     pub(crate) gamepad: crate::nap::gamepad::GamepadSubscription,
-    identity: NappletIdentity,
+    // Metadata is shared by call snapshots; grants are replaced and topics
+    // are copy-on-write so changes never alter an earlier snapshot.
+    identity: Arc<NappletIdentity>,
     /// Domains the user granted at install review. Kept separate from what is
     /// offered so a grant survives a build that has not implemented it yet.
-    granted: BTreeSet<String>,
+    granted: Arc<BTreeSet<String>>,
     /// Domains this runtime implements. Held per session rather than read from
     /// a global so the refusal paths can be exercised for domains that are not
     /// wired up yet — and so a harness can stand up a runtime offering a
     /// deliberately narrow set.
-    implemented: BTreeSet<String>,
+    implemented: Arc<BTreeSet<String>>,
     established: bool,
     /// Live subscriptions: `(domain, subId)` to the filters it asked for.
     ///
@@ -340,7 +342,7 @@ pub struct Session {
     /// NAP-INC topics the napplet listens on (`inc.subscribe`). Exact strings:
     /// NAP-INC routes by equality and never parses a topic. What NAP-INTENT
     /// waits for before it hands a napplet the payload it was opened with.
-    inc_topics: BTreeSet<String>,
+    inc_topics: Arc<BTreeSet<String>>,
     /// What has been delivered to this napplet, so a signed publish or a
     /// `resource.keep` is honoured only for what it was shown. Shared by every
     /// clone — the snapshots a read runs against record into the same one —
@@ -377,15 +379,15 @@ impl Session {
     ) -> Self {
         Self {
             gamepad: Default::default(),
-            identity,
-            granted: granted.into_iter().map(Into::into).collect(),
-            implemented: implemented.into_iter().map(Into::into).collect(),
+            identity: Arc::new(identity),
+            granted: Arc::new(granted.into_iter().map(Into::into).collect()),
+            implemented: Arc::new(implemented.into_iter().map(Into::into).collect()),
             established: false,
             subscriptions: Arc::new(BTreeMap::new()),
             appearance: Appearance::default(),
             work: Arc::new(ScopeOwner::new()),
             sub_work: Arc::new(BTreeMap::new()),
-            inc_topics: BTreeSet::new(),
+            inc_topics: Arc::default(),
             delivered: Ledger::default(),
             seen: Arc::new(Mutex::new(HashMap::new())),
             streamer: None,
@@ -601,7 +603,7 @@ impl Session {
     /// app's sheet. Takes effect on the next call and the next delivery,
     /// because both check the grant then rather than at handshake.
     pub fn set_granted(&mut self, granted: impl IntoIterator<Item = impl Into<String>>) {
-        self.granted = granted.into_iter().map(Into::into).collect();
+        self.granted = Arc::new(granted.into_iter().map(Into::into).collect());
         if !self.is_granted("gamepad") {
             self.gamepad.active = false;
         }
@@ -724,13 +726,13 @@ impl Session {
                 "too many topics ({MAX_INC_TOPICS}); unsubscribe from one first"
             ));
         }
-        self.inc_topics.insert(topic);
+        Arc::make_mut(&mut self.inc_topics).insert(topic);
         Ok(())
     }
 
     /// Stop listening on a NAP-INC topic. An unknown topic is ignored.
     pub fn unsubscribe_topic(&mut self, topic: &str) {
-        self.inc_topics.remove(topic);
+        Arc::make_mut(&mut self.inc_topics).remove(topic);
     }
 
     /// Whether this napplet is listening on `topic` **and may be delivered
