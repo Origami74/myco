@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
@@ -248,12 +248,17 @@ async fn head_blob(
 async fn upload(
     State(st): State<BlossomState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    body: Bytes,
+    request: Request,
 ) -> Response {
-    // Uploads are gated apart from reads: they cost us disk.
+    // Check before extracting Bytes: denied uploads must not consume the body.
     if !st.allows(addr, BlobOp::Write) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // Use the extractor so the route's DefaultBodyLimit and rejection stay intact.
+    let body = match Bytes::from_request(request, &st).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     match st.store.put(&body).await {
         Ok(sha256) => {
             let descriptor = serde_json::json!({ "sha256": sha256, "size": body.len() });
