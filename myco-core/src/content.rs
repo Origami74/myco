@@ -891,13 +891,20 @@ impl Content {
     /// keep-seen tap beside it: at most [`REMEMBER_PER_BATCH`] events per call
     /// and [`REMEMBER_IN_FLIGHT`] writes at once — a call beyond that is
     /// dropped, not queued, since a cache that misses an answer only costs a
-    /// refetch. Returns the write task, for tests to wait on.
+    /// refetch. The independent keep-seen tap runs before cache admission;
+    /// only an admitted cache write filters and clones its owned batch.
+    /// Returns the write task, for tests to wait on.
     pub fn remember<'a>(
         &self,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let events: Vec<&Event> = events.into_iter().collect();
         self.keep_seen(events.iter().copied());
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let Ok(permit) = self.remembering.clone().try_acquire_owned() else {
+            tracing::debug!("event cache: busy; not caching this answer");
+            return None;
+        };
         let keeps_kinds = self.keep_seen.is_some();
         let passing: Vec<Event> = events
             .into_iter()
@@ -909,14 +916,6 @@ impl Content {
         if passing.is_empty() {
             return None;
         }
-        let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let Ok(permit) = self.remembering.clone().try_acquire_owned() else {
-            tracing::debug!(
-                dropped = passing.len(),
-                "event cache: busy; not caching this answer"
-            );
-            return None;
-        };
         let cache = self.event_cache.clone();
         Some(runtime.spawn(async move {
             let _permit = permit;

@@ -121,10 +121,17 @@ impl KeepSeen {
     ///
     /// Returns the write task, for tests to wait on; `None` when there was
     /// nothing to keep, no runtime to write on, or the bound was reached.
+    /// Admission precedes inspecting or cloning events; an empty batch
+    /// releases its slot immediately.
     pub fn offer<'a>(
         &self,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> Option<tokio::task::JoinHandle<()>> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            tracing::debug!("keep-seen: busy; not keeping this batch");
+            return None;
+        };
         let batch: Vec<Event> = events
             .into_iter()
             .filter(|e| is_kept(e))
@@ -134,14 +141,6 @@ impl KeepSeen {
         if batch.is_empty() {
             return None;
         }
-        let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
-            tracing::debug!(
-                dropped = batch.len(),
-                "keep-seen: busy; not keeping this batch"
-            );
-            return None;
-        };
         let store = self.store.clone();
         Some(runtime.spawn(async move {
             let _permit = permit;
@@ -178,6 +177,61 @@ mod tests {
 
     async fn all(store: &RelayStore) -> Vec<Event> {
         store.query(&[Filter::new()]).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_busy_offer_does_not_visit_input() {
+        let keep = KeepSeen::new(scratch());
+        let _held = keep
+            .permits
+            .clone()
+            .try_acquire_many_owned(MAX_BATCHES_IN_FLIGHT as u32)
+            .unwrap();
+        let unvisited = std::iter::from_fn(|| -> Option<&Event> {
+            panic!("a busy offer must not visit input")
+        });
+        assert!(keep.offer(unvisited).is_none());
+    }
+
+    #[test]
+    fn an_offer_without_a_runtime_does_not_visit_input() {
+        let keep = KeepSeen::new(scratch());
+        let unvisited = std::iter::from_fn(|| -> Option<&Event> {
+            panic!("an offer without a runtime must not visit input")
+        });
+        assert!(keep.offer(unvisited).is_none());
+        assert_eq!(keep.permits.available_permits(), MAX_BATCHES_IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn empty_offers_release_admission() {
+        let keep = KeepSeen::new(scratch());
+        let note = event(&Keys::generate(), 1, "hi", 1_000, None);
+        for _ in 0..MAX_BATCHES_IN_FLIGHT + 1 {
+            assert!(keep.offer([]).is_none());
+            assert!(keep.offer([&note]).is_none());
+            assert_eq!(keep.permits.available_permits(), MAX_BATCHES_IN_FLIGHT);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_offers_stop_scanning_at_the_batch_limit() {
+        let store = scratch();
+        let keep = KeepSeen::new(store.clone());
+        let keys = Keys::generate();
+        let note = event(&keys, 1, "not kept", 1_000, None);
+        let profile = event(&keys, 0, "{}", 1_000, None);
+        let mut visited = 0;
+        let input = std::iter::repeat_n(&note, 7)
+            .chain(std::iter::repeat_n(&profile, MAX_PER_BATCH))
+            .chain(std::iter::from_fn(|| -> Option<&Event> {
+                panic!("accepted offer scanned beyond the batch limit")
+            }))
+            .inspect(|_| visited += 1);
+        keep.offer(input).unwrap().await.unwrap();
+        assert_eq!(visited, 7 + MAX_PER_BATCH);
+        assert_eq!(keep.permits.available_permits(), MAX_BATCHES_IN_FLIGHT);
+        assert_eq!(all(&store).await[0].id, profile.id);
     }
 
     #[tokio::test]

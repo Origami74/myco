@@ -310,6 +310,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused by the in-flight byte limit no longer allocate a decoded payload,
   and writes waiting for the same file count toward that limit too. Base64
   validation, exact byte limits and permission/precondition errors are unchanged.
+- **Busy caches skip work they cannot accept.** Keep-seen and the event
+  cache check for a runtime and a free write slot before cloning events.
+  A saturated event cache still lets the independent keep-seen tap save
+  profiles, relay lists and manifests.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up
