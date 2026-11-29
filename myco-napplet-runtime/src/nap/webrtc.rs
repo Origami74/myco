@@ -487,7 +487,13 @@ impl Live {
                         let Ok(payload) = serde_json::from_str::<Value>(&text) else {
                             return;
                         };
-                        json!({ "type": "message", "sessionId": sid, "from": from, "payload": payload })
+                        // `at`: when the runtime handed it on (unix ms, this
+                        // device's clock). Myco's, for measuring how long a
+                        // message takes from here to the napplet.
+                        json!({
+                            "type": "message", "sessionId": sid, "from": from,
+                            "payload": payload, "at": now_ms()
+                        })
                     }
                     Payload::Bytes(bytes) => {
                         if bytes.len() > MAX_PAYLOAD_BYTES {
@@ -798,6 +804,13 @@ async fn open(ctx: &NapContext, session: &Session, message: &Envelope) -> Outcom
     }
     live.release(message.to_result().with_field("session", result));
     Outcome::Reply(Vec::new())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Unique on this device. Only ever looked up inside the window that opened
