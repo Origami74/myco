@@ -806,7 +806,10 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
         Ok(f) => f,
         Err(e) => return message.to_error(e),
     };
-    let mcp = message.field("message").cloned().unwrap_or_default();
+    let mcp = match message.field("message") {
+        Some(mcp) => mcp,
+        None => return message.to_error(INVALID_MESSAGE),
+    };
 
     let work = async {
         let Some(endpoint) = cvm.endpoint(session) else {
@@ -833,7 +836,7 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
                     cvm,
                     &endpoint,
                     &server_session,
-                    &mcp,
+                    mcp,
                     owner,
                     Some(&claim.sent),
                 )
@@ -859,7 +862,7 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
                 if options.initialize == Some(true) {
                     initialize(cvm, &endpoint, &server_session).await?;
                 }
-                publish(cvm, &server_session, &mcp, None).await?;
+                publish(cvm, &server_session, mcp, None).await?;
                 Ok(None)
             }
             Form::Response => {
@@ -874,7 +877,7 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
                     return Err(INVALID_MESSAGE);
                 };
                 // The server matches the answer by the event it answers.
-                if let Err(e) = publish(cvm, &server_session, &mcp, Some(request)).await {
+                if let Err(e) = publish(cvm, &server_session, mcp, Some(request)).await {
                     // Not delivered: still the napplet's to answer.
                     let mut state = server_session.state.lock().unwrap();
                     if !state.closed {

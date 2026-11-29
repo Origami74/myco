@@ -531,6 +531,89 @@ async fn a_tool_call_initializes_once_and_keeps_the_napplets_id() {
 }
 
 #[tokio::test]
+async fn outbound_nested_payloads_are_preserved_without_mutating_the_envelope() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, pushed) = window();
+    let payload = json!({
+        "text": "borrowed 🦀\n\"payload\"".repeat(4096),
+        "nested": [{"enabled": true, "missing": null}, [1, -2, 3.5]]
+    });
+    let mcp = json!({"jsonrpc": "2.0", "id": "request", "method": "tools/call", "params": payload});
+    let envelope = req(
+        "r",
+        &server,
+        mcp.clone(),
+        Some(json!({"initialize": false})),
+    );
+    let before = serde_json::to_value(&envelope).unwrap();
+    let reply = json!({"jsonrpc": "2.0", "id": "request", "result": {"accepted": true}});
+    // Keep the original envelope alive across the actual remote wait.
+    let (result, ()) = tokio::join!(call(&ctx, &mut s, &envelope), async {
+        let messages = sent(&net, &server, 1).await;
+        assert_eq!(messages[0].1, mcp);
+        net.reply(&server, &messages[0].0, reply.clone(), vec![]);
+    });
+    assert_eq!(result["message"], reply);
+    assert_eq!(serde_json::to_value(&envelope).unwrap(), before);
+
+    let notification =
+        json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": payload});
+    let envelope = req("n", &server, notification.clone(), None);
+    let before = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(
+        call(&ctx, &mut s, &envelope).await,
+        json!({"type": "cvm.request.result", "id": "n"})
+    );
+    assert_eq!(serde_json::to_value(&envelope).unwrap(), before);
+    let messages = net.sent_to(&server);
+    assert_eq!(messages[1].1, notification);
+    let client = messages[0].0.pubkey;
+
+    for (id, answer) in [
+        (
+            "result",
+            json!({"jsonrpc": "2.0", "id": "result", "result": payload}),
+        ),
+        (
+            "error",
+            json!({"jsonrpc": "2.0", "id": "error", "error": {"code": -1, "message": "failed", "data": payload}}),
+        ),
+    ] {
+        net.push(
+            &server,
+            client,
+            json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+        );
+        let envelope = req(id, &server, answer.clone(), None);
+        let before = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(
+            call(&ctx, &mut s, &envelope).await,
+            json!({"type": "cvm.request.result", "id": id})
+        );
+        assert_eq!(serde_json::to_value(&envelope).unwrap(), before);
+        let messages = net.sent_to(&server);
+        assert_eq!(messages.last().unwrap().1, answer);
+        assert_eq!(
+            pushed
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .field("message")
+                .unwrap()["id"],
+            id
+        );
+        // The response remains one-shot, including when its payload is large.
+        assert_eq!(
+            call(&ctx, &mut s, &envelope).await["error"],
+            INVALID_MESSAGE
+        );
+    }
+}
+
+#[tokio::test]
 async fn malformed_messages_are_refused_without_publication() {
     let net = Net::new();
     let server = Keys::generate();
