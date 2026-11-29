@@ -234,6 +234,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   domains and INC topics instead of copying their strings and sets. Grant
   replacement and copy-on-write topic updates preserve each snapshot's view;
   subscription ownership and cancellation are unchanged.
+- Parse napplet relay filters from borrowed JSON instead of cloning their
+  input trees, preserving filter validation, order and error replies.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

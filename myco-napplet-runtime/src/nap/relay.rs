@@ -575,14 +575,14 @@ pub(crate) fn filters_from(message: &Envelope) -> Result<Vec<Filter>, String> {
     };
     // One filter or a list of them; the spec allows both.
     let list = match raw {
-        serde_json::Value::Array(items) => items.clone(),
-        object @ serde_json::Value::Object(_) => vec![object.clone()],
+        serde_json::Value::Array(items) => items.as_slice(),
+        object @ serde_json::Value::Object(_) => std::slice::from_ref(object),
         _ => return Err("filters must be an object or a list of objects".to_string()),
     };
 
     let mut out = Vec::with_capacity(list.len());
     for item in list {
-        match serde_json::from_value::<Filter>(item) {
+        match <Filter as serde::Deserialize>::deserialize(item) {
             Ok(filter) => out.push(filter),
             Err(e) => return Err(format!("unreadable filter: {e}")),
         }
@@ -601,6 +601,65 @@ mod tests {
     use crate::testing::test_context;
     use nostr::{EventBuilder, Keys};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn filter_errors_keep_query_and_subscription_wire_semantics() {
+        let (ctx, _) = test_context();
+        for raw in super::filter_borrow_tests::cases() {
+            let mut query = Envelope::new("relay.query").with_id("correlation");
+            if let Some(raw) = raw {
+                query = query.with_field("filters", raw);
+            }
+            let Err(reason) = super::filter_borrow_tests::baseline(&query) else {
+                continue;
+            };
+            assert_eq!(
+                call(&ctx, query.clone()).await,
+                vec![query.to_error(&reason)]
+            );
+            let mut subscribe = query;
+            subscribe.msg_type = "relay.subscribe".to_string();
+            assert_eq!(
+                call(&ctx, subscribe.clone()).await,
+                vec![subscribe.to_error("subscribe needs a subId")]
+            );
+            subscribe = subscribe.with_field("subId", "bad-filters");
+            assert_eq!(
+                call(&ctx, subscribe).await,
+                vec![Envelope::new("relay.closed")
+                    .with_field("subId", "bad-filters")
+                    .with_field("reason", reason)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn object_and_singleton_filter_dispatch_have_identical_outputs() {
+        let (ctx, _) = test_context();
+        let event = EventBuilder::text_note("matching event")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        ctx.relay.publish(event).await.unwrap();
+        for raw in [
+            json!({}),
+            json!({"kinds": [1]}),
+            json!({"kinds": [7]}),
+            json!({"kinds": [1], "ignored": {"nested": ["unused"]}}),
+        ] {
+            for action in ["relay.query", "relay.subscribe"] {
+                let object = Envelope::new(action)
+                    .with_id("same")
+                    .with_field("subId", "same")
+                    .with_field("filters", raw.clone());
+                let array = object.clone().with_field("filters", json!([raw]));
+                let object_reply = call(&ctx, object).await;
+                assert_eq!(object_reply, call(&ctx, array).await);
+                assert!(object_reply.iter().all(
+                    |reply| reply.field("error").is_none() && reply.msg_type != "relay.closed"
+                ));
+            }
+        }
+    }
 
     fn granted() -> Session {
         let mut s = Session::new(NappletIdentity::new("chat", "aggregate"), ["relay"]);
@@ -1483,5 +1542,108 @@ mod tests {
             assert_eq!(reply.field("event").unwrap()["kind"], kind, "kind {kind}");
         }
         assert_eq!(sink.accepted().len(), 4);
+    }
+}
+
+// Borrowed filter differential coverage.
+#[cfg(test)]
+mod filter_borrow_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    // Frozen pre-optimization parser: an independent oracle for admission,
+    // exact errors, first-error precedence and the ordered owned output.
+    pub(super) fn baseline(message: &Envelope) -> Result<Vec<Filter>, String> {
+        let Some(raw) = message.field("filters") else {
+            return Err("this call needs filters".to_string());
+        };
+        let list = match raw {
+            Value::Array(items) => items.clone(),
+            object @ Value::Object(_) => vec![object.clone()],
+            _ => return Err("filters must be an object or a list of objects".to_string()),
+        };
+        let mut out = Vec::with_capacity(list.len());
+        for item in list {
+            match serde_json::from_value::<Filter>(item) {
+                Ok(filter) => out.push(filter),
+                Err(e) => return Err(format!("unreadable filter: {e}")),
+            }
+        }
+        if out.is_empty() {
+            return Err("this call needs at least one filter".to_string());
+        }
+        Ok(out)
+    }
+
+    pub(super) fn cases() -> Vec<Option<Value>> {
+        let hex = "ab".repeat(32);
+        vec![
+            None,
+            Some(Value::Null),
+            Some(json!(true)),
+            Some(json!(0)),
+            Some(json!("filter")),
+            Some(json!([])),
+            Some(json!({})),
+            Some(json!([{}])),
+            Some(json!([{}, {}])),
+            Some(json!({"ids": [hex], "authors": [hex], "kinds": [1, 30023],
+                "since": 1, "until": 100, "limit": 3, "search": "héllo",
+                "#e": [hex], "#p": [hex], "#t": ["rust", "nostr"]})),
+            Some(json!([{"kinds": [7], "limit": 2}, {"kinds": [1]}, {"kinds": [7]}])),
+            Some(json!({"ignored": {"nested": [null, "text", {"deep": true}]}})),
+            Some(json!({"ignored": "x".repeat(4096)})),
+            Some(json!({"kinds": null})),
+            Some(json!({"kinds": "1"})),
+            Some(json!({"kinds": [-1]})),
+            Some(json!({"kinds": [65536]})),
+            Some(json!({"kinds": [1.5]})),
+            Some(json!({"limit": -1})),
+            Some(json!({"since": "yesterday"})),
+            Some(json!({"until": null})),
+            Some(json!({"authors": ["not hex"]})),
+            Some(json!({"ids": ["bad"]})),
+            Some(json!({"#t": [1]})),
+            Some(json!({"search": false})),
+            Some(json!([null])),
+            Some(json!([1])),
+            Some(json!(["text"])),
+            Some(json!([[]])),
+            Some(json!([{}, {"limit": -1}, null])),
+            Some(json!([{"ids": ["bad"]}, {"kinds": "bad"}])),
+            Some(json!([{"kinds": "bad"}, {"ids": ["bad"]}])),
+        ]
+    }
+
+    #[test]
+    fn filter_shapes_values_errors_and_order_match_owned_baseline() {
+        for (index, raw) in cases().into_iter().enumerate() {
+            let mut message = Envelope::new("relay.query");
+            if let Some(raw) = raw {
+                message = message.with_field("filters", raw);
+            }
+            let before = message.clone();
+            assert_eq!(
+                filters_from(&message),
+                baseline(&message),
+                "case {index}: {message:?}"
+            );
+            assert_eq!(message, before, "input mutated in case {index}");
+        }
+    }
+
+    #[test]
+    fn filter_results_remain_owned_after_the_envelope_is_dropped() {
+        let parsed = {
+            let message = Envelope::new("relay.query").with_field(
+                "filters",
+                json!([{"search": "first", "#t": ["rust"]}, {"search": "second"}]),
+            );
+            filters_from(&message).unwrap()
+        };
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            json!([{"search": "first", "#t": ["rust"]}, {"search": "second"}])
+        );
     }
 }
