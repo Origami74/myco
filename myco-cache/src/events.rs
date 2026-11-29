@@ -327,7 +327,7 @@ impl EventCache {
         // Expired but not yet swept events are skipped below; ask for that
         // many more so they cannot take a live event's place under a `limit`.
         // Reads stay reads: deleting is the upkeep's job.
-        let due = self.index.lock().unwrap().expired(now).len();
+        let due = self.index.lock().unwrap().expired_count(now);
         let mut out: Vec<Event> = Vec::new();
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
         for filter in filters {

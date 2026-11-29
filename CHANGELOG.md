@@ -178,6 +178,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Batch newly minted NAP-NEIGHBOR neighborhood and peer tokens into one durable
   save per enumeration, avoiding repeated whole-store writes and fsyncs. Warm
   enumerations still do not save; token scope and stable addresses are unchanged.
+- **Cache reads count expired events without copying their IDs.** Limited
+  queries still leave room for live results before the expiry sweep, but
+  counting due entries no longer allocates a temporary list.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

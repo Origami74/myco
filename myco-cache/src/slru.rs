@@ -247,6 +247,12 @@ impl Slru {
         out
     }
 
+    /// Count keys whose expiry is at or before `now`, without allocating or
+    /// changing the index. Visits only the due entries in the expiry index.
+    pub fn expired_count(&self, now: u64) -> usize {
+        self.expiring.range(..=(now, [u8::MAX; 32])).count()
+    }
+
     /// Keys whose expiry is at or before `now`. Not removed; the caller
     /// removes what it managed to delete.
     pub fn expired(&self, now: u64) -> Vec<[u8; 32]> {
@@ -463,6 +469,47 @@ mod tests {
         assert!(!s.take_dirty());
     }
 
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    thread_local! {
+        // Only count this test thread, and only while the query runs.
+        static ALLOCATION_REQUESTS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct CountingAllocator;
+
+    fn count_allocation() {
+        ALLOCATION_REQUESTS.with(|requests| {
+            if let Some(count) = requests.get() {
+                requests.set(Some(count + 1));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count_allocation();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count_allocation();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            count_allocation();
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
     fn k(n: u8) -> [u8; 32] {
         [n; 32]
     }
@@ -543,6 +590,91 @@ mod tests {
         assert_eq!(back.encode(), s.encode());
         assert_eq!(back.expired(500), vec![k(1)]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expired_count_does_not_allocate_for_many_due_entries() {
+        let mut s = Slru::new(u64::MAX);
+        for n in 0..4096u64 {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&n.to_le_bytes());
+            s.insert(key, 1, Some(50));
+        }
+        s.insert([255; 32], 1, Some(51));
+        s.take_dirty();
+
+        ALLOCATION_REQUESTS.with(|requests| requests.set(Some(0)));
+        let count = std::hint::black_box(s.expired_count(std::hint::black_box(50)));
+        let requests = ALLOCATION_REQUESTS.with(|requests| requests.replace(None).unwrap());
+
+        assert_eq!(count, 4096);
+        assert_eq!(
+            requests, 0,
+            "counting expiry must not allocate or reallocate"
+        );
+        assert_eq!(s.len(), 4097, "counting must not remove entries");
+        assert!(!s.take_dirty(), "counting must not dirty the index");
+    }
+
+    #[test]
+    fn expired_count_includes_boundary_keys_and_max_timestamp() {
+        let mut s = Slru::new(100);
+        assert_eq!(s.expired_count(u64::MAX), 0);
+        s.insert(k(1), 1, Some(0));
+        s.insert(k(0), 1, Some(50));
+        s.insert(k(255), 1, Some(50));
+        s.insert(k(2), 1, Some(51));
+        s.insert(k(3), 1, None);
+        s.insert(k(4), 1, Some(u64::MAX));
+        s.insert(k(254), 1, Some(u64::MAX));
+
+        for now in [0, 49, 50, 51, u64::MAX - 1] {
+            assert_eq!(s.expired_count(now), s.expired(now).len(), "at {now}");
+        }
+        assert_eq!(s.expired_count(0), 1);
+        assert_eq!(s.expired_count(49), 1);
+        assert_eq!(s.expired_count(50), 3);
+        // Unlike expired(), counting does not need to add one to `now`.
+        assert_eq!(s.expired_count(u64::MAX), 6);
+    }
+
+    #[test]
+    fn expired_count_tracks_remove_clear_and_eviction() {
+        let mut s = Slru::new(100);
+        s.insert(k(1), 10, Some(50));
+        s.insert(k(2), 10, Some(50));
+        s.insert(k(3), 10, None);
+        assert_eq!(s.expired_count(50), 2);
+        assert_eq!(s.remove(&k(1)), Some(10));
+        assert_eq!(s.expired_count(50), 1);
+        assert_eq!(s.remove(&k(1)), None);
+        assert_eq!(s.expired_count(50), 1);
+        assert_eq!(s.evict_to(10), vec![k(2)]);
+        assert_eq!(s.expired_count(u64::MAX), 0);
+        s.insert(k(4), 10, Some(50));
+        assert_eq!(s.expired_count(50), 1);
+        s.clear();
+        assert_eq!(s.expired_count(u64::MAX), 0);
+    }
+
+    #[test]
+    fn expired_count_tracks_absorb_without_duplicating_or_replacing_expiry() {
+        let mut snap = Slru::new(100);
+        snap.insert(k(1), 10, Some(50));
+        let mut newer = Slru::new(100);
+        newer.insert(k(1), 10, Some(500));
+        newer.insert(k(2), 10, Some(50));
+        newer.insert(k(3), 10, Some(500));
+        newer.insert(k(4), 10, None);
+        // Include an entry in the newer protected segment as well.
+        newer.touch(&k(2));
+        newer.touch(&k(2));
+        snap.absorb(&newer);
+        assert_eq!(snap.expired_count(50), 2);
+        assert_eq!(snap.expired_count(500), 3);
+        assert_eq!(snap.expired_count(u64::MAX), 3);
+        assert_eq!(snap.expired_count(50), snap.expired(50).len());
+        assert_eq!(newer.expired_count(50), 1, "absorb leaves its source alone");
     }
 
     #[test]
