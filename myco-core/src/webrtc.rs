@@ -71,6 +71,13 @@ const SIGNAL_MAX_AGE: u64 = 5 * 60;
 /// offer back, and a signer app's prompt comes after this.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The same cap for a game in a neighborhood: its peers are reached on the
+/// mesh or the local network, never through an address a STUN server would
+/// report, so the description goes out once the host candidates are in.
+/// Waiting for STUN there only held the join back, by the whole cap when
+/// the phone was offline.
+const NEIGHBORHOOD_GATHER_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// How long ICE waits before nominating a host pair, so that a direct path
 /// that answers a little later than the mesh one can still win on priority.
 /// When the mesh is the only path it answers after this anyway.
@@ -160,6 +167,28 @@ fn mesh_priority(component: u32) -> u32 {
 /// `sdp` with each mesh (`fd…`) candidate's priority lowered to
 /// [`mesh_priority`]. The far side ranks pairs by the priorities we send,
 /// so it then prefers any other direct path to the mesh.
+/// A description's candidates as `address:port type`, for the log.
+fn candidate_lines(sdp: &str) -> String {
+    let list: Vec<String> = sdp
+        .lines()
+        .filter_map(|l| l.strip_prefix("a=candidate:"))
+        .map(|c| {
+            let f: Vec<&str> = c.split(' ').collect();
+            format!(
+                "{}:{} {}",
+                f.get(4).unwrap_or(&"?"),
+                f.get(5).unwrap_or(&"?"),
+                f.get(7).unwrap_or(&"?")
+            )
+        })
+        .collect();
+    if list.is_empty() {
+        "none".into()
+    } else {
+        list.join(", ")
+    }
+}
+
 pub(crate) fn demote_mesh_candidates(sdp: &str) -> String {
     let mut out = String::with_capacity(sdp.len());
     for line in sdp.split_inclusive('\n') {
@@ -776,6 +805,11 @@ impl Session {
                     );
                     return;
                 }
+                tracing::debug!(
+                    signal = kind,
+                    candidates = %candidate_lines(&payload.description.sdp),
+                    "webrtc: description received"
+                );
                 if kind == "offer" {
                     self.on_offer(peer, payload).await;
                 } else {
@@ -986,8 +1020,12 @@ impl Session {
 
     /// Wait for ICE gathering, bounded: non-trickle signaling sends the
     /// whole description once.
-    async fn gathered(mut rx: watch::Receiver<bool>) {
-        let _ = tokio::time::timeout(GATHER_TIMEOUT, rx.wait_for(|done| *done)).await;
+    async fn gathered(&self, mut rx: watch::Receiver<bool>) {
+        let cap = match self.route {
+            Route::Neighborhood { .. } => NEIGHBORHOOD_GATHER_TIMEOUT,
+            Route::Relays(_) => GATHER_TIMEOUT,
+        };
+        let _ = tokio::time::timeout(cap, rx.wait_for(|done| *done)).await;
     }
 
     async fn send_description(
@@ -997,6 +1035,11 @@ impl Session {
         desc: RTCSessionDescription,
     ) {
         let kind = desc.sdp_type.to_string();
+        tracing::debug!(
+            signal = %kind,
+            candidates = %candidate_lines(&desc.sdp),
+            "webrtc: description sent"
+        );
         let payload = SignalPayload {
             version: 1,
             signal_id: signal_id.to_string(),
@@ -1050,7 +1093,7 @@ impl Session {
         if pc.set_local_description(offer).await.is_err() {
             return failed(self).await;
         }
-        Self::gathered(gathered).await;
+        self.gathered(gathered).await;
         if let Some(desc) = pc.local_description().await {
             self.send_description(peer, &signal_id, desc).await;
         }
@@ -1116,7 +1159,7 @@ impl Session {
                 tokio::spawn(ping::run(dc, true));
             }
         }
-        Self::gathered(gathered).await;
+        self.gathered(gathered).await;
         if let Some(desc) = pc.local_description().await {
             self.send_description(peer, &payload.signal_id, desc).await;
         }
