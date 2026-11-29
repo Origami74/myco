@@ -108,7 +108,11 @@ impl LoopbackNet {
 
     /// Sessions open on the net.
     pub fn sessions(&self) -> usize {
-        self.state.lock().unwrap().endpoints.len()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .endpoints
+            .len()
     }
 
     /// Join `pair` if both sides have said yes.
@@ -143,7 +147,10 @@ impl LoopbackNet {
     fn open(&self, pubkey: &str, spec: OpenSpec, events: LinkEvents) -> u64 {
         let mut out = Outbox::new();
         let id = {
-            let mut net = self.state.lock().unwrap();
+            let mut net = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             net.next += 1;
             let id = net.next;
             let me = Endpoint {
@@ -162,8 +169,12 @@ impl LoopbackNet {
                 let k = key(id, other);
                 let mut pair = Pair::default();
                 for side in [k.0, k.1] {
-                    let ep = &net.endpoints[&side];
-                    let peer = &net.endpoints[&if side == k.0 { k.1 } else { k.0 }];
+                    let other_side = if side == k.0 { k.1 } else { k.0 };
+                    let (Some(ep), Some(peer)) =
+                        (net.endpoints.get(&side), net.endpoints.get(&other_side))
+                    else {
+                        continue;
+                    };
                     let ok = !ep.spec.napplet_admits;
                     if side == k.0 {
                         pair.low_ok = ok;
@@ -191,7 +202,10 @@ impl LoopbackNet {
 
     fn send(&self, from: u64, payload: Payload) -> Result<(), &'static str> {
         let out: Outbox = {
-            let net = self.state.lock().unwrap();
+            let net = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(me) = net.endpoints.get(&from) else {
                 return Err(PEER_UNAVAILABLE);
             };
@@ -220,7 +234,10 @@ impl LoopbackNet {
     fn admit(&self, by: u64, pubkey: &str, accept: bool) {
         let mut out = Outbox::new();
         {
-            let mut net = self.state.lock().unwrap();
+            let mut net = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let target = net
                 .pairs
                 .keys()
@@ -235,7 +252,9 @@ impl LoopbackNet {
             let Some(k) = target else { return };
             let other = if k.0 == by { k.1 } else { k.0 };
             if accept {
-                let pair = net.pairs.get_mut(&k).unwrap();
+                let Some(pair) = net.pairs.get_mut(&k) else {
+                    return;
+                };
                 if k.0 == by {
                     pair.low_ok = true;
                 } else {
@@ -243,9 +262,14 @@ impl LoopbackNet {
                 }
                 Self::maybe_join(&mut net, k, &mut out);
             } else {
-                let pair = net.pairs.remove(&k).unwrap();
-                let me = net.endpoints[&by].pubkey.clone();
-                let peer = &net.endpoints[&other];
+                let Some(pair) = net.pairs.remove(&k) else {
+                    return;
+                };
+                let (Some(me), Some(peer)) = (net.endpoints.get(&by), net.endpoints.get(&other))
+                else {
+                    return;
+                };
+                let me = me.pubkey.clone();
                 // A refusal after joining is a goodbye; before, a rejection.
                 let event = if pair.joined {
                     LinkEvent::Left { pubkey: me }
@@ -264,7 +288,10 @@ impl LoopbackNet {
     fn close(&self, id: u64) {
         let mut out = Outbox::new();
         {
-            let mut net = self.state.lock().unwrap();
+            let mut net = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(me) = net.endpoints.remove(&id) else {
                 return;
             };
@@ -276,7 +303,7 @@ impl LoopbackNet {
                     .filter(|k| k.0 == id || k.1 == id)
                     .collect();
                 ks.into_iter()
-                    .map(|k| (k, net.pairs.remove(&k).unwrap()))
+                    .filter_map(|k| net.pairs.remove(&k).map(|pair| (k, pair)))
                     .collect()
             };
             let mut told = HashSet::new();

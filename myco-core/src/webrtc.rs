@@ -249,6 +249,8 @@ struct Description {
 #[async_trait]
 impl WebrtcTransport for CoreWebrtc {
     async fn open(&self, spec: OpenSpec, events: LinkEvents) -> Result<Opened, &'static str> {
+        // Where later work runs, whatever thread asks for it.
+        let rt = tokio::runtime::Handle::try_current().map_err(|_| SIGNALING_UNAVAILABLE)?;
         // A neighborhood signals only inside it, never on relays.
         let neighborhood = match (&spec.signaling.neighborhood, &self.neighbors) {
             (Some(address), Some(host)) => Some((host.clone(), address.clone())),
@@ -337,7 +339,7 @@ impl WebrtcTransport for CoreWebrtc {
             state: Mutex::new(State::default()),
             stop: watch::channel(false).0,
             opened: std::time::Instant::now(),
-            rt: tokio::runtime::Handle::current(),
+            rt,
         });
 
         let filter = match &session.room_hash {
@@ -382,7 +384,11 @@ impl WebrtcTransport for CoreWebrtc {
             }
             None => {
                 let held = self.relays.listen(&listen, vec![filter], deliver).await;
-                session.state.lock().unwrap().listen = Some(held);
+                session
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .listen = Some(held);
             }
         }
         session.clone().start_announcing();
@@ -474,7 +480,13 @@ impl Session {
     }
 
     fn needs_admission(&self, peer: &PublicKey) -> bool {
-        self.spec.napplet_admits && !self.state.lock().unwrap().admitted.contains(peer)
+        self.spec.napplet_admits
+            && !self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admitted
+                .contains(peer)
     }
 
     /// Presence, re-announced with back-off until a direct session's peer
@@ -496,7 +508,7 @@ impl Session {
                     let joined = session
                         .state
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .peers
                         .values()
                         .any(|p| p.joined);
@@ -519,9 +531,12 @@ impl Session {
     }
 
     fn base_tags(&self, kind: &str) -> Vec<Tag> {
-        let mut tags = vec![Tag::parse(["type", kind]).unwrap()];
+        let mut tags = vec![Tag::custom(nostr::TagKind::custom("type"), [kind])];
         if let Some(hash) = &self.room_hash {
-            tags.push(Tag::parse(["r", hash.as_str()]).unwrap());
+            tags.push(Tag::custom(
+                nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::R)),
+                [hash.as_str()],
+            ));
         }
         tags
     }
@@ -590,7 +605,10 @@ impl Session {
             return;
         }
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.seen.contains(&event.id) {
                 return;
             }
@@ -637,7 +655,12 @@ impl Session {
         if !self.needs_admission(peer) {
             return false;
         }
-        let first = self.state.lock().unwrap().requested.insert(*peer);
+        let first = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requested
+            .insert(*peer);
         if first {
             self.emit(LinkEvent::Request {
                 pubkey: peer.to_hex(),
@@ -649,7 +672,10 @@ impl Session {
 
     async fn on_connect(self: Arc<Self>, peer: PublicKey) {
         {
-            let state = self.state.lock().unwrap();
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.peers.contains_key(&peer)
                 || state.connecting.contains(&peer)
                 || state.peers.len() >= MAX_PEERS
@@ -669,7 +695,12 @@ impl Session {
         if self.me.to_hex() < peer.to_hex() {
             self.offer(peer).await;
         } else {
-            let first = self.state.lock().unwrap().acked.insert(peer);
+            let first = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .acked
+                .insert(peer);
             if first {
                 self.publish_presence("connect", Some(peer)).await;
             }
@@ -691,7 +722,10 @@ impl Session {
     /// Reserve `peer` for a new connection: `None` if one exists or is
     /// being made, or the session is full or closed.
     fn reserve(&self, peer: PublicKey) -> Option<u64> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closed.load(Ordering::SeqCst)
             || state.peers.contains_key(&peer)
             || state.connecting.contains(&peer)
@@ -711,7 +745,10 @@ impl Session {
         conn: u64,
         made: Option<(Arc<dyn PeerConnection>, String)>,
     ) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.connecting.remove(&peer);
         let Some((pc, signal_id)) = made else {
             return false;
@@ -863,7 +900,10 @@ impl Session {
 
     async fn on_offer(self: Arc<Self>, peer: PublicKey, payload: SignalPayload) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.peers.contains_key(&peer)
                 || state.connecting.contains(&peer)
                 || state.peers.len() >= MAX_PEERS
@@ -913,7 +953,10 @@ impl Session {
 
     async fn on_answer(self: Arc<Self>, peer: PublicKey, payload: SignalPayload) {
         let (pc, conn) = {
-            let state = self.state.lock().unwrap();
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match state.peers.get(&peer) {
                 Some(p) if p.signal_id == payload.signal_id => (p.pc.clone(), p.conn),
                 _ => return,
@@ -935,7 +978,10 @@ impl Session {
     fn attach(self: &Arc<Self>, peer: PublicKey, conn: u64, dc: Arc<dyn DataChannel>) {
         let (tx, mut rx) = mpsc::channel::<Payload>(SEND_QUEUE);
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match state.peers.get_mut(&peer) {
                 Some(p) if p.conn == conn => p.tx = Some(tx),
                 _ => return,
@@ -962,7 +1008,10 @@ impl Session {
                 match event {
                     DataChannelEvent::OnOpen => {
                         let first = {
-                            let mut state = session.state.lock().unwrap();
+                            let mut state = session
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             match state.peers.get_mut(&peer) {
                                 Some(p) if p.conn == conn && !p.joined => {
                                     p.joined = true;
@@ -1007,7 +1056,10 @@ impl Session {
     async fn log_path(&self, peer: PublicKey, conn: u64) {
         use webrtc::peer_connection::{RTCStatsReportEntry, StatsSelector};
         let pc = {
-            let state = self.state.lock().unwrap();
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match state.peers.get(&peer) {
                 Some(p) if p.conn == conn => p.pc.clone(),
                 _ => return,
@@ -1069,7 +1121,10 @@ impl Session {
     /// only if that is still the peer's connection.
     async fn drop_peer(&self, peer: &PublicKey, conn: Option<u64>, failed: bool) {
         let gone = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match state.peers.get(peer) {
                 Some(p) if conn.is_none_or(|c| c == p.conn) => state.peers.remove(peer),
                 _ => None,
@@ -1090,7 +1145,10 @@ impl Session {
     }
 
     fn send(&self, payload: Payload) -> Result<(), &'static str> {
-        let state = self.state.lock().unwrap();
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut any = false;
         for p in state.peers.values().filter(|p| p.joined) {
             if let Some(tx) = &p.tx {
@@ -1108,7 +1166,10 @@ impl Session {
 
     async fn admit(self: Arc<Self>, peer: PublicKey, accept: bool) {
         let held = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.requested.remove(&peer);
             let held = state.held_offers.remove(&peer);
             if accept {
@@ -1134,7 +1195,10 @@ impl Session {
         }
         let _ = self.stop.send(true);
         let (peers, listen) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 state.peers.drain().map(|(_, p)| p).collect::<Vec<_>>(),
                 state.listen.take(),

@@ -53,6 +53,10 @@ pub(super) fn parse<'a>(
     }
     let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let udp = packet.get(40..40 + payload_len)?;
+    // A peer chooses every byte here: no index before its length is known.
+    if udp.len() < 8 {
+        return None;
+    }
     let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
     if udp_len < 8 || udp_len != udp.len() {
         return None;
@@ -319,5 +323,12 @@ mod tests {
         assert!(parse(&zero, &b).is_none(), "IPv6 needs a checksum");
         assert!(parse(&good, &a).is_none(), "not to us");
         assert!(parse(&good[..good.len() - 1], &b).is_none(), "truncated");
+        // A payload length shorter than a UDP header, with the bytes behind
+        // it: refused, not a panic.
+        for short in 0..8u16 {
+            let mut p = good.clone();
+            p[4..6].copy_from_slice(&short.to_be_bytes());
+            assert!(parse(&p, &b).is_none(), "payload length {short}");
+        }
     }
 }

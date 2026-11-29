@@ -349,7 +349,9 @@ mod shared {
         /// Take this socket off the list: no new subscription joins it.
         pub(super) fn retire(&self) {
             self.dead.store(true, Ordering::SeqCst);
-            let mut hubs = HUBS.lock().unwrap();
+            let mut hubs = HUBS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(list) = hubs.get_mut(&self.key) {
                 list.retain(|h| !std::ptr::eq(Arc::as_ptr(h), self));
                 if list.is_empty() {
@@ -384,7 +386,9 @@ mod shared {
     /// do not all crowd onto one.
     pub(super) fn hub(link: &Link, n: NeighborhoodId) -> Arc<Hub> {
         let key = (link.id.clone(), n);
-        let mut hubs = HUBS.lock().unwrap();
+        let mut hubs = HUBS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let list = hubs.entry(key.clone()).or_default();
         if let Some(hub) = list.iter().find(|h| {
             !h.dead.load(Ordering::SeqCst) && h.subs.load(Ordering::SeqCst) < SUBS_PER_SOCKET

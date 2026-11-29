@@ -281,7 +281,10 @@ impl Webrtc {
         let scope = session.work().session();
         let id = scope.id()?;
         let push = session.streamer()?.push.clone();
-        let mut windows = self.windows.lock().unwrap();
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(window) = windows.get(&id) {
             return Some(window.clone());
         }
@@ -303,15 +306,28 @@ impl Webrtc {
 
     fn existing_window(&self, session: &Session) -> Option<Arc<Window>> {
         let id = session.work().session().id()?;
-        self.windows.lock().unwrap().get(&id).cloned()
+        self.windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned()
     }
 
     /// Close every session of `window` now, telling each peer. A host calls
     /// this when it closes the window.
     pub fn end_window(&self, window: u64) {
-        let gone = self.windows.lock().unwrap().remove(&window);
+        let gone = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&window);
         if let Some(window) = gone {
-            let sessions: Vec<_> = window.sessions.lock().unwrap().drain().collect();
+            let sessions: Vec<_> = window
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain()
+                .collect();
             for (_, live) in sessions {
                 live.shut(None);
             }
@@ -322,9 +338,14 @@ impl Webrtc {
     pub fn open_sessions(&self) -> usize {
         self.windows
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .map(|w| w.sessions.lock().unwrap().len())
+            .map(|w| {
+                w.sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+            })
             .sum()
     }
 }
@@ -372,7 +393,10 @@ impl Live {
 
     /// Push the open result, then everything held, in that order.
     fn release(&self, result: Envelope) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (self.push)(result);
         for frame in state.held.drain(..) {
             (self.push)(frame);
@@ -384,7 +408,10 @@ impl Live {
     /// delivered.
     fn shut(&self, reason: Option<&str>) {
         let link = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.closed {
                 return;
             }
@@ -399,12 +426,19 @@ impl Live {
 
     fn forget(&self) {
         if let Some(window) = self.window.upgrade() {
-            window.sessions.lock().unwrap().remove(&self.id);
+            window
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
         }
     }
 
     fn on_event(&self, event: LinkEvent) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             return;
         }
@@ -744,7 +778,10 @@ async fn open(ctx: &NapContext, session: &Session, message: &Envelope) -> Outcom
         state: Mutex::new(LiveState::default()),
     });
     {
-        let mut sessions = window.sessions.lock().unwrap();
+        let mut sessions = window
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if sessions.len() >= MAX_SESSIONS_PER_WINDOW {
             return refuse(SESSION_LIMIT);
         }
@@ -768,7 +805,10 @@ async fn open(ctx: &NapContext, session: &Session, message: &Envelope) -> Outcom
     };
     let link: Arc<dyn WebrtcLink> = Arc::from(opened.link);
     {
-        let mut state = live.state.lock().unwrap();
+        let mut state = live
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             // The window closed, or the transport gave up, while opening.
             drop(state);
@@ -797,7 +837,10 @@ async fn open(ctx: &NapContext, session: &Session, message: &Envelope) -> Outcom
         result["identity"] = json!(identity.as_str());
     }
     {
-        let state = live.state.lock().unwrap();
+        let state = live
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.open {
             result["state"] = json!("open");
         }
@@ -840,7 +883,7 @@ fn find(
     let live = window
         .sessions
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(id)
         .cloned()
         .ok_or(SESSION_NOT_FOUND)?;
@@ -874,7 +917,10 @@ fn send(ctx: &NapContext, session: &Session, message: &Envelope, bytes: bool) ->
         return message.to_error(PAYLOAD_TOO_LARGE);
     }
     let link = {
-        let state = live.state.lock().unwrap();
+        let state = live
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             return message.to_error(SESSION_CLOSED);
         }
@@ -923,7 +969,10 @@ fn admit(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
         return message.to_error(INVALID_REQUEST);
     };
     let link = {
-        let mut state = live.state.lock().unwrap();
+        let mut state = live
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             return message.to_error(SESSION_CLOSED);
         }
