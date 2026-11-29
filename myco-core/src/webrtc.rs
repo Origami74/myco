@@ -22,8 +22,8 @@
 //!
 //! Energy: nothing here polls. Relay listens are pushed, peer and channel
 //! state are webrtc-rs callbacks, and stats are not gathered. The one timer
-//! re-announces presence, backing off from 2 s to a minute, and stops once a
-//! direct session's peer has joined.
+//! re-announces presence, backing off from 2 s to a minute, and announces
+//! nothing (signs nothing) while a peer is joined.
 //!
 //! Relays: the user's own (NIP-65, as the outbox holds it), the peer's inbox
 //! for a direct session, and the napplet's hints; the configured relays when
@@ -64,7 +64,12 @@ pub(crate) const KIND_SIGNAL: u16 = 25050;
 /// A signal older (or newer) than this is ignored.
 const SIGNAL_MAX_AGE: u64 = 5 * 60;
 /// How long an offer or answer waits for ICE gathering.
-const GATHER_TIMEOUT: Duration = Duration::from_secs(8);
+///
+/// Short on purpose: host and mesh candidates are there at once, and a STUN
+/// server that answers at all answers within a second. A STUN request that
+/// never returns (offline, or through the mesh socket) must not hold the
+/// offer back, and a signer app's prompt comes after this.
+const GATHER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a publish may wait for a relay's `OK`.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Presence re-announcing: first gap, and the longest.
@@ -477,18 +482,24 @@ impl Session {
                     let Some(session) = weak.upgrade() else {
                         return;
                     };
-                    let done = matches!(session.spec.scope, Scope::Direct { .. })
-                        && session
-                            .state
-                            .lock()
-                            .unwrap()
-                            .peers
-                            .values()
-                            .any(|p| p.joined);
-                    if done || session.closed.load(Ordering::SeqCst) {
+                    if session.closed.load(Ordering::SeqCst) {
                         return;
                     }
-                    session.publish_presence("connect", None).await;
+                    let joined = session
+                        .state
+                        .lock()
+                        .unwrap()
+                        .peers
+                        .values()
+                        .any(|p| p.joined);
+                    if joined {
+                        // Someone is here: nothing to announce, and nothing
+                        // to sign. Looked at again once a minute, so a
+                        // session whose peers all left announces again.
+                        gap = ANNOUNCE_MAX;
+                    } else {
+                        session.publish_presence("connect", None).await;
+                    }
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(gap) => {}
