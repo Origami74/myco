@@ -97,7 +97,7 @@ async fn reveal_one(
     }
     // Verified last, being the dearest check: a forged event naming the user
     // could otherwise carry someone else's ciphertext here to be read.
-    let Ok(parsed) = serde_json::from_value::<nostr::Event>(event.clone()) else {
+    let Ok(parsed) = <nostr::Event as serde::Deserialize>::deserialize(&*event) else {
         return;
     };
     if parsed.verify().is_err() {
