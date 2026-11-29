@@ -92,6 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server announcements. Unused capability payloads no longer add cloning or
   JSON-allocation work; newest-event, pricing and server metadata behavior is
   unchanged.
+### Performance
+
+- Validate napplet intent payload sizes without allocating a serialized copy;
+  stop serialization at the existing 64 KiB limit without changing refusal replies.
 
 ### Added
 
