@@ -337,6 +337,7 @@ impl WebrtcTransport for CoreWebrtc {
             state: Mutex::new(State::default()),
             stop: watch::channel(false).0,
             opened: std::time::Instant::now(),
+            rt: tokio::runtime::Handle::current(),
         });
 
         let filter = match &session.room_hash {
@@ -455,6 +456,10 @@ struct Session {
     stop: watch::Sender<bool>,
     /// When the session was opened: how long joining took, for the log.
     opened: std::time::Instant,
+    /// The runtime the session was opened on. The window calls `admit` and
+    /// `close` from its own thread, outside any runtime (closing a window
+    /// runs on Kotlin's main thread), so work they start goes here.
+    rt: tokio::runtime::Handle,
 }
 
 impl Session {
@@ -1211,12 +1216,14 @@ impl WebrtcLink for SessionLink {
             return;
         };
         let session = self.0.clone();
-        tokio::spawn(async move { session.admit(peer, accept).await });
+        self.0
+            .rt
+            .spawn(async move { session.admit(peer, accept).await });
     }
 
     fn close(&self, _reason: Option<&str>) {
         let session = self.0.clone();
-        tokio::spawn(async move { session.close().await });
+        self.0.rt.spawn(async move { session.close().await });
     }
 }
 
@@ -1226,9 +1233,7 @@ impl Drop for SessionLink {
         // so no connection or listen outlives it.
         if !self.0.closed.load(Ordering::SeqCst) {
             let session = self.0.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move { session.close().await });
-            }
+            self.0.rt.spawn(async move { session.close().await });
         }
     }
 }

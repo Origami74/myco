@@ -415,3 +415,36 @@ async fn two_devices_connect_over_the_mesh_alone() {
         }
     );
 }
+
+/// A window closes on Kotlin's main thread, outside any runtime: closing,
+/// admitting and dropping a session from such a thread must not panic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_closed_from_a_thread_with_no_runtime() {
+    let relay = Arc::new(Relay::default());
+    let ka = Keys::generate();
+    let da = device(&relay, &ka);
+    let mut s = spec(room("r1"));
+    s.napplet_admits = true;
+    let a = open(&da, s).await;
+    let link = a.link;
+    let peer = Keys::generate().public_key().to_hex();
+    std::thread::spawn(move || {
+        link.admit(&peer, false);
+        link.close(None);
+        drop(link);
+    })
+    .join()
+    .expect("no panic off the runtime");
+    // The close ran on the session's runtime: a disconnect went out.
+    for _ in 0..50 {
+        if relay
+            .sent_by(&ka)
+            .iter()
+            .any(|(kind, _)| kind == "disconnect")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the close never ran");
+}
