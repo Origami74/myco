@@ -1026,17 +1026,25 @@ impl Links {
 
     /// The ephemeral links.
     pub fn ephemeral(&self) -> Vec<Link> {
-        self.all()
-            .into_iter()
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
             .filter(|l| l.ephemeral.is_some())
+            .cloned()
             .collect()
     }
 
     /// The ephemeral link with `device`, if there is one.
     pub fn ephemeral_with(&self, device: &str) -> Option<Link> {
-        self.ephemeral()
-            .into_iter()
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
             .find(|l| l.ephemeral.as_ref().is_some_and(|e| e.device == device))
+            .cloned()
     }
 
     /// Record that an ephemeral link's device is directly in reach, and how.
