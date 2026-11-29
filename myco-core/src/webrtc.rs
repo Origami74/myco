@@ -1088,7 +1088,9 @@ impl Session {
             report.iter().find_map(|e| match e {
                 RTCStatsReportEntry::LocalCandidate(c)
                 | RTCStatsReportEntry::RemoteCandidate(c)
-                    if c.stats.id == id =>
+                    // Candidate entries are named `RTC…IceCandidate_<id>`;
+                    // the pair names the bare `<id>`.
+                    if c.stats.id == id || c.stats.id.ends_with(&format!("_{id}")) =>
                 {
                     Some(format!(
                         "{:?} {}:{}",
@@ -1110,8 +1112,10 @@ impl Session {
         tracing::info!(
             joined_ms = self.opened.elapsed().as_millis() as u64,
             rtt_ms = (pair.current_round_trip_time * 1000.0).round() as u64,
-            local = candidate(&pair.local_candidate_id).unwrap_or_default(),
-            remote = candidate(&pair.remote_candidate_id).unwrap_or_default(),
+            local = candidate(&pair.local_candidate_id)
+                .unwrap_or_else(|| pair.local_candidate_id.clone()),
+            remote = candidate(&pair.remote_candidate_id)
+                .unwrap_or_else(|| pair.remote_candidate_id.clone()),
             "webrtc: connected"
         );
     }
