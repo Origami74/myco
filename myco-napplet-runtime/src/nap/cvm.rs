@@ -1439,11 +1439,15 @@ fn servers_of(kinds: &[u16], events: Vec<Event>) -> Vec<Found> {
         if !kinds.contains(&k) {
             continue;
         }
-        let slot = newest
-            .entry((event.pubkey, k))
-            .or_insert_with(|| event.clone());
-        if event.created_at > slot.created_at {
-            *slot = event;
+        match newest.entry((event.pubkey, k)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(event);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if event.created_at > slot.get().created_at {
+                    slot.insert(event);
+                }
+            }
         }
     }
     for ((pubkey, kind), event) in newest {
@@ -1460,9 +1464,9 @@ fn servers_of(kinds: &[u16], events: Vec<Event>) -> Vec<Found> {
         });
         found.newest = found.newest.max(event.created_at);
         found.priced |= priced(&event);
-        let content: Value = serde_json::from_str(&event.content).unwrap_or(Value::Null);
         match kind {
             KIND_SERVER => {
+                let content: Value = serde_json::from_str(&event.content).unwrap_or(Value::Null);
                 let supports = event
                     .tags
                     .iter()

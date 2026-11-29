@@ -85,6 +85,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Napplet delivery ledgers set Bloom-filter bits directly instead of allocating
   temporary index vectors for each newly recorded event or blob. Filter growth,
   membership checks and the memory cap are unchanged.
+### Performance
+
+- CVM discovery moves already-owned announcements into its newest-event map
+  instead of cloning the first event in each slot, and parses JSON only for
+  server announcements. Unused capability payloads no longer add cloning or
+  JSON-allocation work; newest-event, pricing and server metadata behavior is
+  unchanged.
 
 ### Added
 
