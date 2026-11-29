@@ -84,79 +84,6 @@ const NEIGHBORHOOD_GATHER_TIMEOUT: Duration = Duration::from_millis(300);
 /// taken after this.
 const HOST_ACCEPTANCE_WAIT: Duration = Duration::from_millis(500);
 
-/// Label of the diagnostic channel between two Myco runtimes; see [`ping`].
-const PING_CHANNEL: &str = "myco-ping";
-
-/// A round trip between the two runtimes, below the napplet: the answering
-/// side pings four times a second, the other echoes, and the pinger logs the
-/// average and worst every 5 s. Shows how much of a napplet's round trip is
-/// the connection itself. Diagnostic; ends with the channel.
-mod ping {
-    use std::collections::VecDeque;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    use webrtc::data_channel::{DataChannel, DataChannelEvent};
-
-    const EVERY: Duration = Duration::from_millis(250);
-    const REPORT: Duration = Duration::from_secs(5);
-
-    pub(super) async fn run(dc: Arc<dyn DataChannel>, pinger: bool) {
-        let mut open = false;
-        let mut next = 0u64;
-        let mut sent: VecDeque<(u64, Instant)> = VecDeque::new();
-        let (mut n, mut total, mut worst) = (0u32, Duration::ZERO, Duration::ZERO);
-        let mut since = Instant::now();
-        let mut tick = tokio::time::interval(EVERY);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                event = dc.poll() => match event {
-                    Some(DataChannelEvent::OnOpen) => open = true,
-                    Some(DataChannelEvent::OnMessage(m)) => {
-                        let text = String::from_utf8_lossy(&m.data);
-                        if let Some(id) = text.strip_prefix("ping ") {
-                            let _ = dc.send_text(&format!("pong {id}")).await;
-                        } else if let Some(id) = text.strip_prefix("pong ").and_then(|i| i.parse::<u64>().ok()) {
-                            while let Some((sent_id, at)) = sent.pop_front() {
-                                if sent_id == id {
-                                    let rtt = at.elapsed();
-                                    n += 1;
-                                    total += rtt;
-                                    worst = worst.max(rtt);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Some(DataChannelEvent::OnClose) | None => return,
-                    Some(_) => {}
-                },
-                _ = tick.tick(), if pinger && open => {
-                    if sent.len() >= 16 {
-                        sent.pop_front();
-                    }
-                    sent.push_back((next, Instant::now()));
-                    if dc.send_text(&format!("ping {next}")).await.is_err() {
-                        return;
-                    }
-                    next += 1;
-                    if since.elapsed() >= REPORT && n > 0 {
-                        tracing::info!(
-                            avg_ms = format!("{:.1}", total.as_secs_f64() * 1000.0 / f64::from(n)),
-                            max_ms = format!("{:.1}", worst.as_secs_f64() * 1000.0),
-                            n,
-                            "webrtc: runtime ping"
-                        );
-                        (n, total, worst) = (0, Duration::ZERO, Duration::ZERO);
-                        since = Instant::now();
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// A description's candidates as `address:port type`, for the log.
 fn candidate_lines(sdp: &str) -> String {
     let list: Vec<String> = sdp
@@ -413,11 +340,6 @@ struct SignalPayload {
     ordered: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_retransmits: Option<u32>,
-    /// Myco's, diagnostic: on an offer, "I'm Myco: open a `myco-ping`
-    /// channel and I'll answer it". Another runtime never sets it, so it
-    /// never sees that channel.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    myco_ping: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1077,7 +999,6 @@ impl Session {
             },
             ordered: (!self.spec.ordered).then_some(false),
             max_retransmits: self.spec.max_retransmits,
-            myco_ping: kind == "offer",
         };
         let Ok(plain) = serde_json::to_string(&payload) else {
             return;
@@ -1177,13 +1098,6 @@ impl Session {
         };
         if pc.set_local_description(answer).await.is_err() {
             return failed(self).await;
-        }
-        // Opens once the connection is up; no renegotiation, the offer
-        // already carries the data channels' transport.
-        if payload.myco_ping {
-            if let Ok(dc) = pc.create_data_channel(PING_CHANNEL, None).await {
-                tokio::spawn(ping::run(dc, true));
-            }
         }
         self.gathered(gathered).await;
         if let Some(desc) = pc.local_description().await {
@@ -1514,10 +1428,6 @@ impl PeerConnectionEventHandler for PeerHandler {
         };
         // Only the channel this session is for; anything else is closed.
         let label = dc.label().await.unwrap_or_default();
-        if label == PING_CHANNEL {
-            tokio::spawn(ping::run(dc, false));
-            return;
-        }
         let protocol = dc.protocol().await.unwrap_or_default();
         if label != session.spec.channel
             || protocol != session.spec.protocol.clone().unwrap_or_default()
