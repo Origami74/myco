@@ -352,7 +352,9 @@ fn signal_payloads_are_paja_shaped() {
         },
         ordered: None,
         max_retransmits: None,
+        myco_ping: false,
     };
+    // Without the ping flag, byte for byte what paja sends.
     assert_eq!(serde_json::to_string(&ours).unwrap(), paja);
 }
 
