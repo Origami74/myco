@@ -246,6 +246,13 @@ pub async fn pull_into(
 /// `filters`, then whatever it gets later, each verified event to `tx` as it
 /// arrives. Returns when the peer or the network ends it, or `tx` is closed.
 /// `on_open` is called once the subscription is up.
+///
+/// Every subscription following one link in one neighborhood shares a
+/// socket: each is its own `REQ` on it ([`SUBS_PER_SOCKET`] at most, a
+/// second socket past that). A peer allows only a few sockets per link, and
+/// a napplet following a neighborhood several ways at once (a lobby, a
+/// leaderboard, a call's signaling) would otherwise use them up and be
+/// refused (`429`), as well as paying a socket setup each.
 pub async fn follow(
     link: &Link,
     n: NeighborhoodId,
@@ -253,65 +260,270 @@ pub async fn follow(
     tx: tokio::sync::mpsc::Sender<Event>,
     on_open: impl FnOnce(),
 ) -> anyhow::Result<()> {
-    let mut last = anyhow::anyhow!("the peer offers no relay");
-    for url in relay_urls(link) {
-        let opened = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
-            let mut ws = open(link, &scoped(&url, n, 0)).await?;
-            let mut req = vec![serde_json::json!("REQ"), serde_json::json!("live")];
-            req.extend(
-                filters
-                    .iter()
-                    .map(|f| serde_json::to_value(f).unwrap_or_default()),
-            );
-            ws.send(Message::text(serde_json::Value::Array(req).to_string()))
-                .await?;
-            anyhow::Ok(ws)
-        })
-        .await;
-        let mut ws = match opened {
-            Ok(Ok(ws)) => ws,
-            Ok(Err(e)) => {
-                last = e;
-                continue;
-            }
-            Err(_) => {
-                last = anyhow::anyhow!("{url}: timed out");
-                continue;
-            }
+    let id = shared::next_id();
+    loop {
+        let hub = shared::hub(link, n);
+        let (opened_tx, opened) = tokio::sync::oneshot::channel();
+        let (ended_tx, ended) = tokio::sync::oneshot::channel();
+        let added = hub.cmds.send(shared::Cmd::Add {
+            id,
+            filters: filters.to_vec(),
+            tx: tx.clone(),
+            opened: opened_tx,
+            ended: ended_tx,
+        });
+        if added.is_err() {
+            // That socket was just ending: take (or make) another.
+            hub.retire();
+            continue;
+        }
+        let _leave = shared::Leave {
+            hub: hub.clone(),
+            id,
         };
-        on_open();
-        loop {
-            tokio::select! {
-                frame = ws.next() => {
-                    let Some(frame) = frame else { return Ok(()) };
-                    let Message::Text(text) = frame? else {
-                        continue;
+        let mut ended = ended;
+        tokio::select! {
+            up = opened => {
+                if up.is_err() {
+                    return match ended.await {
+                        Ok(result) => result.map_err(|e| anyhow::anyhow!(e)),
+                        Err(_) => Err(anyhow::anyhow!("the link's socket ended")),
                     };
-                    let v: serde_json::Value = serde_json::from_str(&text)?;
-                    match v[0].as_str() {
-                        Some("EVENT") => {
-                            if let Ok(e) = serde_json::from_value::<Event>(v[2].clone()) {
-                                // Waits when the keeper is behind: a peer
-                                // streaming faster than we store is slowed,
-                                // not buffered without end.
-                                if e.verify().is_ok() && tx.send(e).await.is_err() {
-                                    let _ = ws.close(None).await;
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        Some("CLOSED") => return Ok(()),
-                        _ => {}
-                    }
                 }
-                _ = tx.closed() => {
-                    let _ = ws.close(None).await;
-                    return Ok(());
+            }
+            result = &mut ended => {
+                return match result {
+                    Ok(result) => result.map_err(|e| anyhow::anyhow!(e)),
+                    Err(_) => Err(anyhow::anyhow!("the link's socket ended")),
+                };
+            }
+        }
+        on_open();
+        return match ended.await {
+            Ok(result) => result.map_err(|e| anyhow::anyhow!(e)),
+            Err(_) => Err(anyhow::anyhow!("the link's socket ended")),
+        };
+    }
+}
+
+/// Most `REQ`s one socket carries. The peer takes 16.
+pub const SUBS_PER_SOCKET: usize = 16;
+
+/// The shared sockets behind [`follow`].
+mod shared {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use nostr::{Event, Filter};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::super::id::NeighborhoodId;
+    use super::super::link::Link;
+    use super::{open, relay_urls, scoped, EXCHANGE_TIMEOUT, SUBS_PER_SOCKET};
+
+    pub(super) enum Cmd {
+        Add {
+            id: u64,
+            filters: Vec<Filter>,
+            tx: mpsc::Sender<Event>,
+            /// Fired once the `REQ` is on an open socket.
+            opened: oneshot::Sender<()>,
+            /// Fired when the subscription ends: `Ok` for an orderly end.
+            ended: oneshot::Sender<Result<(), String>>,
+        },
+        Remove(u64),
+    }
+
+    /// One shared socket to one link, in one neighborhood.
+    pub(super) struct Hub {
+        key: (String, NeighborhoodId),
+        pub(super) cmds: mpsc::UnboundedSender<Cmd>,
+        subs: AtomicUsize,
+        dead: AtomicBool,
+    }
+
+    impl Hub {
+        /// Take this socket off the list: no new subscription joins it.
+        pub(super) fn retire(&self) {
+            self.dead.store(true, Ordering::SeqCst);
+            let mut hubs = HUBS.lock().unwrap();
+            if let Some(list) = hubs.get_mut(&self.key) {
+                list.retain(|h| !std::ptr::eq(Arc::as_ptr(h), self));
+                if list.is_empty() {
+                    hubs.remove(&self.key);
                 }
             }
         }
     }
-    Err(last)
+
+    /// Leaves the hub when the follower goes, however it goes.
+    pub(super) struct Leave {
+        pub(super) hub: Arc<Hub>,
+        pub(super) id: u64,
+    }
+
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let _ = self.hub.cmds.send(Cmd::Remove(self.id));
+        }
+    }
+
+    type Hubs = HashMap<(String, NeighborhoodId), Vec<Arc<Hub>>>;
+    static HUBS: LazyLock<Mutex<Hubs>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    pub(super) fn next_id() -> u64 {
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A socket to `link` in `n` with room for one more subscription, made
+    /// if there is none. The place is taken at once, so concurrent callers
+    /// do not all crowd onto one.
+    pub(super) fn hub(link: &Link, n: NeighborhoodId) -> Arc<Hub> {
+        let key = (link.id.clone(), n);
+        let mut hubs = HUBS.lock().unwrap();
+        let list = hubs.entry(key.clone()).or_default();
+        if let Some(hub) = list.iter().find(|h| {
+            !h.dead.load(Ordering::SeqCst) && h.subs.load(Ordering::SeqCst) < SUBS_PER_SOCKET
+        }) {
+            hub.subs.fetch_add(1, Ordering::SeqCst);
+            return hub.clone();
+        }
+        let (cmds, rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(Hub {
+            key,
+            cmds,
+            subs: AtomicUsize::new(1),
+            dead: AtomicBool::new(false),
+        });
+        list.push(hub.clone());
+        tokio::spawn(run(hub.clone(), link.clone(), n, rx));
+        hub
+    }
+
+    struct Sub {
+        tx: mpsc::Sender<Event>,
+        ended: oneshot::Sender<Result<(), String>>,
+    }
+
+    fn req(id: u64, filters: &[Filter]) -> Message {
+        let mut req = vec![
+            serde_json::json!("REQ"),
+            serde_json::json!(format!("s{id}")),
+        ];
+        req.extend(
+            filters
+                .iter()
+                .map(|f| serde_json::to_value(f).unwrap_or_default()),
+        );
+        Message::text(serde_json::Value::Array(req).to_string())
+    }
+
+    /// Own one socket: open it, put each subscription on it, route what
+    /// comes back by subscription id, and end every subscription with it.
+    async fn run(
+        hub: Arc<Hub>,
+        link: Link,
+        n: NeighborhoodId,
+        mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    ) {
+        let mut ws = None;
+        let mut last = String::from("the peer offers no relay");
+        for url in relay_urls(&link) {
+            match tokio::time::timeout(EXCHANGE_TIMEOUT, open(&link, &scoped(&url, n, 0))).await {
+                Ok(Ok(socket)) => {
+                    ws = Some(socket);
+                    break;
+                }
+                Ok(Err(e)) => last = e.to_string(),
+                Err(_) => last = format!("{url}: timed out"),
+            }
+        }
+        let Some(mut ws) = ws else {
+            hub.retire();
+            // Everyone who asked to join hears why it failed.
+            cmds.close();
+            while let Some(cmd) = cmds.recv().await {
+                if let Cmd::Add { ended, .. } = cmd {
+                    let _ = ended.send(Err(last.clone()));
+                }
+            }
+            return;
+        };
+        let mut subs: HashMap<String, Sub> = HashMap::new();
+        let outcome: Result<(), String> = loop {
+            tokio::select! {
+                cmd = cmds.recv() => match cmd {
+                    Some(Cmd::Add { id, filters, tx, opened, ended }) => {
+                        if let Err(e) = ws.send(req(id, &filters)).await {
+                            let _ = ended.send(Err(e.to_string()));
+                            break Err(e.to_string());
+                        }
+                        let _ = opened.send(());
+                        subs.insert(format!("s{id}"), Sub { tx, ended });
+                    }
+                    Some(Cmd::Remove(id)) => {
+                        let key = format!("s{id}");
+                        if let Some(sub) = subs.remove(&key) {
+                            let _ = sub.ended.send(Ok(()));
+                            let close = serde_json::json!(["CLOSE", key]).to_string();
+                            let _ = ws.send(Message::text(close)).await;
+                        }
+                        hub.subs.fetch_sub(1, Ordering::SeqCst);
+                        if hub.subs.load(Ordering::SeqCst) == 0 {
+                            break Ok(());
+                        }
+                    }
+                    None => break Ok(()),
+                },
+                frame = ws.next() => {
+                    let text = match frame {
+                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(Message::Close(_))) | None => break Err("the peer closed the socket".into()),
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => break Err(e.to_string()),
+                    };
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                    let Some(key) = v[1].as_str() else { continue };
+                    match v[0].as_str() {
+                        Some("EVENT") => {
+                            let Some(sub) = subs.get(key) else { continue };
+                            let Ok(event) = serde_json::from_value::<Event>(v[2].clone()) else { continue };
+                            // Waits when that follower's keeper is behind: a
+                            // peer streaming faster than we store is slowed,
+                            // not buffered without end.
+                            if event.verify().is_ok() && sub.tx.send(event).await.is_err() {
+                                if let Some(sub) = subs.remove(key) {
+                                    let _ = sub.ended.send(Ok(()));
+                                }
+                            }
+                        }
+                        Some("CLOSED") => {
+                            if let Some(sub) = subs.remove(key) {
+                                let _ = sub.ended.send(Ok(()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        hub.retire();
+        let _ = ws.close(None).await;
+        for (_, sub) in subs.drain() {
+            let _ = sub.ended.send(outcome.clone());
+        }
+        // Anyone who queued a join meanwhile tries again elsewhere.
+        cmds.close();
+        while let Some(cmd) = cmds.recv().await {
+            if let Cmd::Add { ended, .. } = cmd {
+                let _ = ended.send(Err("the link's socket ended".into()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

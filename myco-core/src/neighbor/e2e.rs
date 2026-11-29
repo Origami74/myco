@@ -1658,3 +1658,28 @@ async fn joined_within(
         }
     }
 }
+
+/// More subscriptions on one neighborhood than a link allows sockets: they
+/// share one, so none is refused and every one sees what is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_subscriptions_share_one_socket_per_link() {
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let b = bob.neighbors.clone();
+    let mut feeds = Vec::new();
+    for _ in 0..6 {
+        feeds.push(b.subscribe(&app(), &bob_addr, kind1()).await.unwrap());
+    }
+    // Every follow is up before Alice says anything.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    alice
+        .neighbors
+        .publish(&app(), &alice_addr, note("to all six"))
+        .await
+        .unwrap();
+    for (i, feed) in feeds.iter_mut().enumerate() {
+        assert!(
+            next(feed, "to all six", 10).await,
+            "subscription {i} saw it"
+        );
+    }
+}

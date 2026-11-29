@@ -80,6 +80,11 @@ A subscription is replicated to the peers for as long as the napplet
 listens:
 
 - **On subscribe**, it opens on every reachable link carrying `n`.
+- **One socket per link and neighborhood.** Every subscription following a
+  link in `n` is its own `REQ` on one shared socket (16 at most, a second
+  socket past that), so a napplet following a neighborhood several ways at
+  once neither runs into the link's 4-socket limit nor pays a socket setup
+  for each.
 - **A peer who joins or comes back in reach** gets it too. A link starting,
   ending, changing what it carries, or answering again after
   2 min of silence wakes the subscription to check.
