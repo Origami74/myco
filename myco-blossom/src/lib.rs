@@ -29,6 +29,8 @@ use nsite_deck::seams::BlobStore;
 use sha2::{Digest, Sha256};
 
 pub mod server;
+mod verified_copy;
+pub use verified_copy::VerifiedCopy;
 
 /// A content-addressed blob store rooted at a directory.
 pub struct FsBlobStore {
@@ -178,6 +180,25 @@ impl FsBlobStore {
 
     fn blob_path(&self, sha256_hex: &str) -> PathBuf {
         self.root.join(sha256_hex)
+    }
+
+    /// Copy a blob to `dest`, verifying its hash with a fixed-size buffer.
+    /// Blocking disk I/O: call off async workers. Only verified bytes replace
+    /// the destination; missing or damaged blobs leave it untouched. Hash names
+    /// must be 64 ASCII hex digits (case-insensitive).
+    ///
+    /// The destination directory must be app-controlled: exclusive temporary
+    /// creation refuses existing files/symlinks, but cannot defend against a
+    /// hostile process replacing directory entries during the copy. On Unix,
+    /// the temporary and resulting file are owner-readable/writable only.
+    /// Rename is atomic, not a guarantee of durability across power loss.
+    pub fn copy_verified_to(&self, sha256_hex: &str, dest: &Path) -> anyhow::Result<VerifiedCopy> {
+        anyhow::ensure!(
+            sha256_hex.len() == 64 && sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "not a sha256: {sha256_hex}"
+        );
+        let hash = sha256_hex.to_ascii_lowercase();
+        verified_copy::copy(&self.blob_path(&hash), &hash, dest)
     }
 
     /// Where precompressed variants live: `<root>/zstd/<sha256>`, each the
