@@ -29,6 +29,8 @@
 //!
 //! [`RelayBackend`]: nsite_deck::seams::RelayBackend
 
+mod expiry_log;
+
 use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -256,13 +258,8 @@ impl RelayStore {
     /// and be lost with it. It is a few lines per live chat message.
     fn rewrite_expiring_log(&self) {
         let path = self.dir.join(EXPIRING_LOG);
-        let tmp = path.with_extension("log.tmp");
         let expiring = self.expiring.lock().unwrap();
-        let body: String = expiring
-            .iter()
-            .map(|(exp, id)| format!("{exp} {}\n", hex::encode(id)))
-            .collect();
-        if let Err(e) = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path)) {
+        if let Err(e) = expiry_log::rewrite(&path, &expiring) {
             tracing::warn!(error = %e, "relay store: could not rewrite the expiry log");
         }
     }

@@ -459,6 +459,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Reading one neighborhood no longer copies every neighborhood's settings.**
   Record and address-target lookups clone only the selected record, preserving
   current settings and existing address access checks.
+- **Expiry-log rewrites use bounded memory.** Relay sweeps stream the remaining
+  entries through a buffered writer instead of building the entire log in memory,
+  and flush it successfully before replacing the previous log.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up
