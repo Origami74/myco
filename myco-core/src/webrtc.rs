@@ -336,6 +336,7 @@ impl WebrtcTransport for CoreWebrtc {
             closed: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             stop: watch::channel(false).0,
+            opened: std::time::Instant::now(),
         });
 
         let filter = match &session.room_hash {
@@ -452,6 +453,8 @@ struct Session {
     state: Mutex<State>,
     /// Flipped once, when the session closes: stops the announcer.
     stop: watch::Sender<bool>,
+    /// When the session was opened: how long joining took, for the log.
+    opened: std::time::Instant,
 }
 
 impl Session {
@@ -994,6 +997,68 @@ impl Session {
         });
     }
 
+    /// Say once, at connect, which path ICE chose and its round trip. One
+    /// stats read per connection; nothing is sampled after.
+    async fn log_path(&self, peer: PublicKey, conn: u64) {
+        use webrtc::peer_connection::{RTCStatsReportEntry, StatsSelector};
+        let pc = {
+            let state = self.state.lock().unwrap();
+            match state.peers.get(&peer) {
+                Some(p) if p.conn == conn => p.pc.clone(),
+                _ => return,
+            }
+        };
+        let report = pc
+            .get_stats(std::time::Instant::now(), StatsSelector::None)
+            .await;
+        let selected = report.iter().find_map(|e| match e {
+            RTCStatsReportEntry::Transport(t) if !t.selected_candidate_pair_id.is_empty() => {
+                Some(t.selected_candidate_pair_id.clone())
+            }
+            _ => None,
+        });
+        let pair = report.iter().find_map(|e| match e {
+            RTCStatsReportEntry::IceCandidatePair(p)
+                if selected
+                    .as_deref()
+                    .map_or(p.nominated, |id| p.stats.id == id) =>
+            {
+                Some(p)
+            }
+            _ => None,
+        });
+        let candidate = |id: &str| {
+            report.iter().find_map(|e| match e {
+                RTCStatsReportEntry::LocalCandidate(c)
+                | RTCStatsReportEntry::RemoteCandidate(c)
+                    if c.stats.id == id =>
+                {
+                    Some(format!(
+                        "{:?} {}:{}",
+                        c.candidate_type,
+                        c.address.clone().unwrap_or_default(),
+                        c.port
+                    ))
+                }
+                _ => None,
+            })
+        };
+        let Some(pair) = pair else {
+            tracing::info!(
+                joined_ms = self.opened.elapsed().as_millis() as u64,
+                "webrtc: connected (no pair in the stats)"
+            );
+            return;
+        };
+        tracing::info!(
+            joined_ms = self.opened.elapsed().as_millis() as u64,
+            rtt_ms = (pair.current_round_trip_time * 1000.0).round() as u64,
+            local = candidate(&pair.local_candidate_id).unwrap_or_default(),
+            remote = candidate(&pair.remote_candidate_id).unwrap_or_default(),
+            "webrtc: connected"
+        );
+    }
+
     /// Forget `peer`: close its connection, and tell the napplet it left
     /// (or, if it never joined and `failed`, that it failed). With `conn`,
     /// only if that is still the peer's connection.
@@ -1095,6 +1160,11 @@ impl PeerConnectionEventHandler for PeerHandler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            if let Some(session) = self.session.upgrade() {
+                session.log_path(self.peer, self.conn).await;
+            }
+        }
         if matches!(
             state,
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed

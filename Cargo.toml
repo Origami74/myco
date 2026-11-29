@@ -61,7 +61,7 @@ sha2 = "0.10"
 # path plugs in. `ring` like the rest of the tree.
 # From our fork until webrtc-rs takes `with_udp_sockets` (FIPS host candidates):
 # 0.21.1 plus that one change.
-webrtc = { git = "https://github.com/Origami74/webrtc", rev = "4f057707faf417463b89af2c766b3d006cbc7022", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+webrtc = { git = "https://github.com/Origami74/webrtc", rev = "116e66276b65cf327f6bf6d13ffac47afd0045ac", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
