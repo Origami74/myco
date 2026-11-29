@@ -495,6 +495,17 @@ pub struct Link {
     pub ephemeral: Option<Ephemeral>,
 }
 
+/// Owned shell fields only: no link secrets, signed offers, or device metadata.
+/// Taking this snapshot releases the saved-store lock before reachability reads.
+pub(super) struct ShellLink {
+    pub id: String,
+    pub peer: String,
+    pub neighborhoods: BTreeSet<NeighborhoodId>,
+    pub name: Option<String>,
+    pub pending: Vec<Shared>,
+    pub ephemeral: bool,
+}
+
 /// What an ephemeral link remembers about its encounter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ephemeral {
@@ -840,6 +851,24 @@ impl Links {
             .unwrap()
             .get(link_id)
             .is_some_and(|t| t.elapsed() < REACHABLE_FOR)
+    }
+
+    /// Snapshot for the shell, in saved order, without cloning protocol state.
+    pub(super) fn shell_links(&self) -> Vec<ShellLink> {
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
+            .map(|l| ShellLink {
+                id: l.id.clone(),
+                peer: l.peer.clone(),
+                neighborhoods: l.neighborhoods.clone(),
+                name: l.name.clone(),
+                pending: l.pending.clone(),
+                ephemeral: l.ephemeral.is_some(),
+            })
+            .collect()
     }
 
     pub fn all(&self) -> Vec<Link> {
@@ -2304,6 +2333,201 @@ mod tests {
         assert!(a.relay_slot("other").is_some());
         drop(slots);
         assert!(a.relay_slot("l").is_some());
+    }
+
+    fn shell_fixture() -> (Links, PathBuf) {
+        let d = dir();
+        let links = Links::open(&d);
+        let club = NeighborhoodId::from_name("club");
+        let nearby = super::super::nearby::id();
+        let peer = "ab".repeat(32);
+        links.saved.lock().unwrap().links = vec![
+            Link {
+                id: "z-first".into(),
+                secret: "01".repeat(32),
+                peer: peer.clone(),
+                neighborhoods: BTreeSet::from([club, nearby]),
+                peer_offer: None,
+                name: None,
+                created: 1,
+                pending: vec![
+                    Shared {
+                        id: nearby,
+                        name: "Second id first".into(),
+                    },
+                    Shared {
+                        id: club,
+                        name: "First id second".into(),
+                    },
+                ],
+                ephemeral: Some(Ephemeral {
+                    device: "not displayed".into(),
+                }),
+            },
+            Link {
+                id: "a-second".into(),
+                secret: "02".repeat(32),
+                peer: peer.clone(),
+                neighborhoods: BTreeSet::from([club]),
+                peer_offer: None,
+                name: Some(String::new()),
+                created: 2,
+                pending: vec![],
+                ephemeral: None,
+            },
+            Link {
+                id: "empty".into(),
+                secret: "03".repeat(32),
+                peer,
+                neighborhoods: BTreeSet::new(),
+                peer_offer: None,
+                name: Some("Local name".into()),
+                created: 3,
+                pending: vec![],
+                ephemeral: None,
+            },
+        ];
+        (links, d)
+    }
+
+    #[test]
+    fn shell_view_preserves_order_names_memberships_pending_and_nearby_counts() {
+        use super::super::{extensions, store::Record, view};
+        let (links, d) = shell_fixture();
+        let club = NeighborhoodId::from_name("club");
+        let nearby = super::super::nearby::id();
+        let mut records = vec![
+            Record::new(nearby, "Nearby", true),
+            Record::new(club, "Club", false),
+            Record::new(NeighborhoodId::from_name("alone"), "Alone", false),
+        ];
+        records[1].policy.publish_hops = 1;
+        records[1].policy.backlog_hops = 4;
+        records[1].policy.blob_hops = 2;
+        records[1].policy.pass_on = false;
+        records[1]
+            .policy
+            .share_off
+            .insert(extensions::MYCO_RELEASE.into());
+        records[1]
+            .policy
+            .get_off
+            .insert(extensions::NSITE_UPDATES.into());
+        let v = view::build(&records, &links, false);
+        assert_eq!(
+            v.links.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            ["z-first", "a-second", "empty"]
+        );
+        assert_eq!(
+            v.links.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            ["peer abababab", "", "Local name"]
+        );
+        let memberships: Vec<_> = BTreeSet::from([club, nearby])
+            .iter()
+            .map(|n| n.to_hex())
+            .collect();
+        assert_eq!(v.links[0].neighborhoods, memberships);
+        assert_eq!(
+            v.links[0]
+                .pending
+                .iter()
+                .map(|p| (&p.id, p.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (&nearby.to_hex(), "Second id first"),
+                (&club.to_hex(), "First id second")
+            ]
+        );
+        assert!(v.links[0].ephemeral);
+        assert!(!v.links[1].ephemeral);
+        for (p, l) in v.peers.iter().zip(&v.links) {
+            assert_eq!(p.key, "ab".repeat(32)); // duplicate peer keys are not deduplicated
+            assert_eq!(p.link_id.as_deref(), Some(l.id.as_str()));
+            assert_eq!(p.name, l.name);
+            assert_eq!(p.neighborhoods, l.neighborhoods);
+            assert_eq!(p.nearby, l.ephemeral);
+            assert!(!p.reachable);
+        }
+        assert_eq!(
+            v.list
+                .iter()
+                .map(|n| (n.name.as_str(), n.links, n.nearby))
+                .collect::<Vec<_>>(),
+            [("Nearby", 1, true), ("Club", 2, false), ("Alone", 0, false)]
+        );
+        let c = &v.list[1];
+        assert_eq!(
+            (
+                c.auto_accept,
+                c.publish_hops,
+                c.backlog_hops,
+                c.blob_hops,
+                c.pass_on
+            ),
+            (false, 1, 4, 2, false)
+        );
+        assert_eq!(
+            c.share,
+            [extensions::NAPPLET_UPDATES, extensions::NSITE_UPDATES]
+        );
+        assert_eq!(
+            c.get,
+            [extensions::NAPPLET_UPDATES, extensions::MYCO_RELEASE]
+        );
+        assert_eq!((v.nearby.on, v.nearby.peers), (false, 1));
+        assert_eq!(v.nearby.id, nearby.to_hex());
+        assert!(v.nearby.secret.is_empty() && v.status.is_empty() && v.invite.is_none());
+        assert!(view::build(&records, &links, true).nearby.on);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn shell_snapshot_is_owned_and_releases_saved_before_reachability() {
+        let (links, d) = shell_fixture();
+        let snapshot = links.shell_links();
+        {
+            let mut saved = links
+                .saved
+                .try_lock()
+                .expect("snapshot must not retain saved lock");
+            saved.links[0].name = Some("Renamed".into());
+            saved.links[0].pending.clear();
+        }
+        assert_eq!(snapshot[0].name, None);
+        assert_eq!(snapshot[0].pending.len(), 2);
+        assert!(!links.reachable(&snapshot[0].id));
+        let fresh = super::super::view::build(&[], &links, false);
+        assert_eq!(fresh.links[0].name, "Renamed");
+        assert!(fresh.links[0].pending.is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn shell_view_reads_expired_reachability_without_saved_changes_or_notifications() {
+        let (links, d) = shell_fixture();
+        let mut watch = links.watch();
+        watch.borrow_and_update();
+        let before = links.saved.lock().unwrap().clone();
+        let build = || super::super::view::build(&[], &links, false);
+        assert!(!build().peers[0].reachable);
+        links
+            .seen
+            .lock()
+            .unwrap()
+            .insert("z-first".into(), std::time::Instant::now());
+        assert!(build().peers[0].reachable);
+        links.seen.lock().unwrap().insert(
+            "z-first".into(),
+            std::time::Instant::now() - REACHABLE_FOR - std::time::Duration::from_secs(1),
+        );
+        assert!(!build().peers[0].reachable);
+        assert_eq!(*links.saved.lock().unwrap(), before);
+        assert!(
+            !watch.has_changed().unwrap(),
+            "time expiry needs no mutation notification"
+        );
+        assert!(!d.join(FILE).exists(), "view reads must not persist");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

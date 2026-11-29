@@ -40,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Connected, unchanged gamepad input is compared directly against a detached
   snapshot without rebuilding arrays or serializing state each display frame.
   Native input is still sampled every frame; timestamp-only changes remain visible.
+### Performance
+
+- Build the shell's neighborhood view from an owned display-only link snapshot,
+  without cloning link secrets or signed service offers on each state poll.
+  Link ordering, pending shares, nearby counts and live reachability are unchanged.
 
 ### Added
 
