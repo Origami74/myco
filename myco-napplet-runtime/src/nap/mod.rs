@@ -126,10 +126,9 @@ pub fn deliveries_for(session: &Session, event: &Event) -> Vec<Envelope> {
 /// delivered, or that arrived twice, is skipped.
 pub(crate) fn deliveries_in(session: &Session, domain: &str, event: &Event) -> Vec<Envelope> {
     session
-        .matching_subscriptions_in(domain, event)
-        .into_iter()
-        .filter(|sub_id| session.first_sight(domain, sub_id, &event.id))
-        .map(|sub_id| event_frame(domain, sub_id, event))
+        .matching_subscription_keys_in(domain, event)
+        .filter(|key| session.first_sight_for(key, &event.id))
+        .map(|(_, sub_id)| event_frame(domain, sub_id.as_str(), event))
         .collect()
 }
 

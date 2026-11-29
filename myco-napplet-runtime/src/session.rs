@@ -458,12 +458,12 @@ impl Session {
     /// if it is. Live deliveries and the backlog share this, so a subscription
     /// is handed each event once. `false` for one that is not live.
     pub fn first_sight(&self, domain: &str, sub_id: &str, id: &nostr::EventId) -> bool {
-        let generation = self
-            .seen
-            .lock()
-            .unwrap()
-            .get(&(domain.to_string(), sub_id.to_string()))
-            .cloned();
+        self.first_sight_for(&(domain.to_string(), sub_id.to_string()), id)
+    }
+
+    /// Check a borrowed registration key without allocating a lookup key.
+    pub(crate) fn first_sight_for(&self, key: &(String, String), id: &nostr::EventId) -> bool {
+        let generation = self.seen.lock().unwrap().get(key).cloned();
         match generation {
             Some(generation) => sight(&mut generation.lock().unwrap(), id),
             None => false,
@@ -758,19 +758,30 @@ impl Session {
     /// The `subId`s in `domain` whose filters match `event`, subject to the
     /// same grant check as [`Session::matching_subscriptions`] — for `domain`.
     pub fn matching_subscriptions_in(&self, domain: &str, event: &Event) -> Vec<String> {
-        if !self.may_service(domain) {
-            return Vec::new();
-        }
+        self.matching_subscription_keys_in(domain, event)
+            .map(|(_, sub_id)| sub_id.clone())
+            .collect()
+    }
+
+    /// Borrow matching registration keys so duplicate live deliveries need no
+    /// owned ids or temporary lookup keys. Keep grant gating shared with the
+    /// public, owned-id API.
+    pub(crate) fn matching_subscription_keys_in<'a>(
+        &'a self,
+        domain: &'a str,
+        event: &'a Event,
+    ) -> impl Iterator<Item = &'a (String, String)> {
+        let allowed = self.may_service(domain);
         self.subscriptions
             .iter()
-            .filter(|((d, _), _)| d == domain)
-            .filter(|(_, filters)| {
+            .take_while(move |_| allowed)
+            .filter(move |((d, _), _)| d == domain)
+            .filter(move |(_, filters)| {
                 filters
                     .iter()
                     .any(|f| f.match_event(event, nostr::filter::MatchEventOptions::new()))
             })
-            .map(|((_, sub_id), _)| sub_id.clone())
-            .collect()
+            .map(|(key, _)| key)
     }
 
     /// Record the napplet's readiness signal.
