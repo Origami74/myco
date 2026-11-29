@@ -677,6 +677,12 @@ impl Session {
     }
 
     async fn publish(&self, tags: Vec<Tag>, content: String) {
+        let what = tags
+            .first()
+            .and_then(|t| t.content())
+            .unwrap_or_default()
+            .to_string();
+        let started = std::time::Instant::now();
         let builder = EventBuilder::new(Kind::Custom(KIND_SIGNAL), content).tags(tags);
         let Ok(event) = self.key.sign(builder, self.me).await else {
             tracing::debug!("webrtc: signaling not signed");
@@ -684,14 +690,17 @@ impl Session {
         };
         match &self.route {
             Route::Relays(relays) => {
-                if !self.relays.publish(relays, &event, PUBLISH_TIMEOUT).await {
-                    tracing::debug!("webrtc: no relay took a signal");
-                }
+                let ok = self.relays.publish(relays, &event, PUBLISH_TIMEOUT).await;
+                tracing::info!(signal = %what, ok, ms = started.elapsed().as_millis() as u64, "webrtc: signal sent to relays");
             }
             Route::Neighborhood { host, address } => {
-                if let Err(e) = host.publish(&self.spec.napplet, address, event).await {
-                    tracing::debug!("webrtc: the neighborhood took no signal: {}", e.as_str());
-                }
+                let result = host.publish(&self.spec.napplet, address, event).await;
+                tracing::info!(
+                    signal = %what,
+                    error = result.as_ref().err().map(|e| e.as_str()).unwrap_or(""),
+                    ms = started.elapsed().as_millis() as u64,
+                    "webrtc: signal sent to the neighborhood"
+                );
             }
         }
     }
@@ -707,6 +716,10 @@ impl Session {
         }
         let now = Timestamp::now().as_secs();
         if now.abs_diff(event.created_at.as_secs()) > SIGNAL_MAX_AGE {
+            tracing::info!(
+                age_s = now.abs_diff(event.created_at.as_secs()),
+                "webrtc: signal dropped: too old or from the future"
+            );
             return;
         }
         let tag = |name: &str| -> Vec<String> {
@@ -727,7 +740,9 @@ impl Session {
             return;
         }
         let peer = event.pubkey;
+        let what = tag("type").first().cloned().unwrap_or_default();
         if !self.allows(&peer) {
+            tracing::info!(signal = %what, "webrtc: signal dropped: peer not allowed");
             return;
         }
         {
@@ -738,6 +753,7 @@ impl Session {
             if state.seen.contains(&event.id) {
                 return;
             }
+            tracing::info!(signal = %what, "webrtc: signal received");
             if state.seen.len() >= SEEN_MEMORY {
                 state.seen.pop_front();
             }
@@ -754,6 +770,10 @@ impl Session {
                     return;
                 };
                 if !self.matches(&payload) || payload.description.kind != kind {
+                    tracing::info!(
+                        signal = kind,
+                        "webrtc: signal dropped: other channel or semantics"
+                    );
                     return;
                 }
                 if kind == "offer" {
@@ -806,6 +826,11 @@ impl Session {
                 || state.connecting.contains(&peer)
                 || state.peers.len() >= MAX_PEERS
             {
+                tracing::info!(
+                    known = state.peers.contains_key(&peer),
+                    connecting = state.connecting.contains(&peer),
+                    "webrtc: connect ignored: already connected or connecting"
+                );
                 return;
             }
         }
@@ -937,7 +962,7 @@ impl Session {
         let pc = match pc {
             Ok(pc) => pc,
             Err(e) => {
-                tracing::debug!("webrtc: peer connection not made: {e}");
+                tracing::warn!("webrtc: peer connection not made: {e}");
                 return None;
             }
         };
@@ -1041,9 +1066,15 @@ impl Session {
                 || state.connecting.contains(&peer)
                 || state.peers.len() >= MAX_PEERS
             {
+                tracing::info!(
+                    known = state.peers.contains_key(&peer),
+                    connecting = state.connecting.contains(&peer),
+                    "webrtc: offer ignored: already connected or connecting"
+                );
                 return;
             }
             if self.spec.napplet_admits && !state.admitted.contains(&peer) {
+                tracing::info!("webrtc: offer held until the napplet admits");
                 state.held_offers.insert(peer, payload);
                 drop(state);
                 self.hold_for_admission(&peer);
@@ -1322,6 +1353,7 @@ impl Session {
     }
 
     async fn admit(self: Arc<Self>, peer: PublicKey, accept: bool) {
+        tracing::info!(accept, "webrtc: napplet answered the request");
         let held = {
             let mut state = self
                 .state
