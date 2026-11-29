@@ -102,9 +102,9 @@
     }
     return fetch(blobBase + sha, { cache: 'no-store' }).then(function (response) {
       if (!response.ok) throw new Error('blob ' + response.status);
-      return response.arrayBuffer();
-    }).then(function (bytes) {
-      return new Blob([bytes], { type: type });
+      return response.blob();
+    }).then(function (blob) {
+      return blob.slice(0, blob.size, type);
     });
   }
 
