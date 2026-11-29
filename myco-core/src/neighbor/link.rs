@@ -506,6 +506,14 @@ pub(super) struct ShellLink {
     pub ephemeral: bool,
 }
 
+/// The owned fields needed by the peer directory, without offers or pending additions.
+pub struct DirectoryPeer {
+    pub id: String,
+    pub peer: String,
+    pub name: Option<String>,
+    pub ephemeral: bool,
+}
+
 /// What an ephemeral link remembers about its encounter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ephemeral {
@@ -944,6 +952,24 @@ impl Links {
             .iter()
             .filter(|l| l.neighborhoods.contains(&id))
             .cloned()
+            .collect()
+    }
+
+    /// Snapshot only the directory fields of links carrying `id`, in saved order.
+    /// The saved lock is released before the caller checks reachability or paths.
+    pub fn directory_peers(&self, id: NeighborhoodId) -> Vec<DirectoryPeer> {
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
+            .filter(|l| l.neighborhoods.contains(&id))
+            .map(|l| DirectoryPeer {
+                id: l.id.clone(),
+                peer: l.peer.clone(),
+                name: l.name.clone(),
+                ephemeral: l.ephemeral.is_some(),
+            })
             .collect()
     }
 

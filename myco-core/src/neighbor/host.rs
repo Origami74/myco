@@ -691,15 +691,15 @@ impl PeerDirectory for LinkPeers {
         };
         // Reachable when the link was in contact lately.
         links
-            .carrying(neighborhood.id)
+            .directory_peers(neighborhood.id)
             .into_iter()
             .map(|l| PeerView {
                 reachable: links.reachable(&l.id),
                 // A nearby peer's path is how it was last in reach.
                 link: l
                     .ephemeral
-                    .as_ref()
-                    .and_then(|_| links.last_direct(&l.id))
+                    .then(|| links.last_direct(&l.id))
+                    .flatten()
                     .map(|(_, reach)| reach.link_class()),
                 key: l.peer,
                 name: l.name,

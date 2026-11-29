@@ -342,6 +342,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads delivered files as Blobs, retaining the runtime's MIME type and the
   existing missing-file errors. Overlapping reads of the same file within
   one window share a body read; completed reads and failures are not cached.
+- **Lighter neighborhood peer lists.** Snapshot only matching peers' directory
+  fields instead of copying saved links' offers and pending additions. Peer
+  order, duplicate keys, nearby paths and reachability are unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
