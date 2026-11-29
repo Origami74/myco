@@ -2574,6 +2574,12 @@ impl AppRuntime {
         Some((self.neighbors()?, handle))
     }
 
+    /// The napplet host, if one was made; never makes one.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn napplet_host(&self) -> Option<Arc<crate::napplet::NappletHost>> {
+        self.napplet_host.clone()
+    }
+
     pub fn napplet_context(
         &mut self,
     ) -> Option<(Arc<crate::napplet::NappletHost>, tokio::runtime::Handle)> {

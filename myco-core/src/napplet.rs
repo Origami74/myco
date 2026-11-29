@@ -831,6 +831,45 @@ impl NappletHost {
     ///
     /// An unparseable frame yields nothing: the shell is trusted to tag frames,
     /// but what it relays came from the napplet and may be anything at all.
+    /// Answer a napplet's `webrtc.send` / `webrtc.sendBytes` on the calling
+    /// thread, or `None` when this frame is not one or answering it would
+    /// wait: the session is busy, or the call did not finish at once. The
+    /// window calls this from its main thread, so it never blocks; on `None`
+    /// it queues the frame for [`frame`](Self::frame) as usual.
+    ///
+    /// A send's work is a non-blocking hand-off to the peer's connection, and
+    /// the hops through the window's worker threads were most of the time
+    /// between a napplet sending and the message leaving the phone.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn frame_now(&self, session_id: &str, frame_json: &str) -> Option<Vec<ToShell>> {
+        use futures_util::FutureExt;
+        let ToRuntime::Napplet { message } = serde_json::from_str::<ToRuntime>(frame_json).ok()?
+        else {
+            return None;
+        };
+        if !matches!(
+            message.msg_type.as_str(),
+            "webrtc.send" | "webrtc.sendBytes"
+        ) {
+            return None;
+        }
+        let session = {
+            let sessions = self.sessions.try_lock().ok()?;
+            sessions.get(session_id)?.session.clone()
+        };
+        let mut snapshot = session.try_lock().ok()?.clone();
+        // A send either finishes here or has not sent anything: its handler
+        // hands the payload over without awaiting.
+        let out = dispatch(&self.ctx, &mut snapshot, &message).now_or_never()?;
+        Some(
+            out.envelopes()
+                .iter()
+                .cloned()
+                .map(ToShell::to_napplet)
+                .collect(),
+        )
+    }
+
     pub async fn frame(&self, session_id: &str, frame_json: &str) -> Vec<ToShell> {
         let Ok(frame) = serde_json::from_str::<ToRuntime>(frame_json) else {
             return Vec::new();

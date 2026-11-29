@@ -228,6 +228,9 @@ class NappletActivity : ComponentActivity() {
      * and logged, and the shim's own per-call timeout answers the call.
      */
     private val inbound = kotlinx.coroutines.channels.Channel<String>(INBOUND_CAPACITY)
+
+    /** `webrtc.send` frames queued and not yet answered; see the listener. */
+    private val queuedSends = java.util.concurrent.atomic.AtomicInteger(0)
     private var frameJob: kotlinx.coroutines.Job? = null
 
     /**
@@ -236,7 +239,11 @@ class NappletActivity : ComponentActivity() {
      * and later frames may overlap.
      */
     private suspend fun relay(frame: String, awaitingInit: Boolean = false): Boolean {
-        val replies = runCatching { client.nappletFrame(sessionId, frame) }.getOrDefault(emptyList())
+        val replies = try {
+            runCatching { client.nappletFrame(sessionId, frame) }.getOrDefault(emptyList())
+        } finally {
+            if (isWebrtcSend(frame)) queuedSends.decrementAndGet()
+        }
         // Sorted here, off the main thread: a reply can be a picture as
         // megabytes of base64, and parsing that on the main thread froze the
         // window for as long as a feed was loading pictures.
@@ -990,13 +997,27 @@ class NappletActivity : ComponentActivity() {
             if (!isMainFrame) return@addWebMessageListener
             replyChannel = replyProxy
             val frame = message.data ?: return@addWebMessageListener
+            // A WebRTC send is answered here, on the main thread: Rust hands it
+            // to the connection without waiting, or says it can't and the frame
+            // takes the queue. Only while no send waits in the queue, so sends
+            // never overtake each other.
+            if (queuedSends.get() == 0 && isWebrtcSend(frame)) {
+                val replies = runCatching { client.nappletFrameNow(sessionId, frame) }.getOrNull()
+                if (replies != null) {
+                    for (reply in replies) replyProxy.postMessage(reply)
+                    return@addWebMessageListener
+                }
+            }
+            val send = isWebrtcSend(frame)
+            if (send) queuedSends.incrementAndGet()
             // Never on this thread: a capability call can wait on the network
             // for seconds, and this is the main thread. Queued in arrival
             // order; the consumer decides what may overlap. A full queue drops
             // the frame rather than the memory: see [inbound].
             val queued = inbound.trySend(frame)
-            if (queued.isFailure && !queued.isClosed) {
-                Log.w(TAG, "napplet frame queue full; frame dropped")
+            if (queued.isFailure) {
+                if (send) queuedSends.decrementAndGet()
+                if (!queued.isClosed) Log.w(TAG, "napplet frame queue full; frame dropped")
             }
         }
 
@@ -1314,6 +1335,19 @@ class NappletActivity : ComponentActivity() {
                 if (obj.optString("channel") != "napplet") return null
                 obj.optJSONObject("message")?.optString("type")
             }.getOrNull()?.ifEmpty { null }
+
+        /**
+         * Whether an inbound frame is a napplet's `webrtc.send`/`sendBytes`.
+         * Cheap for every other frame: only one naming it and no bigger than a
+         * send can be is parsed.
+         */
+        private fun isWebrtcSend(frame: String): Boolean =
+            frame.length <= MAX_SEND_FRAME &&
+                frame.contains("\"webrtc.send") &&
+                relayedType(frame).let { it == "webrtc.send" || it == "webrtc.sendBytes" }
+
+        /** A send's payload is at most 64 KiB; base64 and the envelope on top. */
+        private const val MAX_SEND_FRAME = 96 * 1024
 
         /** Whether an inbound frame is a napplet's `resource.*` call. */
         private fun isResourceCall(frame: String): Boolean =
