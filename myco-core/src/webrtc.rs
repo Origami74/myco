@@ -668,11 +668,11 @@ impl Session {
         match &self.route {
             Route::Relays(relays) => {
                 let ok = self.relays.publish(relays, &event, PUBLISH_TIMEOUT).await;
-                tracing::info!(signal = %what, ok, ms = started.elapsed().as_millis() as u64, "webrtc: signal sent to relays");
+                tracing::debug!(signal = %what, ok, ms = started.elapsed().as_millis() as u64, "webrtc: signal sent to relays");
             }
             Route::Neighborhood { host, address } => {
                 let result = host.publish(&self.spec.napplet, address, event).await;
-                tracing::info!(
+                tracing::debug!(
                     signal = %what,
                     error = result.as_ref().err().map(|e| e.as_str()).unwrap_or(""),
                     ms = started.elapsed().as_millis() as u64,
@@ -730,7 +730,7 @@ impl Session {
             if state.seen.contains(&event.id) {
                 return;
             }
-            tracing::info!(signal = %what, "webrtc: signal received");
+            tracing::debug!(signal = %what, "webrtc: signal received");
             if state.seen.len() >= SEEN_MEMORY {
                 state.seen.pop_front();
             }
