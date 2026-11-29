@@ -285,6 +285,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Neighborhood receive decoding avoids intermediate JSON copies.** Incoming
   events and subscription filters deserialize directly from the parsed frame,
   retaining owned Nostr values and existing signature checks.
+- **Overlapping HTTPS resource requests share their downloaded body.** Napplets
+  reading the same URL with the same size cap no longer need a full body copy
+  per caller. URL policy, limits and cancellation-independent fetching are unchanged.
+  **Public Rust API:** `HttpsFetcher::get` now returns
+  `Result<Arc<Vec<u8>>, HttpsError>` instead of `Result<Vec<u8>, HttpsError>`.
+  Downstream fetcher implementations must return shared bodies (for example,
+  `Arc::new(bytes)`). Consumers needing an owned `Vec<u8>` can use
+  `Arc::try_unwrap(body).unwrap_or_else(|shared| (*shared).clone())`;
+  borrowed slice consumers can use deref coercion. Account picture loading keeps
+  its owned return type. The napplet wire protocol is unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

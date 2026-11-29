@@ -1,0 +1,15 @@
+[package]
+name = "https-flight-regression"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+async-trait = "=0.1.92"
+futures-util = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["rt", "macros", "sync", "time"] }
+
+[profile.dev]
+debug = 0
