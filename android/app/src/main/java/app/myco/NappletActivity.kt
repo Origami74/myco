@@ -200,6 +200,14 @@ class NappletActivity : ComponentActivity() {
      */
     private var replyChannel: androidx.webkit.JavaScriptReplyProxy? = null
 
+    /**
+     * How long pushed NAP-WEBRTC messages take from the runtime (their `at`
+     * stamp) to being handed to the WebView, logged every few seconds while
+     * they flow. Diagnostic: the part of a game's round trip spent between
+     * Rust and the page.
+     */
+    private val deliveryTiming = DeliveryTiming()
+
     /** Drains runtime-initiated frames while the window is open. */
     private var drainJob: kotlinx.coroutines.Job? = null
     /**
@@ -1035,6 +1043,7 @@ class NappletActivity : ComponentActivity() {
                         break
                     }
                     if (kind is Outbound.Host) hostCommand(kind.obj) else replyChannel?.postMessage(frame)
+                    deliveryTiming.note(frame)
                 }
             }
         }
@@ -1633,3 +1642,32 @@ private val EXTRA_MIMES = mapOf(
 private val MIME_ALIASES = mapOf(
     "text/csv" to listOf("text/comma-separated-values", "application/csv"),
 )
+
+/** Averages the runtime-to-WebView time of pushed WebRTC messages; logs it every 5 s. */
+private class DeliveryTiming {
+    private var count = 0
+    private var total = 0L
+    private var worst = 0L
+    private var since = System.currentTimeMillis()
+
+    fun note(frame: String) {
+        if (!frame.contains("\"webrtc.event\"")) return
+        val at = AT.find(frame)?.groupValues?.get(1)?.toLongOrNull() ?: return
+        val took = (System.currentTimeMillis() - at).coerceAtLeast(0)
+        count++
+        total += took
+        if (took > worst) worst = took
+        val now = System.currentTimeMillis()
+        if (now - since >= 5_000) {
+            Log.i("MycoWebrtc", "runtime->webview: avg ${total / count} ms, max $worst ms, n=$count")
+            count = 0
+            total = 0
+            worst = 0
+            since = now
+        }
+    }
+
+    private companion object {
+        val AT = Regex("\"at\":(\\d{13})")
+    }
+}
