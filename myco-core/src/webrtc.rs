@@ -78,10 +78,11 @@ const GATHER_TIMEOUT: Duration = Duration::from_secs(2);
 /// the phone was offline.
 const NEIGHBORHOOD_GATHER_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// How long ICE waits before nominating a host pair, so that a direct path
-/// that answers a little later than the mesh one can still win on priority.
-/// When the mesh is the only path it answers after this anyway.
-const HOST_ACCEPTANCE_WAIT: Duration = Duration::from_millis(100);
+/// How long ICE waits before nominating a host pair, so that the mesh path,
+/// which can answer later than the local network (over BLE, ~160 ms), still
+/// wins on priority. When another path is the only one that works, it is
+/// taken after this.
+const HOST_ACCEPTANCE_WAIT: Duration = Duration::from_millis(500);
 
 /// Label of the diagnostic channel between two Myco runtimes; see [`ping`].
 const PING_CHANNEL: &str = "myco-ping";
@@ -156,17 +157,6 @@ mod ping {
     }
 }
 
-/// The mesh candidate's ICE priority: a host candidate's type preference with
-/// the lowest local preference. Below every other host candidate, so a phone
-/// on the same Wi-Fi is reached directly; above reflexive and relayed ones,
-/// so the mesh still beats a trip through the internet.
-fn mesh_priority(component: u32) -> u32 {
-    (126 << 24) | (256 - component.min(256))
-}
-
-/// `sdp` with each mesh (`fd…`) candidate's priority lowered to
-/// [`mesh_priority`]. The far side ranks pairs by the priorities we send,
-/// so it then prefers any other direct path to the mesh.
 /// A description's candidates as `address:port type`, for the log.
 fn candidate_lines(sdp: &str) -> String {
     let list: Vec<String> = sdp
@@ -189,37 +179,73 @@ fn candidate_lines(sdp: &str) -> String {
     }
 }
 
-pub(crate) fn demote_mesh_candidates(sdp: &str) -> String {
+/// A host candidate's priority that is not the mesh's: half the local
+/// preference. Below the mesh candidate, which keeps the full one, and still
+/// above every reflexive and relayed candidate (their type preference is
+/// lower).
+fn other_host_priority(component: u32) -> u32 {
+    (126 << 24) | (32767 << 8) | (256 - component.min(256))
+}
+
+/// `sdp` as it goes to the peer: each candidate once, none on an
+/// unspecified address, and the mesh first.
+///
+/// - A socket bound to `[::]:0` is offered as `:: <port>`, an address
+///   nobody can send to; it is left out.
+/// - The same candidate can appear twice; the second is left out.
+/// - Every non-mesh host candidate goes out with [`other_host_priority`],
+///   while a mesh (`fd…`) candidate keeps the top one. The far side ranks
+///   pairs by the priorities we send, so between two paths that both work it
+///   picks the mesh: FIPS carries the connection whenever it can.
+pub(crate) fn shape_candidates(sdp: &str) -> String {
     let mut out = String::with_capacity(sdp.len());
+    let mut seen = std::collections::HashSet::new();
     for line in sdp.split_inclusive('\n') {
         let body = line.trim_end_matches(['\r', '\n']);
         let end = &line[body.len()..];
-        match body.strip_prefix("a=candidate:").and_then(demote_candidate) {
-            Some(fixed) => {
-                out.push_str("a=candidate:");
-                out.push_str(&fixed);
-                out.push_str(end);
-            }
-            None => out.push_str(line),
+        let Some(value) = body.strip_prefix("a=candidate:") else {
+            out.push_str(line);
+            continue;
+        };
+        let fields: Vec<&str> = value.split(' ').collect();
+        let (Some(component), Some(transport), Some(address), Some(port), Some(kind)) = (
+            fields.get(1),
+            fields.get(2),
+            fields.get(4),
+            fields.get(5),
+            fields.get(7),
+        ) else {
+            out.push_str(line);
+            continue;
+        };
+        let ip = address.parse::<std::net::IpAddr>().ok();
+        if ip.is_some_and(|ip| ip.is_unspecified()) {
+            continue;
         }
+        let key = format!(
+            "{component} {} {address} {port} {kind}",
+            transport.to_ascii_lowercase()
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        let mesh =
+            matches!(ip, Some(std::net::IpAddr::V6(v6)) if fips_host::netstack::is_mesh(&v6));
+        let component: u32 = component.parse().unwrap_or(1);
+        out.push_str("a=candidate:");
+        if *kind == "host" && !mesh {
+            let priority = other_host_priority(component).to_string();
+            let mut fixed = fields.clone();
+            fixed[3] = &priority;
+            out.push_str(&fixed.join(" "));
+        } else {
+            out.push_str(value);
+        }
+        out.push_str(end);
     }
     out
 }
 
-/// One candidate attribute's value with a lower priority, if it is a mesh
-/// address: `foundation component transport priority address port typ …`.
-fn demote_candidate(value: &str) -> Option<String> {
-    let fields: Vec<&str> = value.split(' ').collect();
-    let component: u32 = fields.get(1)?.parse().ok()?;
-    let address: std::net::Ipv6Addr = fields.get(4)?.parse().ok()?;
-    if !fips_host::netstack::is_mesh(&address) {
-        return None;
-    }
-    let priority = mesh_priority(component).to_string();
-    let mut fixed = fields.clone();
-    fixed[3] = &priority;
-    Some(fixed.join(" "))
-}
 /// How long a publish may wait for a relay's `OK`.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Presence re-announcing: first gap, and the longest.
@@ -1047,7 +1073,7 @@ impl Session {
             protocol: self.spec.protocol.clone(),
             description: Description {
                 kind: kind.clone(),
-                sdp: demote_mesh_candidates(&desc.sdp),
+                sdp: shape_candidates(&desc.sdp),
             },
             ordered: (!self.spec.ordered).then_some(false),
             max_retransmits: self.spec.max_retransmits,

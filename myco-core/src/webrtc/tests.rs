@@ -452,24 +452,33 @@ async fn a_session_is_closed_from_a_thread_with_no_runtime() {
 }
 
 #[test]
-fn mesh_candidates_rank_below_other_host_candidates() {
+fn candidates_go_out_once_without_unspecified_and_mesh_first() {
     let sdp = "v=0\r\n\
         a=candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host\r\n\
+        a=candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host\r\n\
         a=candidate:2 1 udp 2130706431 fd12:3456::1 61001 typ host\r\n\
+        a=candidate:4 1 udp 2130706431 :: 53879 typ host\r\n\
+        a=candidate:5 1 udp 2130706431 0.0.0.0 53880 typ host\r\n\
         a=candidate:3 1 udp 1694498815 203.0.113.9 50001 typ srflx raddr 0.0.0.0 rport 0\r\n";
-    let out = super::demote_mesh_candidates(sdp);
+    let out = super::shape_candidates(sdp);
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("a=candidate:"))
+        .collect();
+    assert_eq!(lines.len(), 3, "one LAN, one mesh, one srflx: {out}");
     let priority = |n: &str| -> u32 {
-        out.lines()
+        lines
+            .iter()
             .find(|l| l.starts_with(&format!("a=candidate:{n} ")))
             .and_then(|l| l.split(' ').nth(3))
             .and_then(|p| p.parse().ok())
             .unwrap()
     };
-    assert_eq!(priority("1"), 2130706431, "LAN untouched");
-    assert!(priority("2") < priority("1"), "mesh below LAN");
-    assert!(priority("2") > priority("3"), "mesh above reflexive");
+    assert_eq!(priority("2"), 2130706431, "mesh keeps the top priority");
+    assert!(priority("1") < priority("2"), "LAN below the mesh");
+    assert!(priority("1") > priority("3"), "LAN above reflexive");
     assert!(
-        out.contains("fd12:3456::1 61001 typ host\r\n"),
+        out.contains("192.168.1.5 50000 typ host\r\n"),
         "rest of the line kept"
     );
     assert!(out.starts_with("v=0\r\n"));
