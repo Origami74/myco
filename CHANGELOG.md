@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Direct connections for apps (NAP-WEBRTC).** A napplet can open a data
+  channel to other people, for a game or a call. It works with other
+  napplet runtimes over relays, and between Myco phones through a
+  neighborhood with no internet: the connection then takes the mesh when it
+  reaches the other phone, the local network otherwise. Apps ask for it as
+  "Direct connections".
+
 - **Share files with someone near you.** Share a photo or any file from
   another app and pick Myco. It's encrypted and kept for the phones in
   Nearby, and nobody is told: you get a code (QR, NFC tap or link) to show
