@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use nostr::{Event, EventId, Filter, JsonUtil, Kind};
+use nostr::{Event, EventId, Filter, Kind};
 use nostr_database::{DatabaseEventStatus, NostrDatabase, SaveEventStatus};
 use nostr_lmdb::NostrLMDB;
 use nsite_deck::seams::RelayBackend;
@@ -55,7 +55,24 @@ pub fn disk_cost(event: &Event) -> u64 {
             s.len() >= 2 && s[0].len() == 1
         })
         .count() as u64;
-    BASE_COST + 2 * event.as_json().len() as u64 + TAG_COST * indexed_tags
+    // Serialize into a counter instead of retaining JSON proportional to the
+    // event payload. Event's serializer is infallible and this writer never fails.
+    let mut bytes = ByteCount(0);
+    serde_json::to_writer(&mut bytes, event).expect("event serialization into a byte counter");
+    BASE_COST + 2 * bytes.0 + TAG_COST * indexed_tags
+}
+
+struct ByteCount(u64);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The largest budget accepted; anything above is treated as this.
@@ -588,7 +605,7 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
     use nostr::nips::nip01::Coordinate;
-    use nostr::{EventBuilder, Keys, Tag, Timestamp};
+    use nostr::{EventBuilder, JsonUtil, Keys, Tag, Timestamp};
     use std::sync::Arc;
 
     fn note(keys: &Keys, body: &str, at: u64) -> Event {

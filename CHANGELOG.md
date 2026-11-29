@@ -134,6 +134,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Select the newest nsite manifest in one pass without sorting the relay answer
   or cloning its site identifiers; preserve first-answer timestamp ties.
+### Performance
+
+- Count event-cache JSON bytes without retaining a payload-sized JSON buffer
+  during ingest and startup reconciliation; cache budget estimates are unchanged.
 
 ### Added
 
