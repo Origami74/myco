@@ -150,6 +150,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Default apps settings use a lightweight role projection.** Listing handlers
   no longer builds the full intent catalog or copies unused conventions and
   parameter metadata; candidate order, display fields and defaults are unchanged.
+- **Less repeated intent-expiry work while apps wait.** Native bridge polls
+  skip unchanged intent collections until their next expiry is due. Payload,
+  chooser, install-wait and invocation-cooldown expiry rules are unchanged;
+  closing a window still cleans up its intent state immediately.
+
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
