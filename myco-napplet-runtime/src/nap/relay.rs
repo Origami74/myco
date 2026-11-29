@@ -498,13 +498,13 @@ pub(crate) async fn signed_or_template(
     message: &Envelope,
     outward: bool,
 ) -> Result<(nostr::Event, bool), String> {
-    let Some(raw) = message.field("event").and_then(|v| v.as_object()) else {
+    let Some(raw @ serde_json::Value::Object(_)) = message.field("event") else {
         return Err("publish needs an event template".to_string());
     };
     if !carries_signed_event(message) {
         return sign_template(ctx, message).await.map(|e| (e, false));
     }
-    let event: nostr::Event = serde_json::from_value(serde_json::Value::Object(raw.clone()))
+    let event = <nostr::Event as serde::Deserialize>::deserialize(raw)
         .map_err(|e| format!("not a signed event: {e}"))?;
     if event.verify().is_err() {
         return Err("the event's signature does not verify".to_string());
