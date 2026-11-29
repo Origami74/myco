@@ -68,6 +68,69 @@ async function assertBlob(blob, mime, bytes = BYTES) {
   assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), bytes);
 }
 
+test('overlapping resource deliveries share one body read while preserving per-item MIME', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const h = harness({ fetcher: async () => {
+    await gate;
+    return new Response(BYTES);
+  } });
+  const delivery = h.deliver({
+    type: 'resource.bytesMany.result', id: 'batch-flight',
+    items: [
+      { url: 'resource:a', ok: true, blobRef: SHA, mime: 'image/png' },
+      { url: 'resource:b', ok: true, blobRef: SHA, mime: 'text/plain' },
+      { url: 'resource:c', ok: true, blobRef: SHA, mime: 'image/png' },
+    ],
+  });
+  try {
+    assert.equal(h.calls.length, 1, 'one local fetch for the overlapping content hash');
+  } finally {
+    release();
+  }
+  const result = await delivery;
+  assert.deepEqual(result.items.map((item) => item.url), ['resource:a', 'resource:b', 'resource:c']);
+  await assertBlob(result.items[0].blob, 'image/png');
+  await assertBlob(result.items[1].blob, 'text/plain');
+  await assertBlob(result.items[2].blob, 'image/png');
+  assert.deepEqual(h.reads, { arrayBuffer: 0, blob: 1 });
+});
+
+test('settled resource bodies are not cached across later deliveries', async () => {
+  const h = harness();
+  await assertBlob((await h.deliver(single())).blob, 'image/png');
+  await assertBlob((await h.deliver(single({ id: 'later' }))).blob, 'image/png');
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.reads.blob, 2);
+});
+
+for (const failure of ['fetch', 'status', 'body']) {
+  test(`shared ${failure} failure reaches all items and permits a fresh retry`, async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let attempt = 0;
+    const h = harness({ fetcher: async () => {
+      if (++attempt > 1) return new Response(BYTES);
+      await gate;
+      if (failure === 'fetch') throw new Error('offline');
+      if (failure === 'status') return new Response(null, { status: 404 });
+      return { ok: true, status: 200, blob: async () => { throw new Error('read failed'); } };
+    } });
+    const delivery = h.deliver({ type: 'resource.bytesMany.result', id: 'failed-batch', items: [
+      { url: 'first', ok: true, blobRef: SHA, mime: 'image/png' },
+      { url: 'second', ok: true, blobRef: SHA, mime: 'text/plain' },
+    ] });
+    try { assert.equal(h.calls.length, 1); } finally { release(); }
+    const result = await delivery;
+    assert.deepEqual(result.items, [
+      { url: 'first', ok: false, error: 'not-found' },
+      { url: 'second', ok: false, error: 'not-found' },
+    ]);
+    await assertBlob((await h.deliver(single({ id: 'retry' }))).blob, 'image/png');
+    assert.equal(h.calls.length, 2);
+  });
+}
+
 test('resource result preserves bytes, runtime MIME and id without ArrayBuffer consumption', async () => {
   const h = harness();
   const input = single();

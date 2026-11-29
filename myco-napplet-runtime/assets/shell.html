@@ -95,15 +95,26 @@
       (message.type === 'resource.bytes.result' || message.type === 'resource.bytesMany.result');
   }
 
+  // Share only overlapping reads in this window, never settled bodies or errors.
+  // Each caller still receives its own runtime-provided MIME and result metadata.
+  var pendingBlobs = new Map();
+
   function fetchBlob(sha, mime) {
     var type = typeof mime === 'string' ? mime : 'application/octet-stream';
     if (!blobBase || typeof sha !== 'string' || !/^[0-9a-f]{64}$/.test(sha)) {
       return Promise.reject(new Error('no such blob'));
     }
-    return fetch(blobBase + sha, { cache: 'no-store' }).then(function (response) {
-      if (!response.ok) throw new Error('blob ' + response.status);
-      return response.blob();
-    }).then(function (blob) {
+    var pending = pendingBlobs.get(sha);
+    if (!pending) {
+      pending = fetch(blobBase + sha, { cache: 'no-store' }).then(function (response) {
+        if (!response.ok) throw new Error('blob ' + response.status);
+        return response.blob();
+      });
+      pendingBlobs.set(sha, pending);
+      var forget = function () { pendingBlobs.delete(sha); };
+      pending.then(forget, forget);
+    }
+    return pending.then(function (blob) {
       return blob.slice(0, blob.size, type);
     });
   }

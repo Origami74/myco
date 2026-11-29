@@ -340,7 +340,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconciled with the scan. Blob paths and reported totals are unchanged.
 - **Napplet resource delivery skips an intermediate ArrayBuffer.** The shell
   reads delivered files as Blobs, retaining the runtime's MIME type and the
-  existing missing-file errors.
+  existing missing-file errors. Overlapping reads of the same file within
+  one window share a body read; completed reads and failures are not cached.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
