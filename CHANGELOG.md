@@ -319,6 +319,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a second deep copy while fetching and storing blobs. Signature checks and
   publish-after-completion activation are unchanged.
 
+- Borrow manifest blob hashes while planning nsite downloads, avoiding string
+  copies for repeated paths without changing fetch priority or retries.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

@@ -154,18 +154,18 @@ async fn fetch_blobs(
         "/apple-touch-icon.png",
         "/index.html",
     ];
-    let mut needed: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut needed: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for p in PRIORITY_PATHS {
         if let Some(hash) = manifest.paths.get(*p) {
-            if seen.insert(hash.clone()) {
-                needed.push(hash.clone());
+            if seen.insert(hash.as_str()) {
+                needed.push(hash.as_str());
             }
         }
     }
     for hash in manifest.blob_hashes() {
-        if seen.insert(hash.to_string()) {
-            needed.push(hash.to_string());
+        if seen.insert(hash) {
+            needed.push(hash);
         }
     }
     let total = needed.len();
