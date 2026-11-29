@@ -109,6 +109,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Deduplicate normalized NAP-IDENTITY follows/mutes keys inline, allocating
   output key strings only for unique answers rather than every input tag.
+### Changed
+
+- Neighborhood reads deduplicate event IDs with a local set instead of repeated
+  scans, preserving first-seen order and held-only, grant, filter, and error behavior.
 
 ### Added
 
