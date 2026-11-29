@@ -12,8 +12,8 @@
 //! One random key per file, so a nonce never repeats. The final flag makes
 //! truncation at a chunk boundary fail; the counter makes reordering fail.
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
 
 pub const MAGIC: &[u8; 6] = b"FDROP\x01";
 pub const HEADER_BYTES: usize = 10;
@@ -57,25 +57,19 @@ pub fn seal(plain: &[u8], key: &[u8; KEY_BYTES]) -> Vec<u8> {
 fn seal_chunked(plain: &[u8], key: &[u8; KEY_BYTES], chunk: usize) -> Vec<u8> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let hdr = header(chunk);
-    let mut out = Vec::with_capacity(sealed_size(plain.len()));
+    let chunks = plain.len().div_ceil(chunk).max(1);
+    let mut out = Vec::with_capacity(HEADER_BYTES + plain.len() + chunks * TAG_BYTES);
     out.extend_from_slice(&hdr);
-    let mut chunks: Vec<&[u8]> = plain.chunks(chunk).collect();
-    if chunks.is_empty() {
-        chunks.push(&[]);
-    }
-    let last = chunks.len() - 1;
-    for (i, chunk) in chunks.into_iter().enumerate() {
-        let n = nonce(i as u32, i == last);
-        let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&n),
-                Payload {
-                    msg: chunk,
-                    aad: &hdr,
-                },
-            )
+    for i in 0..chunks {
+        let start = i * chunk;
+        let end = (start + chunk).min(plain.len());
+        let offset = out.len();
+        out.extend_from_slice(&plain[start..end]);
+        let n = nonce(i as u32, i == chunks - 1);
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&n), &hdr, &mut out[offset..])
             .expect("AES-GCM seals any chunk under 64 GiB");
-        out.extend_from_slice(&ct);
+        out.extend_from_slice(&tag);
     }
     out
 }
@@ -103,16 +97,17 @@ pub fn open(sealed: &[u8], key: &[u8; KEY_BYTES]) -> Option<Vec<u8>> {
             return None;
         }
         let n = nonce(i, end == body.len());
-        let pt = cipher
-            .decrypt(
+        let tag_start = end - TAG_BYTES;
+        let offset = out.len();
+        out.extend_from_slice(&body[off..tag_start]);
+        cipher
+            .decrypt_in_place_detached(
                 Nonce::from_slice(&n),
-                Payload {
-                    msg: &body[off..end],
-                    aad: hdr,
-                },
+                hdr,
+                &mut out[offset..],
+                Tag::from_slice(&body[tag_start..end]),
             )
             .ok()?;
-        out.extend_from_slice(&pt);
         off = end;
         i = i.checked_add(1)?;
     }
