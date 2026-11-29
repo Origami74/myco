@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reuse each neighborhood link's derived signing keys across presence checks,
   authenticated requests and link snapshots instead of repeatedly parsing the
   stored secret. Persisted links and authentication behavior are unchanged.
+### Performance
+
+- Public-node planning no longer clones the shipped recommendation list or
+  builds a temporary membership index on each tick, including while disabled
+  or offline. Connection selection, owned-link disconnection, and retry
+  timing are unchanged.
 
 ### Added
 

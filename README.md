@@ -264,6 +264,9 @@ phones in Bluetooth reach.
 
 The reusable content layer (relay, Blossom, gateway, sync) is the
 `nsite-deck` crate. `myco-core` wires it to FIPS and the Android app.
+Public-node planning checks the stored directory and choices directly and
+borrows the shipped recommendation list, avoiding a temporary membership
+index on each tick; connection policy and retry timing are unchanged.
 
 Read on:
 
