@@ -98,6 +98,25 @@ sees events:
 - **Nobody in reach** means the subscription has only the backlog, then
   EOSE at once.
 
+### Signals: carried, never kept
+
+One exception to "kept, then carried": WebRTC signaling (NIP-100, kind
+25050), so a NAP-WEBRTC call can be set up inside a neighborhood with no
+relay (`signaling.neighborhood`).
+
+- **Not kept.** A signal goes to this device's subscribers and, as hops and
+  policy allow, to the links carrying the neighborhood. It is never written
+  to the scoped store, so no later reader (here or on a peer) sees it.
+- **Once.** Each id is passed on once per neighborhood (the last 2048 are
+  remembered).
+- **Fresh only.** One more than 5 minutes old or ahead is dropped.
+- Everything else about carriage is unchanged: mutes, `pass_on`, hops, and
+  which links carry the neighborhood. In `nearby` a signal reaches the
+  phones in reach and stops.
+
+Other ephemeral kinds are still refused: what the store does not keep is
+not carried.
+
 ## Blobs
 
 A blob read that misses here is asked of the links carrying `n`, one at a

@@ -548,6 +548,23 @@ pub struct Scoped {
     writing: Arc<Mutex<()>>,
     me: Weak<Scoped>,
     live: broadcast::Sender<Kept>,
+    /// Signals passed on lately, so each goes through once.
+    signals_seen: Mutex<std::collections::VecDeque<(NeighborhoodId, nostr::EventId)>>,
+}
+
+/// Kinds a neighborhood carries live and never keeps: NIP-100's WebRTC
+/// signaling. Ephemeral kinds are otherwise refused (the store keeps none,
+/// and what is not kept is not carried); a call has to be set up inside a
+/// neighborhood with no relay, so these pass through.
+pub const SIGNAL_KINDS: &[u16] = &[25050];
+/// A signal older or newer than this is not passed on.
+const SIGNAL_MAX_AGE: u64 = 5 * 60;
+/// Signals remembered as seen, across neighborhoods.
+const SIGNALS_REMEMBERED: usize = 2048;
+
+/// Whether `event` is one a neighborhood passes on without keeping.
+pub fn is_signal(event: &Event) -> bool {
+    SIGNAL_KINDS.contains(&event.kind.as_u16())
 }
 
 /// Longest [`Neighbors::ask_links`] waits for the links' answers.
@@ -591,6 +608,7 @@ impl Scoped {
             writing: Arc::new(Mutex::new(())),
             me: me.clone(),
             live: broadcast::channel(256).0,
+            signals_seen: Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -709,6 +727,43 @@ impl Scoped {
         }
     }
 
+    /// A signal (see [`is_signal`]) into `n`: on to this device's subscribers
+    /// and, as `provenance` allows, to the links, but never kept. Each id
+    /// once per neighborhood; one too old or too far ahead is refused.
+    fn pass(
+        &self,
+        n: NeighborhoodId,
+        event: Event,
+        provenance: Provenance,
+        from: Option<&str>,
+    ) -> Added {
+        if self.left.lock().unwrap().contains(&n) {
+            return Added::Already;
+        }
+        let now = nostr::Timestamp::now().as_secs();
+        if now.abs_diff(event.created_at.as_secs()) > SIGNAL_MAX_AGE {
+            return Added::Refused;
+        }
+        {
+            let mut seen = self.signals_seen.lock().unwrap();
+            if seen.contains(&(n, event.id)) {
+                return Added::Already;
+            }
+            if seen.len() >= SIGNALS_REMEMBERED {
+                seen.pop_front();
+            }
+            seen.push_back((n, event.id));
+        }
+        let _ = self.live.send(Kept {
+            n,
+            event,
+            provenance,
+            from: from.map(str::to_string),
+            again: false,
+        });
+        Added::New
+    }
+
     /// Keep `event` in neighborhood `n`, as `provenance` allows it to travel.
     /// Once in a neighborhood, an event keeps the furthest it was ever
     /// allowed. `from` is the link that pushed it, if one did.
@@ -719,6 +774,9 @@ impl Scoped {
         provenance: Provenance,
         from: Option<&str>,
     ) -> anyhow::Result<Added> {
+        if is_signal(&event) {
+            return Ok(self.pass(n, event, provenance, from));
+        }
         let _keeping = self.gate.read().await;
         if self.left.lock().unwrap().contains(&n) {
             return Ok(Added::Already);

@@ -2722,7 +2722,10 @@ impl AppRuntime {
                         )
                         // ICE over the mesh too: a candidate on the node's
                         // fd address, through the userspace stack.
-                        .with_mesh(Arc::new(|| crate::mesh_net::stack().cloned())),
+                        .with_mesh(Arc::new(|| crate::mesh_net::stack().cloned()))
+                        // And inside a neighborhood, when a napplet names
+                        // one: no relay at all.
+                        .with_neighbors(neighbors.clone()),
                     ))),
                     // NAP-INTENT's catalog: the Library, and the user's
                     // defaults.

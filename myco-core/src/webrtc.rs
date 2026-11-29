@@ -42,6 +42,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::BytesMut;
+use myco_napplet_runtime::nap::neighbor::NeighborHost;
 use myco_napplet_runtime::nap::webrtc::{
     IdentityMode, LinkEvent, LinkEvents, OpenSpec, Opened, Payload, Scope, WebrtcLink,
     WebrtcTransport, IDENTITY_UNAVAILABLE, PEER_UNAVAILABLE, SIGNALING_UNAVAILABLE,
@@ -99,6 +100,8 @@ pub(crate) struct CoreWebrtc {
     /// Where peer connections bind: every interface, or loopback in tests.
     udp_addrs: Vec<String>,
     mesh: MeshStack,
+    /// The device's neighborhoods, for `signaling.neighborhood`.
+    neighbors: Option<Arc<dyn NeighborHost>>,
 }
 
 impl CoreWebrtc {
@@ -117,7 +120,14 @@ impl CoreWebrtc {
             ice_servers,
             udp_addrs: vec!["0.0.0.0:0".into(), "[::]:0".into()],
             mesh: Arc::new(|| None),
+            neighbors: None,
         }
+    }
+
+    /// Signal inside neighborhoods when a napplet names one.
+    pub(crate) fn with_neighbors(mut self, neighbors: Arc<dyn NeighborHost>) -> Self {
+        self.neighbors = Some(neighbors);
+        self
     }
 
     /// Offer a FIPS candidate on whatever mesh stack `mesh` returns.
@@ -234,9 +244,13 @@ struct Description {
 #[async_trait]
 impl WebrtcTransport for CoreWebrtc {
     async fn open(&self, spec: OpenSpec, events: LinkEvents) -> Result<Opened, &'static str> {
-        // A neighborhood signals only inside it, never on relays. Not built
-        // yet, so refused rather than leaked to the internet.
-        if spec.signaling.neighborhood.is_some() || !self.relays.available() {
+        // A neighborhood signals only inside it, never on relays.
+        let neighborhood = match (&spec.signaling.neighborhood, &self.neighbors) {
+            (Some(address), Some(host)) => Some((host.clone(), address.clone())),
+            (Some(_), None) => return Err(SIGNALING_UNAVAILABLE),
+            (None, _) => None,
+        };
+        if neighborhood.is_none() && !self.relays.available() {
             return Err(SIGNALING_UNAVAILABLE);
         }
         let user = self.signer.public_key().await.ok();
@@ -253,19 +267,22 @@ impl WebrtcTransport for CoreWebrtc {
         // Where to listen and where to publish.
         let mut listen = spec.signaling.relays.clone();
         let mut publish = spec.signaling.relays.clone();
-        if identity == IdentityMode::Account {
+        if neighborhood.is_some() {
+            listen.clear();
+            publish.clear();
+        } else if identity == IdentityMode::Account {
             // Signals for me land on my inbox; a room's go where its members
             // publish, which for people sharing relays is their outbox too.
             push_unique(&mut listen, self.plan(Direction::Write, &[me]).await);
             push_unique(&mut listen, self.plan(Direction::Read, &[me]).await);
             push_unique(&mut publish, self.plan(Direction::Publish, &[me]).await);
         }
-        if listen.is_empty() || publish.is_empty() {
+        if neighborhood.is_none() && (listen.is_empty() || publish.is_empty()) {
             let fallback = self.policy_relays().await;
             push_unique(&mut listen, fallback.clone());
             push_unique(&mut publish, fallback);
         }
-        if listen.is_empty() {
+        if neighborhood.is_none() && listen.is_empty() {
             return Err(SIGNALING_UNAVAILABLE);
         }
         // Peers' inboxes, for the `p`-tagged signals to them.
@@ -279,7 +296,7 @@ impl WebrtcTransport for CoreWebrtc {
                 .collect(),
             Scope::Room { peers: None, .. } => Vec::new(),
         };
-        if !named.is_empty() {
+        if !named.is_empty() && neighborhood.is_none() {
             push_unique(&mut publish, self.plan(Direction::Write, &named).await);
         }
 
@@ -292,13 +309,20 @@ impl WebrtcTransport for CoreWebrtc {
         let mut signaling = spec.signaling.clone();
         signaling.relays = publish.clone();
 
+        let route = match &neighborhood {
+            Some((host, address)) => Route::Neighborhood {
+                host: host.clone(),
+                address: address.clone(),
+            },
+            None => Route::Relays(publish),
+        };
         let session = Arc::new(Session {
             me,
             key,
             room_hash,
             named,
             spec,
-            publish,
+            route,
             relays: self.relays.clone(),
             ice_servers: self.ice_servers.clone(),
             udp_addrs: self.udp_addrs.clone(),
@@ -326,8 +350,34 @@ impl WebrtcTransport for CoreWebrtc {
             }
         });
         // Listen before announcing: an answer to our `connect` must not miss us.
-        let held = self.relays.listen(&listen, vec![filter], deliver).await;
-        session.state.lock().unwrap().listen = Some(held);
+        match neighborhood {
+            Some((host, address)) => {
+                let feed = host
+                    .subscribe(&session.spec.napplet, &address, vec![filter])
+                    .await
+                    .map_err(|_| SIGNALING_UNAVAILABLE)?;
+                // Signals are never held, so the backlog is empty; what
+                // matters is what arrives, until the session closes.
+                let mut live = feed.live;
+                let mut stop = session.stop.subscribe();
+                tokio::spawn(async move {
+                    use futures_util::StreamExt as _;
+                    loop {
+                        tokio::select! {
+                            next = live.next() => match next {
+                                Some(event) => deliver(event),
+                                None => return,
+                            },
+                            _ = stop.changed() => return,
+                        }
+                    }
+                });
+            }
+            None => {
+                let held = self.relays.listen(&listen, vec![filter], deliver).await;
+                session.state.lock().unwrap().listen = Some(held);
+            }
+        }
         session.clone().start_announcing();
 
         Ok(Opened {
@@ -338,6 +388,17 @@ impl WebrtcTransport for CoreWebrtc {
             identity: Some(identity),
         })
     }
+}
+
+/// Where a session's signals travel.
+enum Route {
+    /// These relays.
+    Relays(Vec<String>),
+    /// Only this napplet's neighborhood address, never a relay.
+    Neighborhood {
+        host: Arc<dyn NeighborHost>,
+        address: String,
+    },
 }
 
 /// One peer in a session.
@@ -376,7 +437,7 @@ struct Session {
     room_hash: Option<String>,
     /// Keys the scope names (direct, or a room's `peers`).
     named: Vec<PublicKey>,
-    publish: Vec<String>,
+    route: Route,
     relays: Arc<dyn CvmRelays>,
     ice_servers: Vec<String>,
     udp_addrs: Vec<String>,
@@ -461,12 +522,17 @@ impl Session {
             tracing::debug!("webrtc: signaling not signed");
             return;
         };
-        if !self
-            .relays
-            .publish(&self.publish, &event, PUBLISH_TIMEOUT)
-            .await
-        {
-            tracing::debug!("webrtc: no relay took a signal");
+        match &self.route {
+            Route::Relays(relays) => {
+                if !self.relays.publish(relays, &event, PUBLISH_TIMEOUT).await {
+                    tracing::debug!("webrtc: no relay took a signal");
+                }
+            }
+            Route::Neighborhood { host, address } => {
+                if let Err(e) = host.publish(&self.spec.napplet, address, event).await {
+                    tracing::debug!("webrtc: the neighborhood took no signal: {}", e.as_str());
+                }
+            }
         }
     }
 

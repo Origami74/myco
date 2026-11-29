@@ -1520,3 +1520,141 @@ async fn a_file_shared_with_nearby_opens_on_the_phone_shown_its_link() {
         "fetched over the nearby link and opened with the key"
     );
 }
+
+fn signal(text: &str, at: nostr::Timestamp) -> nostr::Event {
+    EventBuilder::new(Kind::Custom(25050), text)
+        .custom_created_at(at)
+        .sign_with_keys(&Keys::generate())
+        .unwrap()
+}
+
+fn signals() -> Vec<Filter> {
+    vec![Filter::new().kind(Kind::Custom(25050))]
+}
+
+/// WebRTC signaling (kind 25050, ephemeral) crosses a neighborhood live —
+/// a call set up with no relay — and is kept on neither side.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_crosses_the_link_live_and_is_kept_nowhere() {
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let b = bob.neighbors.clone();
+    let mut feed = b.subscribe(&app(), &bob_addr, signals()).await.unwrap();
+    // The subscription follows Alice before she says anything.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let offer = signal("offer", nostr::Timestamp::now());
+    alice
+        .neighbors
+        .publish(&app(), &alice_addr, offer.clone())
+        .await
+        .unwrap();
+    assert!(next(&mut feed, "offer", 10).await, "the signal reached Bob");
+
+    // Sent again, it is not delivered again.
+    alice
+        .neighbors
+        .publish(&app(), &alice_addr, offer)
+        .await
+        .unwrap();
+    assert!(!next(&mut feed, "offer", 1).await, "once only");
+
+    // Held nowhere: a later reader on either side finds nothing.
+    for (dev, addr) in [(&alice, &alice_addr), (&bob, &bob_addr)] {
+        let held = dev.neighbors.held(&app(), addr, signals()).await.unwrap();
+        assert!(held.is_empty(), "a signal is never kept");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_signal_is_not_passed_on() {
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let b = bob.neighbors.clone();
+    let mut feed = b.subscribe(&app(), &bob_addr, signals()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let old = signal("old", nostr::Timestamp::now() - 10 * 60);
+    let _ = alice.neighbors.publish(&app(), &alice_addr, old).await;
+    assert!(!next(&mut feed, "old", 2).await);
+}
+
+/// A NAP-WEBRTC session named into a neighborhood sets up over the link
+/// alone: relays here reach nothing, and two linked devices still connect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_set_up_inside_a_neighborhood_with_no_relay() {
+    use myco_napplet_runtime::nap::webrtc::{
+        IdentityMode, LinkEvent, OpenSpec, Payload, Scope, Signaling, WebrtcTransport,
+    };
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let device = |dev: &Device| {
+        crate::webrtc::CoreWebrtc::new(
+            Arc::new(myco_napplet_runtime::NoCvmRelays),
+            Arc::new(myco_napplet_runtime::testing::TestSigner::new()),
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .bound_to(&["127.0.0.1:0"])
+        .with_neighbors(dev.neighbors.clone())
+    };
+    let spec = |addr: &str| OpenSpec {
+        napplet: app(),
+        window: 1,
+        scope: Scope::Room {
+            room: "game-1".into(),
+            peers: None,
+        },
+        channel: "game".into(),
+        protocol: None,
+        ordered: true,
+        max_retransmits: None,
+        identity: Some(IdentityMode::Account),
+        napplet_admits: false,
+        signaling: Signaling {
+            relays: Vec::new(),
+            neighborhood: Some(addr.to_string()),
+        },
+    };
+    let open = |d: crate::webrtc::CoreWebrtc, addr: String| async move {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let opened = d
+            .open(spec(&addr), Arc::new(move |e| drop(tx.send(e))))
+            .await
+            .unwrap_or_else(|e| panic!("open: {e}"));
+        assert_eq!(
+            opened.signaling.neighborhood.as_deref(),
+            Some(addr.as_str())
+        );
+        assert!(opened.signaling.relays.is_empty(), "no relay used");
+        (opened.link, rx)
+    };
+    let (la, mut ra) = open(device(&alice), alice_addr).await;
+    let (_lb, mut rb) = open(device(&bob), bob_addr).await;
+
+    assert!(joined_within(&mut ra, 20).await, "Alice's side joined");
+    assert!(joined_within(&mut rb, 20).await, "Bob's side joined");
+    la.send(Payload::Text("1".into())).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(LinkEvent::Received { payload, .. }) = rb.recv().await {
+                return payload;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(got, Payload::Text("1".into()));
+}
+
+async fn joined_within(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<myco_napplet_runtime::nap::webrtc::LinkEvent>,
+    secs: u64,
+) -> bool {
+    use myco_napplet_runtime::nap::webrtc::LinkEvent;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(LinkEvent::Joined { .. })) => return true,
+            Ok(Some(_)) => continue,
+            _ => return false,
+        }
+    }
+}
