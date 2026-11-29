@@ -214,7 +214,7 @@ async fn run(
                 None => break "pool dropped",
                 Some(Command::Publish { event, reply }) => {
                     let id = event.id.to_hex();
-                    let frame = serde_json::json!(["EVENT", *event]).to_string();
+                    let frame = crate::remote_wire::event(&event);
                     if sink.send(Message::Text(frame)).await.is_err() {
                         let _ = reply.send(false);
                         break "write failed (publish)";
@@ -224,10 +224,7 @@ async fn run(
                 Some(Command::Query { filters, reply }) => {
                     let sub_id = format!("q{next_sub}");
                     next_sub += 1;
-                    let mut req: Vec<serde_json::Value> =
-                        vec![serde_json::Value::from("REQ"), sub_id.clone().into()];
-                    req.extend(filters.iter().filter_map(|f| serde_json::to_value(f).ok()));
-                    let frame = serde_json::Value::Array(req).to_string();
+                    let frame = crate::remote_wire::request(&sub_id, &filters);
                     if sink.send(Message::Text(frame)).await.is_err() {
                         let _ = reply.send(Vec::new());
                         break "write failed (query)";
@@ -240,7 +237,7 @@ async fn run(
                     if let Some(done) = handle_inbound(&txt, &mut pending, &mut publishes) {
                         // Close the satisfied subscription so it does not linger
                         // on the relay's side.
-                        let close = serde_json::json!(["CLOSE", done]).to_string();
+                        let close = crate::remote_wire::close(&done);
                         if sink.send(Message::Text(close)).await.is_err() {
                             break "write failed (close)";
                         }

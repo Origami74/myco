@@ -76,6 +76,8 @@ mod external_signer;
 // Not wired to settings yet, so it reads as dead outside its own tests.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod remote_backend;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod remote_wire;
 // The blob half of the same idea: a BlobStore over someone else's Blossom.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod remote_blobs;

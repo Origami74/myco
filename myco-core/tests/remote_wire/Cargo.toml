@@ -1,0 +1,20 @@
+[package]
+name = "remote-wire-regression"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+nostr = { version = "=0.44.3", default-features = false, features = ["std", "nip44", "nip59"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
