@@ -306,6 +306,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Neighborhood event-quota eviction selects victims before cloning keys and
   sorts only those victims, preserving eviction order and blob quotas while
   avoiding allocations for events that stay in scope.
+- Build neighborhood event-prune keep sets in one shared scope-table pass
+  instead of rescanning every key for each queued neighborhood.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

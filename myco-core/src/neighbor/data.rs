@@ -337,6 +337,33 @@ fn is_blob(key: &str) -> bool {
     key.starts_with("blob:")
 }
 
+/// Build every queued neighborhood's keep set in one pass over the scope keys.
+fn event_prune_keeps<'a>(
+    events: HashSet<NeighborhoodId>,
+    keys: impl Iterator<Item = (&'a String, &'a BTreeMap<NeighborhoodId, Held>)>,
+) -> HashMap<NeighborhoodId, HashSet<[u8; 32]>> {
+    let mut keeps: HashMap<_, HashSet<_>> =
+        events.into_iter().map(|n| (n, HashSet::new())).collect();
+    if keeps.is_empty() {
+        return keeps;
+    }
+    for (key, ns) in keys {
+        if is_blob(key) {
+            continue;
+        }
+        let mut id = [0u8; 32];
+        if hex::decode_to_slice(key, &mut id).is_err() {
+            continue;
+        }
+        for n in ns.keys() {
+            if let Some(keep) = keeps.get_mut(n) {
+                keep.insert(id);
+            }
+        }
+    }
+    keeps
+}
+
 /// What one neighborhood keeps, for its quota.
 #[derive(Debug, Clone, Copy, Default)]
 struct Usage {
@@ -952,21 +979,7 @@ impl Scoped {
         let _all = self.gate.write().await;
         let (keeps, blobs) = {
             let table = self.table.lock().unwrap();
-            let keeps: Vec<(NeighborhoodId, HashSet<[u8; 32]>)> = events
-                .into_iter()
-                .map(|n| {
-                    let keep = table
-                        .keys
-                        .iter()
-                        .filter(|(k, ns)| !is_blob(k) && ns.contains_key(&n))
-                        .filter_map(|(k, _)| {
-                            let mut id = [0u8; 32];
-                            hex::decode_to_slice(k, &mut id).ok().map(|()| id)
-                        })
-                        .collect();
-                    (n, keep)
-                })
-                .collect();
+            let keeps = event_prune_keeps(events, table.keys.iter());
             // Kept again since: not ours to delete.
             let blobs: Vec<String> = blobs
                 .into_iter()
