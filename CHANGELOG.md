@@ -315,6 +315,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Blob requests for held napplets query manifests only from installed authors,
   and skip the query when no napplets are installed. Exact installed-slot and
   entry/icon authorization is unchanged.
+- Site imports and syncs reuse the verified signed manifest instead of retaining
+  a second deep copy while fetching and storing blobs. Signature checks and
+  publish-after-completion activation are unchanged.
+
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

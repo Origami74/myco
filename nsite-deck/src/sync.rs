@@ -59,7 +59,7 @@ pub async fn import_site(
     manifest_event
         .verify()
         .map_err(|e| anyhow::anyhow!("manifest verification failed: {e}"))?;
-    let manifest = Manifest::from_event(manifest_event.clone())?;
+    let manifest = Manifest::from_event(manifest_event)?;
 
     let mut lookup = std::collections::HashMap::new();
     for (hash, bytes) in blobs_by_hash {
@@ -85,7 +85,7 @@ pub async fn import_site(
         present += 1;
     }
 
-    relay.publish(manifest_event).await?;
+    relay.publish(manifest.event).await?;
     Ok(SyncOutcome::Ready)
 }
 
@@ -110,12 +110,12 @@ pub async fn sync_site(
     manifest_event
         .verify()
         .map_err(|e| anyhow::anyhow!("fetched manifest verification failed: {e}"))?;
-    let manifest = Manifest::from_event(manifest_event.clone())?;
+    let manifest = Manifest::from_event(manifest_event)?;
 
     match fetch_blobs(blobs, source, &manifest, progress).await? {
         // All blobs verified+stored → activate by storing the signed manifest.
         SyncOutcome::Ready => {
-            relay.publish(manifest_event).await?;
+            relay.publish(manifest.event).await?;
             Ok(SyncOutcome::Ready)
         }
         other => Ok(other),
