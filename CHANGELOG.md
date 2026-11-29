@@ -100,6 +100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Check napplet event content for NIP-44 payloads using bounded stack scratch
   space instead of allocating a decoded copy, including for long plaintext.
+### Performance
+
+- Assemble napplet iframe documents in one exactly sized buffer, avoiding
+  temporary copies of the capability prelude and escaped Content-Security-Policy.
+  Document bytes and iframe isolation are unchanged.
 
 ### Added
 

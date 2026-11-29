@@ -160,15 +160,29 @@ impl SrcdocArtifact {
 pub fn assemble(index_html: &str, injection: &Injection<'_>) -> SrcdocArtifact {
     let body = strip_leading_doctype(index_html);
 
-    let mut out = String::with_capacity(index_html.len() + 1024);
-    out.push_str("<!doctype html>\n");
-    out.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"");
-    out.push_str(&escape_attribute(injection.csp.as_str()));
-    out.push_str("\">\n");
+    const PREFIX: &str = "<!doctype html>\n<meta http-equiv=\"Content-Security-Policy\" content=\"";
+    const META_END: &str = "\">\n";
+    const SCRIPT_START: &str = "<script>";
+    const SCRIPT_END: &str = "</script>\n";
+
+    let policy = injection.csp.as_str();
+    let policy_len: usize = policy
+        .bytes()
+        .map(|byte| attribute_escape(byte).map_or(1, str::len))
+        .sum();
+    let prelude_len = injection.prelude_js.map_or(0, |prelude| {
+        SCRIPT_START.len() + prelude.len() + prelude.matches("</script").count() + SCRIPT_END.len()
+    });
+    let mut out = String::with_capacity(
+        PREFIX.len() + policy_len + META_END.len() + prelude_len + body.len(),
+    );
+    out.push_str(PREFIX);
+    append_escaped_attribute(&mut out, policy);
+    out.push_str(META_END);
     if let Some(prelude) = injection.prelude_js {
-        out.push_str("<script>");
-        out.push_str(&neutralize_script_end(prelude));
-        out.push_str("</script>\n");
+        out.push_str(SCRIPT_START);
+        append_neutralized_script(&mut out, prelude);
+        out.push_str(SCRIPT_END);
     }
     out.push_str(body);
     SrcdocArtifact(out)
@@ -198,19 +212,37 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 /// Escape a double-quoted attribute value. The policy is ours, not the
 /// napplet's, but a policy that escaped its own attribute would end the `meta`
 /// tag early and put the rest into the document as markup.
-fn escape_attribute(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn append_escaped_attribute(out: &mut String, value: &str) {
+    let mut start = 0;
+    for (index, matched) in value.match_indices(['&', '"', '<', '>']) {
+        out.push_str(&value[start..index]);
+        out.push_str(attribute_escape(matched.as_bytes()[0]).unwrap());
+        start = index + matched.len();
+    }
+    out.push_str(&value[start..]);
+}
+
+fn attribute_escape(byte: u8) -> Option<&'static str> {
+    match byte {
+        b'&' => Some("&amp;"),
+        b'"' => Some("&quot;"),
+        b'<' => Some("&lt;"),
+        b'>' => Some("&gt;"),
+        _ => None,
+    }
 }
 
 /// Keep a prelude from closing its own `<script>` element. Same reasoning as
 /// above: trusted source, but a `</script>` inside it would hand the remainder
 /// of the prelude to the parser as markup.
-fn neutralize_script_end(js: &str) -> String {
-    js.replace("</script", "<\\/script")
+fn append_neutralized_script(out: &mut String, js: &str) {
+    // Preserve the existing case-sensitive replacement, including partial tags.
+    let mut parts = js.split("</script");
+    out.push_str(parts.next().unwrap());
+    for part in parts {
+        out.push_str("<\\/script");
+        out.push_str(part);
+    }
 }
 
 #[cfg(test)]
