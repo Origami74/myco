@@ -1,0 +1,74 @@
+//! A mesh UDP socket as webrtc-rs sees one: the FIPS host candidate.
+//!
+//! Handed to each peer connection with `with_udp_sockets`, so ICE offers
+//! this node's `fd…` address next to the phone's own interfaces and uses
+//! whichever path works — over BLE, Wi-Fi Aware, USB or several hops, with no
+//! VPN, because the socket lives on Myco's userspace stack.
+//!
+//! The gatherer sends STUN through every socket, this one included; a STUN
+//! server is not on the mesh, so such sends are dropped here rather than
+//! failed (a failure would make webrtc-rs give up on the socket).
+
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::task::{Context, Poll};
+
+use fips_host::netstack::UdpSocket;
+use webrtc::runtime::{AsyncUdpSocket, RecvMeta, Transmit};
+
+#[derive(Debug)]
+pub(crate) struct FipsUdp(pub(crate) UdpSocket);
+
+impl FipsUdp {
+    fn send_one(&self, to: SocketAddr, payload: &[u8]) {
+        if let SocketAddr::V6(to) = to {
+            if fips_host::netstack::is_mesh(to.ip()) {
+                // Lost like any datagram if the stack stopped.
+                let _ = self.0.send_to(payload, to);
+            }
+        }
+    }
+}
+
+impl AsyncUdpSocket for FipsUdp {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::V6(self.0.local_addr()))
+    }
+
+    fn poll_send(&self, _cx: &mut Context<'_>, transmit: &Transmit<'_>) -> Poll<io::Result<usize>> {
+        match transmit.segment_size {
+            Some(size) if size > 0 => {
+                for chunk in transmit.contents.chunks(size) {
+                    self.send_one(transmit.destination, chunk);
+                }
+            }
+            _ => self.send_one(transmit.destination, transmit.contents),
+        }
+        Poll::Ready(Ok(transmit.contents.len()))
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() || meta.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let (payload, from) = match self.0.poll_recv_from(cx) {
+            Poll::Ready(datagram) => datagram,
+            Poll::Pending => return Poll::Pending,
+        };
+        let len = payload.len().min(bufs[0].len());
+        bufs[0][..len].copy_from_slice(&payload[..len]);
+        let mut m = RecvMeta::default();
+        m.addr = SocketAddr::V6(from);
+        m.len = len;
+        // At least 1, or webrtc-rs's de-segmentation divides by zero.
+        m.stride = len.max(1);
+        m.dst_ip = Some(std::net::IpAddr::V6(*self.0.local_addr().ip()));
+        meta[0] = m;
+        Poll::Ready(Ok(1))
+    }
+}

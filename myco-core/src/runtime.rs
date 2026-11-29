@@ -2719,7 +2719,10 @@ impl AppRuntime {
                                 .iter()
                                 .map(|s| s.to_string())
                                 .collect(),
-                        ),
+                        )
+                        // ICE over the mesh too: a candidate on the node's
+                        // fd address, through the userspace stack.
+                        .with_mesh(Arc::new(|| crate::mesh_net::stack().cloned())),
                     ))),
                     // NAP-INTENT's catalog: the Library, and the user's
                     // defaults.

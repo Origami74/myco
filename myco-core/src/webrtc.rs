@@ -27,8 +27,13 @@
 //!
 //! Relays: the user's own (NIP-65, as the outbox holds it), the peer's inbox
 //! for a direct session, and the napplet's hints; the configured relays when
-//! the user has no list. FIPS is not used here yet: that is a second socket
-//! for webrtc-rs's runtime.
+//! the user has no list.
+//!
+//! Paths: ICE picks among the phone's own interfaces and, when this process
+//! runs the mesh stack, a socket on this node's `fd…` address
+//! ([`fips_socket`]). A peer with FIPS (Myco, or any runtime whose OS has a
+//! mesh interface) is then reached over the mesh — BLE, Wi-Fi Aware, USB,
+//! several hops — with no internet; a peer without it ignores the candidate.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,6 +82,11 @@ const MAX_RELAYS: usize = 12;
 /// phone's public address when a session opens, nothing more.
 pub(crate) const DEFAULT_STUN: &[&str] = &["stun:stun.cloudflare.com:3478"];
 
+mod fips_socket;
+
+/// The mesh stack to put a FIPS socket on, when there is one.
+pub(crate) type MeshStack = Arc<dyn Fn() -> Option<fips_host::netstack::Netstack> + Send + Sync>;
+
 /// The device's WebRTC: shared by every window.
 pub(crate) struct CoreWebrtc {
     relays: Arc<dyn CvmRelays>,
@@ -88,6 +98,7 @@ pub(crate) struct CoreWebrtc {
     ice_servers: Vec<String>,
     /// Where peer connections bind: every interface, or loopback in tests.
     udp_addrs: Vec<String>,
+    mesh: MeshStack,
 }
 
 impl CoreWebrtc {
@@ -105,7 +116,14 @@ impl CoreWebrtc {
             fallback,
             ice_servers,
             udp_addrs: vec!["0.0.0.0:0".into(), "[::]:0".into()],
+            mesh: Arc::new(|| None),
         }
+    }
+
+    /// Offer a FIPS candidate on whatever mesh stack `mesh` returns.
+    pub(crate) fn with_mesh(mut self, mesh: MeshStack) -> Self {
+        self.mesh = mesh;
+        self
     }
 
     /// Bind peer connections here instead of every interface.
@@ -284,6 +302,7 @@ impl WebrtcTransport for CoreWebrtc {
             relays: self.relays.clone(),
             ice_servers: self.ice_servers.clone(),
             udp_addrs: self.udp_addrs.clone(),
+            mesh: self.mesh.clone(),
             events,
             closed: AtomicBool::new(false),
             state: Mutex::new(State::default()),
@@ -361,6 +380,7 @@ struct Session {
     relays: Arc<dyn CvmRelays>,
     ice_servers: Vec<String>,
     udp_addrs: Vec<String>,
+    mesh: MeshStack,
     events: LinkEvents,
     closed: AtomicBool,
     state: Mutex<State>,
@@ -657,6 +677,7 @@ impl Session {
             .with_configuration(config)
             .with_handler(handler)
             .with_udp_addrs(self.udp_addrs.clone())
+            .with_udp_sockets(self.fips_socket())
             .build()
             .await;
         let pc = match pc {
@@ -667,6 +688,21 @@ impl Session {
             }
         };
         Some((Arc::new(pc), gathered_rx))
+    }
+
+    /// A FIPS socket for one peer connection, if this process runs the mesh
+    /// stack. Freed with the connection.
+    fn fips_socket(&self) -> Vec<Arc<dyn webrtc::runtime::AsyncUdpSocket>> {
+        let Some(stack) = (self.mesh)() else {
+            return Vec::new();
+        };
+        match stack.bind_udp(0) {
+            Ok(socket) => vec![Arc::new(fips_socket::FipsUdp(socket))],
+            Err(e) => {
+                tracing::debug!("webrtc: no mesh socket: {e}");
+                Vec::new()
+            }
+        }
     }
 
     /// Wait for ICE gathering, bounded: non-trickle signaling sends the

@@ -355,3 +355,63 @@ fn signal_payloads_are_paja_shaped() {
     };
     assert_eq!(serde_json::to_string(&ours).unwrap(), paja);
 }
+
+/// Two mesh stacks, each one's packets offered to the other: two nodes and
+/// the FIPS mesh between them.
+fn mesh_pair() -> (fips_host::netstack::Netstack, fips_host::netstack::Netstack) {
+    use fips_host::netstack::{Config, Netstack};
+    let handle = tokio::runtime::Handle::current();
+    let (to_b, mut from_a) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (to_a, mut from_b) = mpsc::unbounded_channel::<Vec<u8>>();
+    let a = Netstack::start(
+        Config::new("fd00::a".parse().unwrap()),
+        Box::new(move |p| drop(to_b.send(p))),
+        &handle,
+    );
+    let b = Netstack::start(
+        Config::new("fd00::b".parse().unwrap()),
+        Box::new(move |p| drop(to_a.send(p))),
+        &handle,
+    );
+    let (a2, b2) = (a.clone(), b.clone());
+    tokio::spawn(async move {
+        while let Some(p) = from_a.recv().await {
+            let _ = b2.offer(p);
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(p) = from_b.recv().await {
+            let _ = a2.offer(p);
+        }
+    });
+    (a, b)
+}
+
+/// With no interface at all — no Wi-Fi, no internet, only the mesh — two
+/// devices still connect: the FIPS candidate is the one path ICE finds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_devices_connect_over_the_mesh_alone() {
+    let relay = Arc::new(Relay::default());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let (ma, mb) = mesh_pair();
+    let mesh_only = |keys: &Keys, stack: fips_host::netstack::Netstack| {
+        device(&relay, keys)
+            .bound_to(&[])
+            .with_mesh(Arc::new(move || Some(stack.clone())))
+    };
+    let (da, db) = (mesh_only(&ka, ma), mesh_only(&kb, mb));
+    let mut a = open(&da, spec(room("r1"))).await;
+    let mut b = open(&db, spec(room("r1"))).await;
+    wait_for(&mut a, 20, joined).await;
+    wait_for(&mut b, 20, joined).await;
+
+    a.link.send(Payload::Text("\"over fips\"".into())).unwrap();
+    let got = wait_for(&mut b, 5, |e| matches!(e, LinkEvent::Received { .. })).await;
+    assert_eq!(
+        got,
+        LinkEvent::Received {
+            from: ka.public_key().to_hex(),
+            payload: Payload::Text("\"over fips\"".into())
+        }
+    );
+}
