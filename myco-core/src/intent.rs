@@ -1369,28 +1369,53 @@ pub fn archetype_views(
     library: &[LibraryItem],
     defaults: &BTreeMap<String, String>,
 ) -> Vec<IntentArchetypeView> {
-    let catalog = catalog_from(library, defaults);
-    nap_intent::archetypes(&catalog)
+    // Settings only needs role membership and display fields, not the catalog's
+    // addresses, conventions, actions or parameter contracts.
+    let mut grouped: BTreeMap<&str, Vec<IntentCandidateView>> = BTreeMap::new();
+    for item in library.iter().filter(|i| i.kind == LibraryKind::Napplet) {
+        let Some(roles) = item.archetypes.as_ref().filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        let key = handler_key(&item.author_npub, item.d_tag.as_deref());
+        let title = if item.title.is_empty() {
+            item.d_tag.as_deref().unwrap_or_default()
+        } else {
+            &item.title
+        };
+        let pointer = if item.pointer.is_empty() {
+            &key
+        } else {
+            &item.pointer
+        };
+        // Multiple contracts for one role still yield one candidate per entry;
+        // distinct Library entries, even with the same key, remain distinct.
+        let slugs: std::collections::BTreeSet<_> = roles.iter().map(|a| a.slug.as_str()).collect();
+        for slug in slugs {
+            grouped.entry(slug).or_default().push(IntentCandidateView {
+                key: key.clone(),
+                title: title.to_string(),
+                pointer: pointer.clone(),
+            });
+        }
+    }
+    grouped
+        .entry(NSITE_ARCHETYPE)
+        .or_default()
+        .push(IntentCandidateView {
+            key: MYCO_HANDLER_KEY.to_string(),
+            title: "Myco".to_string(),
+            pointer: String::new(),
+        });
+    grouped
         .into_iter()
-        .map(|archetype| (nap_intent::candidates(&catalog, &archetype), archetype))
-        .map(|(candidates, archetype)| {
-            let default_key = candidates
-                .iter()
-                .find(|c| c.is_default)
-                .map(|c| c.key.clone())
-                .unwrap_or_default();
-            IntentArchetypeView {
-                archetype,
-                default_key,
-                candidates: candidates
-                    .into_iter()
-                    .map(|c| IntentCandidateView {
-                        title: c.title.clone().unwrap_or_else(|| c.d_tag.clone()),
-                        key: c.key,
-                        pointer: c.pointer,
-                    })
-                    .collect(),
-            }
+        .map(|(archetype, candidates)| IntentArchetypeView {
+            default_key: defaults
+                .get(archetype)
+                .filter(|key| candidates.iter().any(|c| &c.key == *key))
+                .cloned()
+                .unwrap_or_default(),
+            archetype: archetype.to_string(),
+            candidates,
         })
         .collect()
 }

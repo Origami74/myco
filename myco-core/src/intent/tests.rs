@@ -1414,3 +1414,151 @@ async fn launch_names_a_root_napplet() {
         author.to_bech32().unwrap()
     );
 }
+
+// Settings projection differential coverage.
+// Keep the former catalog-based projection as an independent behavior oracle.
+fn catalog_settings_views(
+    library: &[LibraryItem],
+    defaults: &BTreeMap<String, String>,
+) -> Vec<IntentArchetypeView> {
+    let catalog = catalog_from(library, defaults);
+    nap_intent::archetypes(&catalog)
+        .into_iter()
+        .map(|archetype| (nap_intent::candidates(&catalog, &archetype), archetype))
+        .map(|(candidates, archetype)| {
+            let default_key = candidates
+                .iter()
+                .find(|c| c.is_default)
+                .map(|c| c.key.clone())
+                .unwrap_or_default();
+            IntentArchetypeView {
+                archetype,
+                default_key,
+                candidates: candidates
+                    .into_iter()
+                    .map(|c| IntentCandidateView {
+                        title: c.title.clone().unwrap_or_else(|| c.d_tag.clone()),
+                        key: c.key,
+                        pointer: c.pointer,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn settings_item() -> LibraryItem {
+    serde_json::from_value(serde_json::json!({
+        "authorNpub": "invalid-author", "dTag": "app", "title": "App",
+        "urlHost": "", "pinned": true, "addedAt": 0, "kind": "napplet",
+        "archetypes": [
+            {"slug": "z", "convention": "napplet:z/open", "params": ["id"]},
+            {"slug": "a", "convention": "invalid"},
+            {"slug": "z", "convention": "napplet:z/share"},
+            {"slug": "z", "convention": "napplet:z/open", "params": ["other"]},
+            {"slug": "nsite", "convention": ""},
+            {"slug": "", "convention": ""}
+        ]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn settings_projection_matches_catalog_for_titles_pointers_authors_and_defaults() {
+    use nostr::nips::nip19::ToBech32;
+    let valid = nostr::PublicKey::from_hex(
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    )
+    .unwrap()
+    .to_bech32()
+    .unwrap();
+    // Empty authors combine with missing/empty d-tags and empty defaults below:
+    // an empty handler key remains a candidate, not a reason to drop the row.
+    for author in ["", "invalid-author", valid.as_str(), "myco"] {
+        for d_tag in [None, Some(""), Some("app")] {
+            for title in ["", "App", "  "] {
+                for pointer in ["", "naddr-with-relay-hints"] {
+                    let mut item = settings_item();
+                    item.author_npub = author.into();
+                    item.d_tag = d_tag.map(str::to_string);
+                    item.title = title.into();
+                    item.pointer = pointer.into();
+                    let key = handler_key(author, d_tag);
+                    for default in ["", "missing", "myco", key.as_str()] {
+                        let defaults = ["", "a", "z", "nsite", "absent"]
+                            .map(|slug| (slug.into(), default.into()))
+                            .into();
+                        let library = [item.clone(), item.clone()];
+                        assert_eq!(
+                            archetype_views(&library, &defaults),
+                            catalog_settings_views(&library, &defaults),
+                            "author={author}, d={d_tag:?}, title={title:?}, pointer={pointer}, default={default}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_projection_matches_catalog_for_missing_roles_kinds_and_library_order() {
+    let mut library = Vec::new();
+    for kind in [LibraryKind::Nsite, LibraryKind::Napplet] {
+        for roles in [None, Some(Vec::new()), settings_item().archetypes] {
+            let mut item = settings_item();
+            item.kind = kind;
+            item.archetypes = roles;
+            item.title = format!("entry {}", library.len());
+            library.push(item);
+        }
+    }
+    for length in 0..=library.len() {
+        for defaults in [
+            BTreeMap::new(),
+            BTreeMap::from([("nsite".into(), "myco".into())]),
+        ] {
+            let entries = &library[..length];
+            assert_eq!(
+                archetype_views(entries, &defaults),
+                catalog_settings_views(entries, &defaults)
+            );
+            let reversed: Vec<_> = entries.iter().rev().cloned().collect();
+            assert_eq!(
+                archetype_views(&reversed, &defaults),
+                catalog_settings_views(&reversed, &defaults)
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_projection_keeps_distinct_entries_but_deduplicates_each_entries_roles() {
+    let first = settings_item();
+    let mut second = first.clone();
+    second.title = "Second".into();
+    let rows = archetype_views(&[first, second], &BTreeMap::new());
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.archetype.as_str())
+            .collect::<Vec<_>>(),
+        ["", "a", "nsite", "z"]
+    );
+    assert_eq!(
+        rows[3]
+            .candidates
+            .iter()
+            .map(|c| c.title.as_str())
+            .collect::<Vec<_>>(),
+        ["App", "Second"]
+    );
+    assert_eq!(
+        rows[2].candidates.last().unwrap(),
+        &IntentCandidateView {
+            key: "myco".into(),
+            title: "Myco".into(),
+            pointer: String::new(),
+        }
+    );
+    assert!(rows.iter().all(|row| row.default_key.is_empty()));
+}

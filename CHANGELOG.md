@@ -147,6 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Neighborhood changes reconcile them immediately, including turning update
   receiving on; linked peers still reconnect and retry as before.
 
+- **Default apps settings use a lightweight role projection.** Listing handlers
+  no longer builds the full intent catalog or copies unused conventions and
+  parameter metadata; candidate order, display fields and defaults are unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
