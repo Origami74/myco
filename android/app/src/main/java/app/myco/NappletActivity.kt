@@ -208,6 +208,14 @@ class NappletActivity : ComponentActivity() {
      */
     private val deliveryTiming = DeliveryTiming()
 
+    /**
+     * Keeps Wi-Fi out of power save while this window is on screen and its
+     * napplet has a WebRTC session going. Asleep between beacons, the radio
+     * adds up to ~100 ms to each packet of a game's steady trickle. Taken on
+     * the first WebRTC frame, given back when the window leaves the screen.
+     */
+    private val lowLatency by lazy { LowLatencyWifi(applicationContext) }
+
     /** Drains runtime-initiated frames while the window is open. */
     private var drainJob: kotlinx.coroutines.Job? = null
     /**
@@ -343,6 +351,7 @@ class NappletActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        lowLatency.release()
         gamepadResumed = false
         syncGamepadFocus()
         super.onPause()
@@ -1044,6 +1053,7 @@ class NappletActivity : ComponentActivity() {
                     }
                     if (kind is Outbound.Host) hostCommand(kind.obj) else replyChannel?.postMessage(frame)
                     deliveryTiming.note(frame)
+                    if (frame.contains("\"webrtc.event\"")) lowLatency.want()
                 }
             }
         }
@@ -1642,6 +1652,38 @@ private val EXTRA_MIMES = mapOf(
 private val MIME_ALIASES = mapOf(
     "text/csv" to listOf("text/comma-separated-values", "application/csv"),
 )
+
+/**
+ * One `WIFI_MODE_FULL_LOW_LATENCY` lock (API 29+, Myco's floor). Android
+ * honours it only while the app is in the foreground with the screen on, so
+ * it costs nothing once the window is gone; [release] still gives it back on
+ * pause so a backgrounded game does not hold it.
+ */
+private class LowLatencyWifi(context: android.content.Context) {
+    private val lock: android.net.wifi.WifiManager.WifiLock? = runCatching {
+        val wifi = context.getSystemService(android.net.wifi.WifiManager::class.java)
+        wifi?.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "myco:webrtc")
+            ?.apply { setReferenceCounted(false) }
+    }.getOrNull()
+
+    @Synchronized
+    fun want() {
+        val l = lock ?: return
+        if (!l.isHeld) {
+            runCatching { l.acquire() }
+            Log.i("MycoWebrtc", "low-latency Wi-Fi on")
+        }
+    }
+
+    @Synchronized
+    fun release() {
+        val l = lock ?: return
+        if (l.isHeld) {
+            runCatching { l.release() }
+            Log.i("MycoWebrtc", "low-latency Wi-Fi off")
+        }
+    }
+}
 
 /** Averages the runtime-to-WebView time of pushed WebRTC messages; logs it every 5 s. */
 private class DeliveryTiming {

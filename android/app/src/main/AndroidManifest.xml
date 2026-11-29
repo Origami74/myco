@@ -22,6 +22,8 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- A Wi-Fi lock keeps the radio out of power save during a WebRTC game. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- The mesh comes back up after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
