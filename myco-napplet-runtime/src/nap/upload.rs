@@ -58,6 +58,10 @@ use crate::dispatch::NapContext;
 use crate::seams::{Envelope, UploadBlob, UploadErrorCode};
 use crate::session::{NappletIdentity, Session};
 
+#[cfg(test)]
+#[path = "upload_budget_tests.rs"]
+mod budget_tests;
+
 /// The largest upload, in bytes. Mirrored in `assets/shell.html`
 /// (`UPLOAD_MAX_BYTES`), which declines to read anything bigger; a test pins
 /// the two together.
@@ -92,7 +96,14 @@ const LOCAL_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// rate without a store of its own.
 #[derive(Default)]
 pub struct LocalUploads {
-    spent: Mutex<HashMap<NappletIdentity, VecDeque<(Instant, u64)>>>,
+    spent: Mutex<HashMap<NappletIdentity, LocalWindow>>,
+}
+
+#[derive(Default)]
+struct LocalWindow {
+    entries: VecDeque<(Instant, u64)>,
+    // Sum of entries, maintained under the same mutex on charge/expiry/refund.
+    used: u64,
 }
 
 impl LocalUploads {
@@ -100,27 +111,33 @@ impl LocalUploads {
     /// [`LOCAL_BUDGET_BYTES`].
     fn charge(&self, napplet: &NappletIdentity, size: u64) -> bool {
         let mut spent = self.spent.lock().unwrap();
-        let entries = spent.entry(napplet.clone()).or_default();
-        while entries
+        let window = match spent.get_mut(napplet) {
+            Some(window) => window,
+            None => spent.entry(napplet.clone()).or_default(),
+        };
+        while window
+            .entries
             .front()
             .is_some_and(|(at, _)| at.elapsed() >= LOCAL_WINDOW)
         {
-            entries.pop_front();
+            let (_, expired) = window.entries.pop_front().unwrap();
+            window.used -= expired;
         }
-        let used: u64 = entries.iter().map(|(_, n)| n).sum();
-        if used + size > LOCAL_BUDGET_BYTES {
+        if size > LOCAL_BUDGET_BYTES - window.used {
             return false;
         }
-        entries.push_back((Instant::now(), size));
+        window.entries.push_back((Instant::now(), size));
+        window.used += size;
         true
     }
 
     /// Give back the newest charge of `size`, for a keep that failed.
     fn refund(&self, napplet: &NappletIdentity, size: u64) {
         let mut spent = self.spent.lock().unwrap();
-        if let Some(entries) = spent.get_mut(napplet) {
-            if let Some(i) = entries.iter().rposition(|(_, n)| *n == size) {
-                entries.remove(i);
+        if let Some(window) = spent.get_mut(napplet) {
+            if let Some(i) = window.entries.iter().rposition(|(_, n)| *n == size) {
+                window.entries.remove(i);
+                window.used -= size;
             }
         }
     }

@@ -113,6 +113,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Neighborhood reads deduplicate event IDs with a local set instead of repeated
   scans, preserving first-seen order and held-only, grant, filter, and error behavior.
+### Performance
+
+- Keep a running byte total for each napplet's local upload budget instead
+  of re-summing its retained upload history on every request. Existing
+  napplets also reuse their budget-map key without cloning its strings.
+  Preserve expiry/refund accounting and refuse oversized charges without
+  overflowing. This reduces upload-path work, not idle wakeups; no battery
+  improvement has been measured.
 
 ### Added
 
