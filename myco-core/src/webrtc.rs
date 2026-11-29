@@ -70,6 +70,54 @@ const SIGNAL_MAX_AGE: u64 = 5 * 60;
 /// never returns (offline, or through the mesh socket) must not hold the
 /// offer back, and a signer app's prompt comes after this.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long ICE waits before nominating a host pair, so that a direct path
+/// that answers a little later than the mesh one can still win on priority.
+/// When the mesh is the only path it answers after this anyway.
+const HOST_ACCEPTANCE_WAIT: Duration = Duration::from_millis(100);
+
+/// The mesh candidate's ICE priority: a host candidate's type preference with
+/// the lowest local preference. Below every other host candidate, so a phone
+/// on the same Wi-Fi is reached directly; above reflexive and relayed ones,
+/// so the mesh still beats a trip through the internet.
+fn mesh_priority(component: u32) -> u32 {
+    (126 << 24) | (256 - component.min(256))
+}
+
+/// `sdp` with each mesh (`fd…`) candidate's priority lowered to
+/// [`mesh_priority`]. The far side ranks pairs by the priorities we send,
+/// so it then prefers any other direct path to the mesh.
+pub(crate) fn demote_mesh_candidates(sdp: &str) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let end = &line[body.len()..];
+        match body.strip_prefix("a=candidate:").and_then(demote_candidate) {
+            Some(fixed) => {
+                out.push_str("a=candidate:");
+                out.push_str(&fixed);
+                out.push_str(end);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// One candidate attribute's value with a lower priority, if it is a mesh
+/// address: `foundation component transport priority address port typ …`.
+fn demote_candidate(value: &str) -> Option<String> {
+    let fields: Vec<&str> = value.split(' ').collect();
+    let component: u32 = fields.get(1)?.parse().ok()?;
+    let address: std::net::Ipv6Addr = fields.get(4)?.parse().ok()?;
+    if !fips_host::netstack::is_mesh(&address) {
+        return None;
+    }
+    let priority = mesh_priority(component).to_string();
+    let mut fixed = fields.clone();
+    fixed[3] = &priority;
+    Some(fixed.join(" "))
+}
 /// How long a publish may wait for a relay's `OK`.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Presence re-announcing: first gap, and the longest.
@@ -795,8 +843,14 @@ impl Session {
                 }]
             })
             .build();
+        // Give a faster direct path a moment to answer too: otherwise the
+        // first pair to answer is nominated, whatever its priority.
+        let settings = webrtc::peer_connection::SettingEngineBuilder::new()
+            .with_host_acceptance_min_wait(Some(HOST_ACCEPTANCE_WAIT))
+            .build();
         let pc = PeerConnectionBuilder::new()
             .with_configuration(config)
+            .with_setting_engine(settings)
             .with_handler(handler)
             .with_udp_addrs(self.udp_addrs.clone())
             .with_udp_sockets(self.fips_socket())
@@ -847,7 +901,7 @@ impl Session {
             protocol: self.spec.protocol.clone(),
             description: Description {
                 kind: kind.clone(),
-                sdp: desc.sdp,
+                sdp: demote_mesh_candidates(&desc.sdp),
             },
             ordered: (!self.spec.ordered).then_some(false),
             max_retransmits: self.spec.max_retransmits,
@@ -1102,6 +1156,19 @@ impl Session {
                 _ => None,
             })
         };
+        for p in report.iter().filter_map(|e| match e {
+            RTCStatsReportEntry::IceCandidatePair(p) if p.current_round_trip_time > 0.0 => Some(p),
+            _ => None,
+        }) {
+            tracing::info!(
+                rtt_ms = (p.current_round_trip_time * 1000.0).round() as u64,
+                local = candidate(&p.local_candidate_id)
+                    .unwrap_or_else(|| p.local_candidate_id.clone()),
+                remote = candidate(&p.remote_candidate_id)
+                    .unwrap_or_else(|| p.remote_candidate_id.clone()),
+                "webrtc: pair answered"
+            );
+        }
         let Some(pair) = pair else {
             tracing::info!(
                 joined_ms = self.opened.elapsed().as_millis() as u64,

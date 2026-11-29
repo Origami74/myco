@@ -448,3 +448,27 @@ async fn a_session_is_closed_from_a_thread_with_no_runtime() {
     }
     panic!("the close never ran");
 }
+
+#[test]
+fn mesh_candidates_rank_below_other_host_candidates() {
+    let sdp = "v=0\r\n\
+        a=candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host\r\n\
+        a=candidate:2 1 udp 2130706431 fd12:3456::1 61001 typ host\r\n\
+        a=candidate:3 1 udp 1694498815 203.0.113.9 50001 typ srflx raddr 0.0.0.0 rport 0\r\n";
+    let out = super::demote_mesh_candidates(sdp);
+    let priority = |n: &str| -> u32 {
+        out.lines()
+            .find(|l| l.starts_with(&format!("a=candidate:{n} ")))
+            .and_then(|l| l.split(' ').nth(3))
+            .and_then(|p| p.parse().ok())
+            .unwrap()
+    };
+    assert_eq!(priority("1"), 2130706431, "LAN untouched");
+    assert!(priority("2") < priority("1"), "mesh below LAN");
+    assert!(priority("2") > priority("3"), "mesh above reflexive");
+    assert!(
+        out.contains("fd12:3456::1 61001 typ host\r\n"),
+        "rest of the line kept"
+    );
+    assert!(out.starts_with("v=0\r\n"));
+}
