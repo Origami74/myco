@@ -325,6 +325,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Borrow manifest blob hashes while planning nsite downloads, avoiding string
   copies for repeated paths without changing fetch priority or retries.
+- **Event-cache batches avoid repeated displacement reads.** Replacements
+  and deletions sharing a slot look up its previous contents once per save
+  attempt, and each candidate ID is checked once afterward. Every incoming
+  event is still submitted; replacement, deletion and retry rules are unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
