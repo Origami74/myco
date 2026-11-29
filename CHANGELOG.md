@@ -148,6 +148,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sheet that takes an app share or a neighborhood invitation alike.
 - **The invite sheet lists its neighborhoods as big tick rows** at the
   bottom, under "Inviting them to", and the code says which it joins.
+- **Invitation countdowns rest when not needed.** Invite and Join stop their
+  one-second timer while the app is in the background or the invitation has
+  expired, and refresh immediately when you return. A renewed invitation
+  starts counting down again.
 - **No name step in setup.** Myco uses its generated name (like "teal
   juno") until you set one in Settings. The phone's own name is no longer
   the default: it often carries a real name.
