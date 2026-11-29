@@ -175,6 +175,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a delayed WebView callback expires overdue calls in one batch. Existing wait
   limits are unchanged, and the timer is absent when no calls are waiting.
 
+- Batch newly minted NAP-NEIGHBOR neighborhood and peer tokens into one durable
+  save per enumeration, avoiding repeated whole-store writes and fsyncs. Warm
+  enumerations still do not save; token scope and stable addresses are unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one

@@ -307,9 +307,17 @@ pub fn load_checked(file: &Path) -> (Store, bool) {
     (Store::default(), aside.is_ok())
 }
 
+#[cfg(test)]
+thread_local! {
+    // Current-thread host tests count attempted saves without replacing real I/O.
+    pub(super) static SAVE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Write the store: temp file, fsync, rename, so a kill or power loss
 /// leaves the old file or the new one, never a torn one.
 pub fn save(file: &Path, store: &Store) -> anyhow::Result<()> {
+    #[cfg(test)]
+    SAVE_ATTEMPTS.with(|count| count.set(count.get() + 1));
     use std::io::Write as _;
     let tmp = file.with_extension("json.tmp");
     let mut f = std::fs::File::create(&tmp)?;
