@@ -162,7 +162,8 @@ class MainActivity : ComponentActivity() {
         // system icons legible when the AMOLED scheme is active.
         enableEdgeToEdge()
         core = MycoCore.client(this)
-        // A compile-time property of the core; one read is enough.
+        // A compile-time property of the core; one read is enough. (Also set
+        // by [MeshStart]; here too because the intro gate may skip that.)
         BleRadio.multipathCore = core.state().multipathCore
         // Restore the mesh-only (no IP fallback) preference into the core.
         core.dispatch(NativeActions.setOfflineOnly(prefs.getBoolean(PREF_OFFLINE_ONLY, false)))
@@ -352,36 +353,12 @@ class MainActivity : ComponentActivity() {
      * process-wide, and `startNode` is a no-op on a running node.
      */
     private fun startEnabledLanes() {
-        // The `!FIPS` AP lane: watch Wi-Fi and browse the LAN for fips-node
-        // mDNS adverts, feeding them to the node (Dev panel shows results).
-        // Passive and permissionless; process-wide, so idempotent across
-        // Activity recreation. The Wi-Fi watch always runs; the browse and
-        // advert follow the Settings "Network" switch.
-        ApRadio.ensureStarted(this, enabled = prefs.getBoolean(PREF_LAN, true))
-        // Phones plugged in while this phone is USB host: stock Android
-        // offers an MTP device to no app, so Myco listens for it itself.
-        app.myco.usb.UsbHostWatcher.ensureStarted(this)
-
-        // BLE and Wi-Fi Aware are ON by default (Aware only where the hardware
-        // supports it), and remembered thereafter.
-        if (prefs.getBoolean(PREF_BLE, true) && bleCorePermsGranted()) BleService.start(this)
-        if (prefs.getBoolean(PREF_AWARE, true) && AwareRadio.isSupported(this) && awarePermsGranted()) {
-            AwareService.start(this)
-        }
-
-        // The mesh is ON by default. The fips node's lifecycle follows this
-        // master switch (the radio toggles only gate their radios), so start it
-        // here too — idempotent with the radio services' own startNode calls.
-        // Myco's own traffic reaches the mesh through the core's own stack;
-        // the VPN follows "Allow other apps to use mesh" ([applyTunnel]).
-        // It needs no permission of its own, so it runs from the first launch;
-        // the radios join as their permissions land. A VPN consent that is
-        // missing is not asked for here — the popup, or the Settings warning
-        // that routes to it, owns that.
-        if (meshEnabled.value) {
-            core.dispatch(NativeActions.startNode())
-            if (connectionReady()) applyTunnel()
-        }
+        // Radios and the node: the same start the process makes on its own
+        // ([MeshStart]), here also for the first run, whose intro just ended.
+        MeshStart.ensure(this, introDone = true)
+        // The VPN follows "Allow other apps to use mesh"; a missing consent
+        // is the popup's to ask for, not this.
+        if (meshEnabled.value && connectionReady()) applyTunnel()
     }
 
     /** The mesh switch, flipped by the user (Settings › Mesh). */

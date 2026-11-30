@@ -140,6 +140,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The mesh is up however Myco starts.** It came up only when Myco's main
+  screen opened, so an app opened from its home-screen icon, a share into
+  Myco, or a phone just restarted had no mesh until then. It now starts
+  with the app, and again after a reboot or an update.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up
