@@ -203,11 +203,22 @@ class NappletActivity : ComponentActivity() {
 
     /**
      * Keeps Wi-Fi out of power save while this window is on screen and its
-     * napplet has a WebRTC session going. Asleep between beacons, the radio
-     * adds up to ~100 ms to each packet of a game's steady trickle. Taken on
-     * the first WebRTC frame, given back when the window leaves the screen.
+     * napplet has a WebRTC session open. Asleep between beacons, the radio
+     * adds up to ~100 ms to each packet of a game's steady trickle. Held only
+     * while both are true; see [syncLowLatency].
      */
     private val lowLatency by lazy { LowLatencyWifi(applicationContext) }
+
+    /** This window's open WebRTC sessions; see [syncLowLatency]. */
+    private val webrtcSessions = WebrtcSessions()
+
+    /** Between onResume and onPause. Main thread only. */
+    private var onScreen = false
+
+    /** Take or give back [lowLatency] to match the window and its sessions. Main thread. */
+    private fun syncLowLatency() {
+        if (onScreen && !isDestroyed && webrtcSessions.any()) lowLatency.want() else lowLatency.release()
+    }
 
     /** Drains runtime-initiated frames while the window is open. */
     private var drainJob: kotlinx.coroutines.Job? = null
@@ -220,10 +231,13 @@ class NappletActivity : ComponentActivity() {
      * limit until the process died; now the frame past the cap is dropped
      * and logged, and the shim's own per-call timeout answers the call.
      */
-    private val inbound = kotlinx.coroutines.channels.Channel<String>(INBOUND_CAPACITY)
+    private val inbound = kotlinx.coroutines.channels.Channel<Inbound>(INBOUND_CAPACITY)
 
-    /** `webrtc.send` frames queued and not yet answered; see the listener. */
-    private val queuedSends = java.util.concurrent.atomic.AtomicInteger(0)
+    /**
+     * NAP-WEBRTC frames queued or running on the WebRTC lane; a send takes
+     * the main-thread fast path only while there are none. See [WebrtcFrame].
+     */
+    private val webrtcOrder = WebrtcOrder(WEBRTC_QUEUE)
     private var frameJob: kotlinx.coroutines.Job? = null
 
     /**
@@ -232,11 +246,7 @@ class NappletActivity : ComponentActivity() {
      * and later frames may overlap.
      */
     private suspend fun relay(frame: String, awaitingInit: Boolean = false): Boolean {
-        val replies = try {
-            runCatching { client.nappletFrame(sessionId, frame) }.getOrDefault(emptyList())
-        } finally {
-            if (isWebrtcSend(frame)) queuedSends.decrementAndGet()
-        }
+        val replies = runCatching { client.nappletFrame(sessionId, frame) }.getOrDefault(emptyList())
         // Sorted here, off the main thread: a reply can be a picture as
         // megabytes of base64, and parsing that on the main thread froze the
         // window for as long as a feed was loading pictures.
@@ -348,10 +358,13 @@ class NappletActivity : ComponentActivity() {
         super.onResume()
         gamepadResumed = true
         syncGamepadFocus()
+        onScreen = true
+        syncLowLatency()
     }
 
     override fun onPause() {
-        lowLatency.release()
+        onScreen = false
+        syncLowLatency()
         gamepadResumed = false
         syncGamepadFocus()
         super.onPause()
@@ -992,24 +1005,27 @@ class NappletActivity : ComponentActivity() {
             val frame = message.data ?: return@addWebMessageListener
             // A WebRTC send is answered here, on the main thread: Rust hands it
             // to the connection without waiting, or says it can't and the frame
-            // takes the queue. Only while no send waits in the queue, so sends
-            // never overtake each other.
-            if (queuedSends.get() == 0 && isWebrtcSend(frame)) {
+            // takes the queue. Only while no NAP-WEBRTC frame waits in the queue
+            // or on its lane, so nothing of a session is overtaken.
+            val webrtc = WebrtcFrame.classify(frame)
+            if (webrtcOrder.mayAnswerNow(webrtc)) {
                 val replies = runCatching { client.nappletFrameNow(sessionId, frame) }.getOrNull()
                 if (replies != null) {
                     for (reply in replies) replyProxy.postMessage(reply)
                     return@addWebMessageListener
                 }
             }
-            val send = isWebrtcSend(frame)
-            if (send) queuedSends.incrementAndGet()
+            if (!webrtcOrder.enqueue(webrtc)) {
+                Log.w(TAG, "napplet WebRTC queue full; frame dropped")
+                return@addWebMessageListener
+            }
             // Never on this thread: a capability call can wait on the network
             // for seconds, and this is the main thread. Queued in arrival
             // order; the consumer decides what may overlap. A full queue drops
             // the frame rather than the memory: see [inbound].
-            val queued = inbound.trySend(frame)
+            val queued = inbound.trySend(Inbound(frame, webrtc))
             if (queued.isFailure) {
-                if (send) queuedSends.decrementAndGet()
+                webrtcOrder.done(webrtc)
                 if (!queued.isClosed) Log.w(TAG, "napplet frame queue full; frame dropped")
             }
         }
@@ -1017,7 +1033,8 @@ class NappletActivity : ComponentActivity() {
         // The inbound frames, driven off the main thread. Until the handshake
         // has answered, frames run one at a time in order — `shell.ready` must
         // land before the first capability call, or that call is refused as
-        // "not established". After it, each frame gets its own coroutine, so
+        // "not established". After it, each frame gets its own coroutine (but
+        // for the gamepad and NAP-WEBRTC lanes below, which keep order), so
         // a relay query waiting on a slow relay does not hold up the publish
         // behind it. Rust holds the session only for calls that change it.
         frameJob = lifecycleScope.launch(Dispatchers.IO) {
@@ -1027,18 +1044,53 @@ class NappletActivity : ComponentActivity() {
             // up every frame after it. Bounded: a flood only stalls this queue.
             val gamepadFrames = kotlinx.coroutines.channels.Channel<String>(GAMEPAD_QUEUE)
             launch { for (frame in gamepadFrames) relay(frame) }
-            var established = false
-            for (frame in inbound) {
-                if (established) {
-                    if (relayedType(frame)?.startsWith("gamepad.") == true) {
-                        gamepadFrames.send(frame)
-                        continue
+            // NAP-WEBRTC `send`/`sendBytes`/`close`/`admit` keep the napplet's
+            // order on a lane of their own, one at a time: overlapping, two
+            // sends could reach Rust swapped, or a send land after its
+            // session's close. Not behind [inFlight]: a lane waiting on slow
+            // relay calls would stall a game. Never suspends on send:
+            // [webrtcOrder] admits at most [WEBRTC_QUEUE] frames. `open` is not
+            // on it — see [WebrtcFrame].
+            val webrtcFrames = kotlinx.coroutines.channels.Channel<Inbound>(WEBRTC_QUEUE)
+            launch {
+                for (item in webrtcFrames) {
+                    try {
+                        relay(item.frame)
+                        val closed = WebrtcFrame.closedSession(item.frame)
+                        if (closed != null && webrtcSessions.closed(closed)) {
+                            withContext(Dispatchers.Main) { syncLowLatency() }
+                        }
+                    } finally {
+                        webrtcOrder.done(item.webrtc)
                     }
-                    val slots = if (isResourceCall(frame)) resourceInFlight else inFlight
-                    launch { slots.withPermit { relay(frame) } }
-                } else {
-                    if (relay(frame, awaitingInit = true)) established = true
                 }
+            }
+            var established = false
+            for (item in inbound) {
+                val frame = item.frame
+                if (!established) {
+                    // Strictly one at a time, NAP-WEBRTC frames included.
+                    try {
+                        if (relay(frame, awaitingInit = true)) established = true
+                    } finally {
+                        webrtcOrder.done(item.webrtc)
+                    }
+                    continue
+                }
+                val webrtc = if (item.webrtc == WebrtcFrame.UNSURE) WebrtcFrame.resolve(frame) else item.webrtc
+                if (webrtc.onLane) {
+                    webrtcFrames.send(item)
+                    continue
+                }
+                // Not for the lane after all (an `open`, or a big frame that
+                // only mentions WebRTC): it holds back no send.
+                webrtcOrder.done(item.webrtc)
+                if (relayedType(frame)?.startsWith("gamepad.") == true) {
+                    gamepadFrames.send(frame)
+                    continue
+                }
+                val slots = if (isResourceCall(frame)) resourceInFlight else inFlight
+                launch { slots.withPermit { relay(frame) } }
             }
         }
 
@@ -1049,11 +1101,16 @@ class NappletActivity : ComponentActivity() {
         // closes rather than outliving it.
         drainJob = lifecycleScope.launch {
             while (isActive) {
+                var sessionsChanged = false
                 val frames = withContext(Dispatchers.IO) {
                     runCatching { client.nappletNextFrames(sessionId, DRAIN_WAIT_MS) }
                         .getOrDefault(emptyList())
-                        .map { it to sortFrame(it, awaitingInit = false) }
+                        .map {
+                            if (webrtcSessions.observe(it)) sessionsChanged = true
+                            it to sortFrame(it, awaitingInit = false)
+                        }
                 }
+                if (sessionsChanged) syncLowLatency()
                 // postMessage is main-thread work; the wait and the sorting
                 // above were not.
                 for ((frame, kind) in frames) {
@@ -1066,7 +1123,6 @@ class NappletActivity : ComponentActivity() {
                         break
                     }
                     if (kind is Outbound.Host) hostCommand(kind.obj) else replyChannel?.postMessage(frame)
-                    if (frame.contains("\"webrtc.event\"")) lowLatency.want()
                 }
             }
         }
@@ -1216,6 +1272,8 @@ class NappletActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        onScreen = false
+        lowLatency.release()
         drainJob?.cancel()
         reviewWatch?.cancel()
         frameJob?.cancel()
@@ -1258,6 +1316,12 @@ class NappletActivity : ComponentActivity() {
 
         /** Gamepad subscribe/unsubscribe frames waiting their turn, in order. */
         private const val GAMEPAD_QUEUE = 16
+
+        /** NAP-WEBRTC frames queued or running on their lane, at most. See [webrtcOrder]. */
+        private const val WEBRTC_QUEUE = 64
+
+        /** One inbound shell frame, and what it is to NAP-WEBRTC (read on arrival). */
+        private class Inbound(val frame: String, val webrtc: WebrtcFrame)
 
         /** A touch this recent stands in for a gesture behind a web link. See [openLink]. */
         private const val GESTURE_WINDOW_MS = 5_000L
@@ -1327,19 +1391,6 @@ class NappletActivity : ComponentActivity() {
                 if (obj.optString("channel") != "napplet") return null
                 obj.optJSONObject("message")?.optString("type")
             }.getOrNull()?.ifEmpty { null }
-
-        /**
-         * Whether an inbound frame is a napplet's `webrtc.send`/`sendBytes`.
-         * Cheap for every other frame: only one naming it and no bigger than a
-         * send can be is parsed.
-         */
-        private fun isWebrtcSend(frame: String): Boolean =
-            frame.length <= MAX_SEND_FRAME &&
-                frame.contains("\"webrtc.send") &&
-                relayedType(frame).let { it == "webrtc.send" || it == "webrtc.sendBytes" }
-
-        /** A send's payload is at most 64 KiB; base64 and the envelope on top. */
-        private const val MAX_SEND_FRAME = 96 * 1024
 
         /** Whether an inbound frame is a napplet's `resource.*` call. */
         private fun isResourceCall(frame: String): Boolean =
