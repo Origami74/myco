@@ -5,9 +5,10 @@
 //! whichever path works — over BLE, Wi-Fi Aware, USB or several hops, with no
 //! VPN, because the socket lives on Myco's userspace stack.
 //!
-//! The gatherer sends STUN through every socket, this one included; a STUN
-//! server is not on the mesh, so such sends are dropped here rather than
-//! failed (a failure would make webrtc-rs give up on the socket).
+//! The socket gives a host candidate only (the fork's `with_udp_sockets`
+//! gathers nothing else on it), so nothing here talks to a STUN server.
+//! A send to anything off the mesh is dropped rather than failed anyway: a
+//! failure would make webrtc-rs give up on the socket.
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -57,7 +58,8 @@ impl AsyncUdpSocket for FipsUdp {
             return Poll::Ready(Ok(0));
         }
         let (payload, from) = match self.0.poll_recv_from(cx) {
-            Poll::Ready(datagram) => datagram,
+            Poll::Ready(Ok(datagram)) => datagram,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         };
         let len = payload.len().min(bufs[0].len());

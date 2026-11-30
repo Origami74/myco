@@ -1,7 +1,8 @@
 //! UDP on the stack's address: datagrams in and out, no smoltcp.
 //!
 //! UDP needs no state machine, so this side never touches the TCP driver or
-//! its lock. A bound port has an inbox; [`Netstack::offer`] drops each
+//! its lock: whether the stack stopped is an atomic. A bound port has an
+//! inbox; [`Netstack::offer`] drops each
 //! datagram for it straight in, and a reader is woken. Sending writes the
 //! IPv6 and UDP headers and hands the packet to the stack's egress.
 //!
@@ -159,6 +160,21 @@ impl Shared {
         true
     }
 
+    /// Wake every UDP reader: the stack stopped.
+    pub(super) fn wake_udp_readers(&self) {
+        let inboxes: Vec<_> = self.udp_ports().bound.values().cloned().collect();
+        for inbox in inboxes {
+            let waker = inbox.lock().unwrap_or_else(|e| e.into_inner()).waker.take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     pub(super) fn udp_ports(&self) -> std::sync::MutexGuard<'_, Ports> {
         self.udp.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -189,7 +205,7 @@ impl super::Netstack {
     /// Bind a UDP socket on `port`, or on a free one in the ephemeral range
     /// for `0`.
     pub fn bind_udp(&self, port: u16) -> io::Result<UdpSocket> {
-        if self.shared.lock().shut {
+        if self.shared.stopped() {
             return Err(super::stopped());
         }
         let mut ports = self.shared.udp_ports();
@@ -245,7 +261,7 @@ impl UdpSocket {
                 "not a mesh address",
             ));
         }
-        if self.shared.lock().shut {
+        if self.shared.stopped() {
             return Err(super::stopped());
         }
         (self.shared.egress)(packet(self.local_addr(), to, payload)?);
@@ -253,10 +269,15 @@ impl UdpSocket {
     }
 
     /// The next datagram, or `Pending` with `cx` registered to be woken.
-    pub fn poll_recv_from(&self, cx: &mut Context<'_>) -> Poll<(Vec<u8>, SocketAddrV6)> {
+    /// An error once the stack has stopped and nothing is left to read.
+    pub fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<(Vec<u8>, SocketAddrV6)>> {
         let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
         match inbox.queue.pop_front() {
-            Some(datagram) => Poll::Ready(datagram),
+            Some(datagram) => Poll::Ready(Ok(datagram)),
+            None if self.shared.stopped() => Poll::Ready(Err(super::stopped())),
             None => {
                 inbox.waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -264,8 +285,8 @@ impl UdpSocket {
         }
     }
 
-    /// The next datagram.
-    pub async fn recv_from(&self) -> (Vec<u8>, SocketAddrV6) {
+    /// The next datagram, or an error once the stack has stopped.
+    pub async fn recv_from(&self) -> io::Result<(Vec<u8>, SocketAddrV6)> {
         std::future::poll_fn(|cx| self.poll_recv_from(cx)).await
     }
 }

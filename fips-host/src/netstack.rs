@@ -57,7 +57,7 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -177,6 +177,8 @@ struct Shared {
     /// UDP ports and their inboxes. Apart from `state`: UDP never needs the
     /// TCP driver.
     udp: Mutex<udp::Ports>,
+    /// The stack has stopped: `state.shut`, readable without its lock.
+    stopped: AtomicBool,
 }
 
 struct State {
@@ -262,7 +264,10 @@ impl Drop for Owner {
     fn drop(&mut self) {
         if let Some(shared) = self.0.upgrade() {
             shared.lock().shut = true;
+            shared.stopped.store(true, Ordering::SeqCst);
             shared.wake.notify_one();
+            // UDP readers waiting on an inbox learn the stack stopped.
+            shared.wake_udp_readers();
         }
     }
 }
@@ -326,6 +331,7 @@ impl Netstack {
             egress,
             dropped: AtomicUsize::new(0),
             udp: Mutex::new(udp::Ports::default()),
+            stopped: AtomicBool::new(false),
         });
         handle.spawn(drive(shared.clone()));
         Self {

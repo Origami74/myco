@@ -519,14 +519,20 @@ async fn udp_datagrams_cross_between_two_stacks() {
     assert!(a.shared.ephemeral.contains(&sa.local_addr().port()));
 
     sa.send_to(b"ping", at(B, 4000)).unwrap();
-    let (got, from) = tokio::time::timeout(WAIT, sb.recv_from()).await.unwrap();
+    let (got, from) = tokio::time::timeout(WAIT, sb.recv_from())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(got, b"ping");
     assert_eq!(from, sa.local_addr());
 
     // A datagram a few times the MTU travels whole: FIPS fragments, not us.
     let big = vec![7u8; 4000];
     sb.send_to(&big, from).unwrap();
-    let (got, _) = tokio::time::timeout(WAIT, sa.recv_from()).await.unwrap();
+    let (got, _) = tokio::time::timeout(WAIT, sa.recv_from())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(got, big);
 }
 
@@ -565,9 +571,26 @@ async fn a_full_udp_inbox_drops_rather_than_grows() {
     }
     assert_eq!(a.dropped(), 10);
     for i in 0..UDP_QUEUE {
-        let (got, _) = s.recv_from().await;
+        let (got, _) = s.recv_from().await.unwrap();
         assert_eq!(got, vec![i as u8]);
     }
+}
+
+#[tokio::test]
+async fn a_udp_reader_learns_the_stack_stopped() {
+    let (a, _rx) = stack(A);
+    let s = a.bind_udp(6100).unwrap();
+    let reader = tokio::spawn(async move {
+        let got = s.recv_from().await;
+        (got.map(|_| ()).map_err(|e| e.kind()), s)
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!reader.is_finished(), "nothing to read yet");
+    drop(a);
+    let (got, s) = tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
+    assert_eq!(got, Err(io::ErrorKind::NotConnected));
+    let sent = s.send_to(b"x", at(B, 1));
+    assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::NotConnected);
 }
 
 /// Two stacks not wired to each other.
