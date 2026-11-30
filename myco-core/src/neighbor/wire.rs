@@ -253,6 +253,11 @@ pub async fn pull_into(
 /// a napplet following a neighborhood several ways at once (a lobby, a
 /// leaderboard, a call's signaling) would otherwise use them up and be
 /// refused (`429`), as well as paying a socket setup each.
+///
+/// A follower that falls [`SUB_BEHIND`] behind is dropped with an error
+/// rather than holding up the others on its socket; so is one the peer
+/// refuses or closes (`CLOSED`). Either way the caller is told, to try
+/// again.
 pub async fn follow(
     link: &Link,
     n: NeighborhoodId,
@@ -261,7 +266,10 @@ pub async fn follow(
     on_open: impl FnOnce(),
 ) -> anyhow::Result<()> {
     let id = shared::next_id();
-    loop {
+    let ended_early = || anyhow::anyhow!("the link's socket ended");
+    // A socket can end between being picked and taking us: another is
+    // tried, a few times.
+    for _ in 0..3 {
         let hub = shared::hub(link, n);
         let (opened_tx, opened) = tokio::sync::oneshot::channel();
         let (ended_tx, ended) = tokio::sync::oneshot::channel();
@@ -273,7 +281,6 @@ pub async fn follow(
             ended: ended_tx,
         });
         if added.is_err() {
-            // That socket was just ending: take (or make) another.
             hub.retire();
             continue;
         }
@@ -282,32 +289,43 @@ pub async fn follow(
             id,
         };
         let mut ended = ended;
+        // Both dropped unanswered: the socket ended before it took us.
         tokio::select! {
             up = opened => {
                 if up.is_err() {
-                    return match ended.await {
-                        Ok(result) => result.map_err(|e| anyhow::anyhow!(e)),
-                        Err(_) => Err(anyhow::anyhow!("the link's socket ended")),
-                    };
+                    match ended.await {
+                        Ok(result) => return result.map_err(|e| anyhow::anyhow!(e)),
+                        Err(_) => continue,
+                    }
                 }
             }
-            result = &mut ended => {
-                return match result {
-                    Ok(result) => result.map_err(|e| anyhow::anyhow!(e)),
-                    Err(_) => Err(anyhow::anyhow!("the link's socket ended")),
-                };
-            }
+            result = &mut ended => match result {
+                Ok(result) => return result.map_err(|e| anyhow::anyhow!(e)),
+                Err(_) => continue,
+            },
         }
         on_open();
         return match ended.await {
             Ok(result) => result.map_err(|e| anyhow::anyhow!(e)),
-            Err(_) => Err(anyhow::anyhow!("the link's socket ended")),
+            Err(_) => Err(ended_early()),
         };
     }
+    Err(ended_early())
 }
 
 /// Most `REQ`s one socket carries. The peer takes 16.
 pub const SUBS_PER_SOCKET: usize = 16;
+/// How far (in bytes of events) one follower may fall behind its socket
+/// before it is dropped. Above a peer's whole backlog
+/// ([`super::data::MAX_LINK_BACKLOG`] events) of ordinary size, so only a
+/// follower that has stopped keeping up is dropped.
+pub const SUB_BEHIND: usize = 16 * 1024 * 1024;
+
+/// End every shared follow socket to `link`, as a dropped connection would.
+#[cfg(test)]
+pub fn drop_follow_sockets(link: &Link) {
+    shared::drop_all(link);
+}
 
 /// The shared sockets behind [`follow`].
 mod shared {
@@ -322,7 +340,7 @@ mod shared {
 
     use super::super::id::NeighborhoodId;
     use super::super::link::Link;
-    use super::{open, relay_urls, scoped, EXCHANGE_TIMEOUT, SUBS_PER_SOCKET};
+    use super::{open, relay_urls, scoped, EXCHANGE_TIMEOUT, SUBS_PER_SOCKET, SUB_BEHIND};
 
     pub(super) enum Cmd {
         Add {
@@ -332,15 +350,24 @@ mod shared {
             /// Fired once the `REQ` is on an open socket.
             opened: oneshot::Sender<()>,
             /// Fired when the subscription ends: `Ok` for an orderly end.
+            /// Dropped unanswered if the socket ended before taking it.
             ended: oneshot::Sender<Result<(), String>>,
         },
+        /// The follower left: its place on the socket is free.
         Remove(u64),
+        /// The follower's receiver is gone: close its `REQ`.
+        Gone(u64),
+        /// End the socket, as a dropped connection would.
+        #[cfg(test)]
+        Drop,
     }
 
     /// One shared socket to one link, in one neighborhood.
     pub(super) struct Hub {
         key: (String, NeighborhoodId),
         pub(super) cmds: mpsc::UnboundedSender<Cmd>,
+        /// Places taken: followers that joined and have not left. Changed
+        /// only under [`HUBS`]' lock, with `dead`.
         subs: AtomicUsize,
         dead: AtomicBool,
     }
@@ -348,16 +375,30 @@ mod shared {
     impl Hub {
         /// Take this socket off the list: no new subscription joins it.
         pub(super) fn retire(&self) {
+            let mut hubs = lock();
+            self.retire_locked(&mut hubs);
+        }
+
+        fn retire_locked(&self, hubs: &mut Hubs) {
             self.dead.store(true, Ordering::SeqCst);
-            let mut hubs = HUBS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(list) = hubs.get_mut(&self.key) {
                 list.retain(|h| !std::ptr::eq(Arc::as_ptr(h), self));
                 if list.is_empty() {
                     hubs.remove(&self.key);
                 }
             }
+        }
+
+        /// Give back one place. `true` when it was the last: the hub is
+        /// retired in the same step, so no one picks it as it ends.
+        fn release(&self) -> bool {
+            let mut hubs = lock();
+            let left = self.subs.load(Ordering::SeqCst).saturating_sub(1);
+            self.subs.store(left, Ordering::SeqCst);
+            if left == 0 {
+                self.retire_locked(&mut hubs);
+            }
+            left == 0
         }
     }
 
@@ -377,6 +418,11 @@ mod shared {
     static HUBS: LazyLock<Mutex<Hubs>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static NEXT: AtomicU64 = AtomicU64::new(1);
 
+    fn lock() -> std::sync::MutexGuard<'static, Hubs> {
+        HUBS.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn next_id() -> u64 {
         NEXT.fetch_add(1, Ordering::Relaxed)
     }
@@ -386,9 +432,7 @@ mod shared {
     /// do not all crowd onto one.
     pub(super) fn hub(link: &Link, n: NeighborhoodId) -> Arc<Hub> {
         let key = (link.id.clone(), n);
-        let mut hubs = HUBS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hubs = lock();
         let list = hubs.entry(key.clone()).or_default();
         if let Some(hub) = list.iter().find(|h| {
             !h.dead.load(Ordering::SeqCst) && h.subs.load(Ordering::SeqCst) < SUBS_PER_SOCKET
@@ -408,9 +452,55 @@ mod shared {
         hub
     }
 
+    #[cfg(test)]
+    pub(super) fn drop_all(link: &Link) {
+        for ((id, _), list) in lock().iter() {
+            if *id == link.id {
+                for hub in list {
+                    let _ = hub.cmds.send(Cmd::Drop);
+                }
+            }
+        }
+    }
+
+    /// One follower on the socket. Its events go through its own forwarder,
+    /// so one slow follower never holds up the socket or the others.
     struct Sub {
-        tx: mpsc::Sender<Event>,
+        fwd: mpsc::UnboundedSender<(Event, usize)>,
+        /// Bytes handed to the forwarder and not yet taken by the follower.
+        behind: Arc<AtomicUsize>,
         ended: oneshot::Sender<Result<(), String>>,
+    }
+
+    /// Hand each event on to `tx` as the follower takes it; say `Gone` when
+    /// its receiver is dropped.
+    fn forwarder(
+        id: u64,
+        tx: mpsc::Sender<Event>,
+        cmds: mpsc::UnboundedSender<Cmd>,
+        behind: Arc<AtomicUsize>,
+    ) -> mpsc::UnboundedSender<(Event, usize)> {
+        let (fwd, mut rx) = mpsc::unbounded_channel::<(Event, usize)>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    next = rx.recv() => match next {
+                        Some((event, bytes)) => {
+                            let taken = tx.send(event).await.is_ok();
+                            behind.fetch_sub(bytes, Ordering::SeqCst);
+                            if !taken {
+                                break;
+                            }
+                        }
+                        // The socket let it go.
+                        None => return,
+                    },
+                    _ = tx.closed() => break,
+                }
+            }
+            let _ = cmds.send(Cmd::Gone(id));
+        });
+        fwd
     }
 
     fn req(id: u64, filters: &[Filter]) -> Message {
@@ -426,8 +516,14 @@ mod shared {
         Message::text(serde_json::Value::Array(req).to_string())
     }
 
+    fn close(key: &str) -> Message {
+        Message::text(serde_json::json!(["CLOSE", key]).to_string())
+    }
+
     /// Own one socket: open it, put each subscription on it, route what
     /// comes back by subscription id, and end every subscription with it.
+    /// Whenever a subscription leaves for a reason of ours, its `REQ` is
+    /// closed on the peer, so the peer never holds one nobody reads.
     async fn run(
         hub: Arc<Hub>,
         link: Link,
@@ -467,20 +563,29 @@ mod shared {
                             break Err(e.to_string());
                         }
                         let _ = opened.send(());
-                        subs.insert(format!("s{id}"), Sub { tx, ended });
+                        let behind = Arc::new(AtomicUsize::new(0));
+                        let fwd = forwarder(id, tx, hub.cmds.clone(), behind.clone());
+                        subs.insert(format!("s{id}"), Sub { fwd, behind, ended });
                     }
                     Some(Cmd::Remove(id)) => {
                         let key = format!("s{id}");
                         if let Some(sub) = subs.remove(&key) {
                             let _ = sub.ended.send(Ok(()));
-                            let close = serde_json::json!(["CLOSE", key]).to_string();
-                            let _ = ws.send(Message::text(close)).await;
+                            let _ = ws.send(close(&key)).await;
                         }
-                        hub.subs.fetch_sub(1, Ordering::SeqCst);
-                        if hub.subs.load(Ordering::SeqCst) == 0 {
+                        if hub.release() {
                             break Ok(());
                         }
                     }
+                    Some(Cmd::Gone(id)) => {
+                        let key = format!("s{id}");
+                        if let Some(sub) = subs.remove(&key) {
+                            let _ = sub.ended.send(Ok(()));
+                            let _ = ws.send(close(&key)).await;
+                        }
+                    }
+                    #[cfg(test)]
+                    Some(Cmd::Drop) => break Err("dropped".into()),
                     None => break Ok(()),
                 },
                 frame = ws.next() => {
@@ -496,18 +601,32 @@ mod shared {
                         Some("EVENT") => {
                             let Some(sub) = subs.get(key) else { continue };
                             let Ok(event) = serde_json::from_value::<Event>(v[2].clone()) else { continue };
-                            // Waits when that follower's keeper is behind: a
-                            // peer streaming faster than we store is slowed,
-                            // not buffered without end.
-                            if event.verify().is_ok() && sub.tx.send(event).await.is_err() {
+                            if event.verify().is_err() {
+                                continue;
+                            }
+                            let bytes = text.len();
+                            // Never waits on one follower: past its allowance
+                            // it is dropped, to follow again from the backlog.
+                            let why = if sub.behind.load(Ordering::SeqCst) + bytes > SUB_BEHIND {
+                                Some(Err("fell behind the peer".to_string()))
+                            } else {
+                                sub.behind.fetch_add(bytes, Ordering::SeqCst);
+                                sub.fwd.send((event, bytes)).err().map(|_| Ok(()))
+                            };
+                            if let Some(why) = why {
                                 if let Some(sub) = subs.remove(key) {
-                                    let _ = sub.ended.send(Ok(()));
+                                    tracing::debug!(link = %link.id, ?why, "follower dropped");
+                                    let _ = sub.ended.send(why);
+                                    let _ = ws.send(close(key)).await;
                                 }
                             }
                         }
+                        // The peer refused or ended it: the follower hears so,
+                        // to try again (on another socket if this one is full).
                         Some("CLOSED") => {
                             if let Some(sub) = subs.remove(key) {
-                                let _ = sub.ended.send(Ok(()));
+                                let reason = v[2].as_str().unwrap_or_default();
+                                let _ = sub.ended.send(Err(format!("closed by the peer: {reason}")));
                             }
                         }
                         _ => {}
@@ -520,13 +639,10 @@ mod shared {
         for (_, sub) in subs.drain() {
             let _ = sub.ended.send(outcome.clone());
         }
-        // Anyone who queued a join meanwhile tries again elsewhere.
+        // Anyone who queued a join meanwhile is dropped unanswered: `follow`
+        // takes that as its cue to try another socket.
         cmds.close();
-        while let Some(cmd) = cmds.recv().await {
-            if let Cmd::Add { ended, .. } = cmd {
-                let _ = ended.send(Err("the link's socket ended".into()));
-            }
-        }
+        while cmds.recv().await.is_some() {}
     }
 }
 
