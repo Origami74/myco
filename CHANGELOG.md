@@ -130,6 +130,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Convert incoming internet relay events directly into verified core events,
   retaining their owned content buffer instead of building an intermediate
   JSON object. Existing parsing and signature-verification behavior is preserved.
+### Performance
+
+- Select the newest nsite manifest in one pass without sorting the relay answer
+  or cloning its site identifiers; preserve first-answer timestamp ties.
 
 ### Added
 
