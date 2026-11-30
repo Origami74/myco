@@ -1,5 +1,6 @@
 package app.myco
 
+import app.myco.neighbor.MeshOffSheet
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -782,21 +783,12 @@ class NappletActivity : ComponentActivity() {
                     )
                 }
                 if (meshOffAsk) {
-                    AlertDialog(
-                        onDismissRequest = { meshOffAsk = false },
-                        title = { Text("Turn on the mesh?") },
-                        text = {
-                            Text("This app wants to reach phones around you, but the mesh is off. Turn it on to reach them.")
+                    MeshOffSheet(
+                        onTurnOn = {
+                            meshOffAsk = false
+                            MeshStart.turnOn(this@NappletActivity)
                         },
-                        confirmButton = {
-                            TextButton(onClick = {
-                                meshOffAsk = false
-                                MeshStart.turnOn(this@NappletActivity)
-                            }) { Text("Turn on the mesh") }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { meshOffAsk = false }) { Text("Not now") }
-                        },
+                        onDismiss = { meshOffAsk = false },
                     )
                 }
                 pendingExternal?.let { uri ->
