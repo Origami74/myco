@@ -463,6 +463,16 @@ pub struct NappletHost {
     mesh_watch: Option<MeshWatch>,
 }
 
+/// The calls that send into a neighborhood: publishing, uploading, and a
+/// WebRTC session signalled through it (joining a game publishes nothing).
+const SENDS: &[&str] = &[
+    "relay.publish",
+    "relay.publishEncrypted",
+    "outbox.publish",
+    "upload.upload",
+    "webrtc.open",
+];
+
 /// The mesh's state, and the neighborhoods to tell Nearby apart: for
 /// [`NappletHost::tell_if_mesh_off`].
 pub(crate) struct MeshWatch {
@@ -496,9 +506,10 @@ impl NappletHost {
         self
     }
 
-    /// If `frame_json` names one of the napplet's `neighborhood://`
-    /// addresses that is Nearby, and the mesh is off, ask the window to
-    /// offer turning it on ([`ToShell::MeshOff`]), once per window. A cheap
+    /// If `frame_json` (a send: see [`SENDS`]) names one of the napplet's
+    /// `neighborhood://` addresses that is Nearby, and the mesh is off, ask
+    /// the window to offer turning it on ([`ToShell::MeshOff`]), once per
+    /// window: dismissed, it stays dismissed until the app is opened again. A cheap
     /// substring check first: most frames name no neighborhood.
     async fn tell_if_mesh_off(&self, session_id: &str, frame_json: &str) {
         use std::sync::atomic::Ordering;
@@ -971,9 +982,13 @@ impl NappletHost {
             return Vec::new();
         };
 
-        // Nearby with the mesh off reaches no one: the window offers to turn
-        // the mesh on.
-        self.tell_if_mesh_off(session_id, frame_json).await;
+        // Sending into Nearby with the mesh off reaches no one: the window
+        // offers to turn the mesh on. Only for a send: reading Nearby (a
+        // lobby watching every place) is no sign the user wants to reach
+        // anyone, and asking then would nag.
+        if SENDS.contains(&message.msg_type.as_str()) {
+            self.tell_if_mesh_off(session_id, frame_json).await;
+        }
 
         // The session handle is cloned out and the map's lock released before
         // awaiting, so a slow capability call never blocks another window.
