@@ -1,10 +1,10 @@
 //! Focused unit tests, included by nap::encrypted (also runnable in an exact-source harness).
 use super::looks_like_nip44;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 
-struct CountingAllocator;
+pub(crate) struct CountingAllocator;
 thread_local! {
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -20,23 +20,22 @@ fn record_allocation() {
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_allocation();
-        unsafe { System.alloc(layout) }
+        unsafe { crate::nap::intent::tests::TEST_ALLOCATOR.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_allocation();
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { crate::nap::intent::tests::TEST_ALLOCATOR.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record_allocation();
-        unsafe { System.realloc(ptr, layout, size) }
+        unsafe { crate::nap::intent::tests::TEST_ALLOCATOR.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { crate::nap::intent::tests::TEST_ALLOCATOR.dealloc(ptr, layout) }
     }
 }
 
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+pub(crate) static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 // The pre-optimization gate is the behavioral oracle, including its cheap guards.
 fn original_shape_gate(content: &str) -> bool {

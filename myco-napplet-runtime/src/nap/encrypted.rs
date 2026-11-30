@@ -26,7 +26,7 @@ use crate::seams::{Envelope, Signer};
 
 #[cfg(test)]
 #[path = "../../tests/nip44_shape/mod.rs"]
-mod shape_tests;
+pub(crate) mod shape_tests;
 
 /// Whether `content` has the shape of a NIP-44 v2 payload: base64 of a
 /// version byte 2, a nonce, at least one padded block and a MAC.

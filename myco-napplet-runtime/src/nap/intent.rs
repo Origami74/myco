@@ -919,7 +919,7 @@ pub fn changed_frame(session: &Session, availability: &Value) -> Option<Envelope
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dispatch::{dispatch, needs_session};
     use crate::session::NappletIdentity;
@@ -927,7 +927,7 @@ mod tests {
     use std::sync::Arc;
 
     // Count only allocations on the measured test thread, not concurrent tests.
-    struct CountingAllocator;
+    pub(crate) struct CountingAllocator;
 
     thread_local! {
         static ALLOCATIONS: std::cell::Cell<Option<(usize, usize)>> = const {
@@ -946,26 +946,36 @@ mod tests {
     unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
             record_allocation(layout.size());
-            unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+            unsafe { std::alloc::GlobalAlloc::alloc(&crate::nap::fs::tests::ALLOCATOR, layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
             record_allocation(layout.size());
-            unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout) }
+            unsafe {
+                std::alloc::GlobalAlloc::alloc_zeroed(&crate::nap::fs::tests::ALLOCATOR, layout)
+            }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-            unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
+            unsafe {
+                std::alloc::GlobalAlloc::dealloc(&crate::nap::fs::tests::ALLOCATOR, ptr, layout)
+            }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
             record_allocation(size);
-            unsafe { std::alloc::GlobalAlloc::realloc(&std::alloc::System, ptr, layout, size) }
+            unsafe {
+                std::alloc::GlobalAlloc::realloc(
+                    &crate::nap::fs::tests::ALLOCATOR,
+                    ptr,
+                    layout,
+                    size,
+                )
+            }
         }
     }
 
-    #[global_allocator]
-    static TEST_ALLOCATOR: CountingAllocator = CountingAllocator;
+    pub(crate) static TEST_ALLOCATOR: CountingAllocator = CountingAllocator;
 
     fn measured<T>(operation: impl FnOnce() -> T) -> (T, (usize, usize)) {
         struct Reset;

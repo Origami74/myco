@@ -145,9 +145,11 @@ fn subscription_owners_and_generation_cancellation_keep_their_lifetimes() {
     let old_handle = snapshot.subscription_handle("relay", "feed-0");
     live.subscribe("feed-0", vec![]).unwrap();
     assert!(old_handle.is_closed());
+    // A replaced subscription's work ends even while a snapshot holds it:
+    // nothing would ever read its results, so it must not keep pulling.
     assert!(
-        !old_work.is_cancelled(),
-        "snapshot still owns the old subscription"
+        old_work.is_cancelled(),
+        "replaced subscription work ends despite the snapshot"
     );
     let new_handle = live.subscription_handle("relay", "feed-0");
     let new_work = live.sub_work("relay", "feed-0");

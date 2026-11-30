@@ -906,7 +906,7 @@ fn io_error(e: std::io::Error) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dispatch::dispatch;
     use crate::session::NappletIdentity;
@@ -1426,16 +1426,15 @@ mod tests {
 
     // Count only allocations on the calling thread, so parallel runtime tests
     // cannot affect the rejected-write allocation regression.
-    struct CountingAllocator;
+    pub(crate) struct CountingAllocator;
     thread_local! {
         static ALLOCATED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
-    #[global_allocator]
-    static ALLOCATOR: CountingAllocator = CountingAllocator;
+    pub(crate) static ALLOCATOR: CountingAllocator = CountingAllocator;
 
     unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-            ALLOCATED.with(|n| {
+            let _ = ALLOCATED.try_with(|n| {
                 if let Some(bytes) = n.get() {
                     n.set(Some(bytes + layout.size()));
                 }
@@ -1448,7 +1447,7 @@ mod tests {
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-            ALLOCATED.with(|n| {
+            let _ = ALLOCATED.try_with(|n| {
                 if let Some(bytes) = n.get() {
                     n.set(Some(bytes + size));
                 }
@@ -1478,6 +1477,9 @@ mod tests {
             assert_eq!(result, Err(POLICY_DENIED));
             allocated
         };
+        // The first rejection pays a small one-time setup cost (64 B); warm
+        // it so only payload-sized storage can differ between the two.
+        measure(&small);
         let small_bytes = measure(&small);
         let large_bytes = measure(&large);
         assert_eq!(f.contents(), b"keep");

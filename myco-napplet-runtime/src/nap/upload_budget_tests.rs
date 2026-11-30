@@ -1,8 +1,8 @@
 use super::*;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 
-struct CountingAllocator;
+pub(crate) struct CountingAllocator;
 
 thread_local! {
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -22,29 +22,32 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_allocation();
         // SAFETY: the caller supplies a valid layout for System.
-        unsafe { System.alloc(layout) }
+        unsafe { crate::nap::slot_tests::ALLOCATOR.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_allocation();
         // SAFETY: the caller supplies a valid layout for System.
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { crate::nap::slot_tests::ALLOCATOR.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: ptr/layout belong to the System allocation being freed.
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { crate::nap::slot_tests::ALLOCATOR.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record_allocation();
         // SAFETY: the caller supplies System's pointer/layout and valid size.
-        unsafe { System.realloc(ptr, layout, size) }
+        unsafe { crate::nap::slot_tests::ALLOCATOR.realloc(ptr, layout, size) }
     }
 }
 
+// One test binary takes one #[global_allocator]. The counting allocators of
+// these tests chain: each counts its own thread's measured section, then
+// hands the call on. Order: upload budget, slot, NIP-44 shape, intent, fs.
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+pub(crate) static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
 fn oversized_charge_is_refused_without_poisoning_the_budget() {
