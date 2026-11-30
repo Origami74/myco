@@ -1035,6 +1035,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    // tungstenite's handshake callback fixes the closure's large Err type.
+    #[allow(clippy::result_large_err)]
     async fn fallback_reuses_payload_but_authenticates_each_url_and_matches_ack_id() {
         use super::super::link::{sign_offer, Links, OfferContent, Service};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

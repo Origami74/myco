@@ -607,7 +607,7 @@ fn said_no(e: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 #[path = "blossom_upload/allocation_tests.rs"]
-mod allocation_tests;
+pub(crate) mod allocation_tests;
 
 #[cfg(test)]
 mod tests {

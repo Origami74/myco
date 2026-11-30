@@ -421,7 +421,7 @@ async fn handle_client_frame(
 
 #[cfg(test)]
 #[path = "mesh_relay_backlog_tests.rs"]
-mod backlog_tests;
+pub(crate) mod backlog_tests;
 
 #[cfg(test)]
 mod tests {

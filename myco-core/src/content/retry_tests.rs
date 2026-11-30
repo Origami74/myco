@@ -1,9 +1,9 @@
 //! Retry allocation accounting is confined to this unit-test binary and thread.
 use super::*;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::{Cell, RefCell};
 
-struct CountingAllocator;
+pub(crate) struct CountingAllocator;
 
 thread_local! {
     static ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -39,27 +39,30 @@ fn record_allocation(bytes: usize) {
 
 // No logging or allocating bookkeeping inside the allocator. Other test threads
 // and Content's background tasks are deliberately outside the measured region.
+// One test binary takes one #[global_allocator]. These counting allocators
+// chain: each counts its own thread's measured section, then hands the call
+// on. Order: content retry, mesh relay backlog, Blossom upload, frames.
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+pub(crate) static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_allocation(layout.size());
-        System.alloc(layout)
+        crate::mesh_relay::backlog_tests::ALLOCATOR.alloc(layout)
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_allocation(layout.size());
-        System.alloc_zeroed(layout)
+        crate::mesh_relay::backlog_tests::ALLOCATOR.alloc_zeroed(layout)
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record_allocation(size);
-        System.realloc(ptr, layout, size)
+        crate::mesh_relay::backlog_tests::ALLOCATOR.realloc(ptr, layout, size)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout)
+        crate::mesh_relay::backlog_tests::ALLOCATOR.dealloc(ptr, layout)
     }
 }
 
@@ -136,6 +139,7 @@ fn retriable_library_allocations_ignore_unrelated_metadata() {
             LibraryArchetype {
                 slug: "slug".repeat(1024),
                 convention: "convention".repeat(1024),
+                params: vec!["param".repeat(1024); 8],
             };
             8
         ]);

@@ -1,6 +1,6 @@
 //! Allocation regression for the real handler, not a replacement serializer.
 use super::*;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 
 // Event/query clones allocate PAYLOAD bytes. An encoded JSON String grows past
@@ -10,9 +10,8 @@ const ENCODED_ALLOCATION: usize = 48 * 1024;
 thread_local! {
     static LARGE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
-struct EncodingAllocator;
-#[global_allocator]
-static ALLOCATOR: EncodingAllocator = EncodingAllocator;
+pub(crate) struct EncodingAllocator;
+pub(crate) static ALLOCATOR: EncodingAllocator = EncodingAllocator;
 fn record(size: usize) {
     if size >= ENCODED_ALLOCATION {
         let _ = LARGE_ALLOCATIONS.try_with(|count| {
@@ -25,14 +24,14 @@ fn record(size: usize) {
 unsafe impl GlobalAlloc for EncodingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
-        unsafe { System.alloc(layout) }
+        unsafe { crate::blossom_upload::allocation_tests::ALLOCATOR.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { crate::blossom_upload::allocation_tests::ALLOCATOR.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record(size);
-        unsafe { System.realloc(ptr, layout, size) }
+        unsafe { crate::blossom_upload::allocation_tests::ALLOCATOR.realloc(ptr, layout, size) }
     }
 }
 struct EncodingMeasurement;

@@ -1,9 +1,9 @@
 //! Count payload-sized client allocations, not the loopback servers' buffers.
 use super::*;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 
-struct CountingAllocator;
+pub(crate) struct CountingAllocator;
 thread_local! {
     static PAYLOAD_SIZE: Cell<usize> = const { Cell::new(0) };
     static COPIES: Cell<usize> = const { Cell::new(0) };
@@ -20,23 +20,22 @@ fn record(size: usize) {
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
-        unsafe { System.alloc(layout) }
+        unsafe { crate::neighbor::frames::tests::ALLOCATOR.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { crate::neighbor::frames::tests::ALLOCATOR.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record(size);
-        unsafe { System.realloc(ptr, layout, size) }
+        unsafe { crate::neighbor::frames::tests::ALLOCATOR.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { crate::neighbor::frames::tests::ALLOCATOR.dealloc(ptr, layout) }
     }
 }
 
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+pub(crate) static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[tokio::test(flavor = "current_thread")]
 async fn retries_and_mirror_share_one_payload_allocation() {

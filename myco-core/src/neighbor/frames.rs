@@ -12,7 +12,7 @@ pub(super) fn delivery(sub: &impl Serialize, event: &Event) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nostr::{Event, EventBuilder, Keys, Kind, Tag};
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -20,7 +20,7 @@ mod tests {
 
     // Count requested allocation/reallocation bytes only on the measuring test's
     // thread; event construction, decoding and parallel tests are outside it.
-    struct Counting;
+    pub(crate) struct Counting;
     thread_local! {
         static BYTES: Cell<Option<usize>> = const { Cell::new(None) };
     }
@@ -44,8 +44,7 @@ mod tests {
             System.realloc(ptr, layout, size)
         }
     }
-    #[global_allocator]
-    static ALLOCATOR: Counting = Counting;
+    pub(crate) static ALLOCATOR: Counting = Counting;
 
     fn allocated(f: impl FnOnce() -> String) -> (String, usize) {
         BYTES.with(|n| n.set(Some(0)));
