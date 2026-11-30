@@ -105,6 +105,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Assemble napplet iframe documents in one exactly sized buffer, avoiding
   temporary copies of the capability prelude and escaped Content-Security-Policy.
   Document bytes and iframe isolation are unchanged.
+### Performance
+
+- Deduplicate normalized NAP-IDENTITY follows/mutes keys inline, allocating
+  output key strings only for unique answers rather than every input tag.
 
 ### Added
 
