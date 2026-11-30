@@ -1177,9 +1177,11 @@ impl Session {
         match body.kind.as_str() {
             // The lower key offers; an offer the wrong way round is not ours.
             "offer" if peer.to_hex() < self.me.to_hex() => {
-                // Not admitted yet: dropped, not held. It offers again every
-                // few seconds, and is answered once let in.
+                // Not admitted (yet, or again after its last connection was
+                // given up): ask the napplet, and drop the offer. It offers
+                // again every few seconds, and is answered once let in.
                 if self.spec.napplet_admits && !self.lock().admitted.contains(&peer) {
+                    self.hold_for_admission(&peer);
                     return;
                 }
                 self.offered(peer, payload, at).await;
@@ -2010,7 +2012,9 @@ impl Session {
                 state.admitted.remove(peer);
                 state.acked.remove(peer);
                 state.nonces.remove(peer);
-                state.soy_peers.remove(peer);
+                // `soy_peers` keeps the run: a `soy-rtc/1` peer whose
+                // connection failed or timed out offers again from the same
+                // run, and must still be recognised. A new run replaces it.
             }
             gone
         };
