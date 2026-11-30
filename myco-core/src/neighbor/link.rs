@@ -2551,6 +2551,7 @@ mod tests {
                         name: "First id second".into(),
                     },
                 ],
+                signing_keys: SigningKeys::default(),
                 ephemeral: Some(Ephemeral {
                     device: "not displayed".into(),
                 }),
@@ -2564,6 +2565,7 @@ mod tests {
                 name: Some(String::new()),
                 created: 2,
                 pending: vec![],
+                signing_keys: SigningKeys::default(),
                 ephemeral: None,
             },
             Link {
@@ -2575,6 +2577,7 @@ mod tests {
                 name: Some("Local name".into()),
                 created: 3,
                 pending: vec![],
+                signing_keys: SigningKeys::default(),
                 ephemeral: None,
             },
         ];
