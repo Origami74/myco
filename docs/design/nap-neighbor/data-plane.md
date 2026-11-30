@@ -45,14 +45,23 @@ ws://<npub>.fips:4873/nh/{pk}/relay?n=<neighborhood id>&ttl=<hops>
 - `REQ` answers with what may be passed on
   ([policy.md](policy.md#what-a-peer-is-given)), then `EOSE`, and stays
   open: new events that may be passed on follow until `CLOSE` or the socket
-  ends. Up to 16 open per connection. With relay reads off in this side's
+  ends. Up to 16 open per connection; a 17th gets `CLOSED`
+  `"error: too many subscriptions …"`. With relay reads off in this side's
   offer, `REQ` gets `CLOSED` `"restricted: …"`.
+- A connection that falls behind the neighborhood's live feed closes its
+  open `REQ`s (`CLOSED` `"error: fell behind …"`), so their followers
+  subscribe again and get what is kept from the backlog.
 - `EVENT` is kept once and passed on to the other links carrying `n` while
   `ttl > 0` and policy allows. With relay writes off, it gets `OK false`
   `"restricted: …"`.
-- A send or a one-off pull uses one connection per exchange, with a 20 s cap.
-  A pull reads at most 2000 events, and only those matching the filter are
-  kept. A followed subscription keeps its connection.
+- Sends to one link share one connection per neighborhood and hop count:
+  sent in order, paced under the peer's frame limit, and closed after 10 s
+  with nothing to send. A refused (`429`) or dropped connection is opened
+  again with a backoff and what was not answered is sent again, for up to
+  20 s per event (10 s for a signal). At most 256 wait per link.
+- A one-off pull uses its own connection, with a 20 s cap. It reads at most
+  2000 events, and only those matching the filter are kept. A followed
+  subscription keeps its connection.
 - The client dials the peer's relay URLs from its offer, FIPS first.
 
 Socket limits: 4 per link (a 5th gets `429`); on each, messages and frames
@@ -69,7 +78,8 @@ open.
 | Blob read | Local scoped store, then each link carrying `n` in turn | That peer only |
 | Upload | Kept in the local scoped store | Not supported |
 
-- Sends are spawned: a slow peer holds up nobody.
+- Sends are queued per link: a slow peer holds up nobody, and each peer
+  gets events in the order they were sent.
 - Each event id is passed on once per neighborhood.
 - Events by muted authors are hidden and not passed on.
 - Pulled backlog is kept and shown to live subscribers, not passed on.
@@ -85,6 +95,10 @@ listens:
   socket past that), so a napplet following a neighborhood several ways at
   once neither runs into the link's 4-socket limit nor pays a socket setup
   for each.
+- **A slow subscription holds up no other.** One that falls 16 MiB behind
+  is closed (`CLOSE` to the peer) and follows again. Any subscription that
+  ends on this side closes its `REQ` on the peer; one the peer closes
+  (`CLOSED`) is tried again.
 - **A peer who joins or comes back in reach** gets it too. A link starting,
   ending, changing what it carries, or answering again after
   2 min of silence wakes the subscription to check.
@@ -112,9 +126,14 @@ relay (`signaling.neighborhood`).
 - **Not kept.** A signal goes to this device's subscribers and, as hops and
   policy allow, to the links carrying the neighborhood. It is never written
   to the scoped store, so no later reader (here or on a peer) sees it.
-- **Once.** Each id is passed on once per neighborhood (the last 2048 are
-  remembered).
-- **Fresh only.** One more than 5 minutes old or ahead is dropped.
+- **Once.** Each id is passed on once per neighborhood. Ids are remembered
+  for 10 minutes, as long as a signal can be fresh, so a replay is always
+  caught; past 16 384 in a neighborhood, new signals are refused rather
+  than fresh ids forgotten.
+- **Fresh only.** One more than 5 minutes old or ahead, or past its NIP-40
+  `expiration`, is dropped.
+- **Paced.** Each link may pass 20 signals a second, in bursts of 100;
+  past that they are dropped.
 - Everything else about carriage is unchanged: mutes, `pass_on`, hops, and
   which links carry the neighborhood. In `nearby` a signal reaches the
   phones in reach and stops.
