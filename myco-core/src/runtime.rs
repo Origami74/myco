@@ -331,6 +331,9 @@ pub struct AppRuntime {
     /// off Nostr, and the dial state the driver task keeps. `None` only on a
     /// startup error, where there is no data dir to persist choices to.
     public_nodes: Option<Arc<crate::public_nodes::PublicNodes>>,
+    /// Wakes the link presence loop when Myco comes on screen, so peers that
+    /// backed off while unreachable are checked again at once.
+    presence_wake: Arc<tokio::sync::Notify>,
 }
 
 impl AppRuntime {
@@ -509,6 +512,7 @@ impl AppRuntime {
                 }),
             }));
         let node_live = Arc::new(AtomicBool::new(false));
+        let presence_wake = Arc::new(tokio::sync::Notify::new());
         let public_nodes = Arc::new(crate::public_nodes::PublicNodes::new(
             data_dir,
             crate::public_nodes::PublicNodeSettings::load(Path::new(data_dir)),
@@ -569,6 +573,7 @@ impl AppRuntime {
             // Neighborhood links: check on each peer so "here now" is true.
             rt.spawn(crate::neighbor::service::keep_in_touch(
                 link_service.links.clone(),
+                presence_wake.clone(),
             ));
             // Nearby: ephemeral links with whoever is directly in reach.
             rt.spawn(crate::neighbor::nearby::keep_nearby(
@@ -736,6 +741,7 @@ impl AppRuntime {
                 Path::new(data_dir),
             ))),
             public_nodes: Some(public_nodes),
+            presence_wake,
         })
     }
 
@@ -958,6 +964,7 @@ impl AppRuntime {
             // Attempts still render live; they just do not survive a restart.
             attempt_store: None,
             public_nodes: None,
+            presence_wake: Arc::default(),
         }
     }
 
@@ -1212,6 +1219,9 @@ impl AppRuntime {
             NativeAppAction::SetAppForeground { foreground } => {
                 if let Some(public_nodes) = &self.public_nodes {
                     public_nodes.set_foreground(foreground);
+                }
+                if foreground {
+                    self.presence_wake.notify_one();
                 }
                 self.rev += 1;
             }

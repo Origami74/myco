@@ -716,6 +716,12 @@ impl PresenceRetry {
         true
     }
 
+    /// The user is looking: drop any backoff so the next sweep checks now.
+    fn wake(&mut self, now: tokio::time::Instant) {
+        self.next = now;
+        self.delay = PRESENCE_RETRY_FIRST;
+    }
+
     fn finish(&mut self, now: tokio::time::Instant, success: bool) {
         self.checking = false;
         // The outer sweep supplies the successful cadence. Adding another
@@ -741,12 +747,23 @@ fn presence_urls(link: &Link) -> Vec<String> {
 /// checks. Failed checks back off from 60s to 10min; success returns to 30s.
 /// New endpoints bypass old backoff, but never overlap a check for that link.
 /// Retry state is transient and only kept for links still sharing something.
-pub async fn keep_in_touch(links: Arc<Links>) {
+/// `wake` (Myco coming on screen) clears every backoff and checks at once, so
+/// a peer that came back is seen when the user looks, not up to 10min later.
+pub async fn keep_in_touch(links: Arc<Links>, wake: Arc<tokio::sync::Notify>) {
     let mut tick = tokio::time::interval(PRESENCE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let retries: Arc<Mutex<BTreeMap<String, PresenceRetry>>> = Arc::default();
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = wake.notified() => {
+                let now = tokio::time::Instant::now();
+                for retry in retries.lock().unwrap().values_mut() {
+                    retry.wake(now);
+                }
+                tick.reset();
+            }
+        }
         let active: Vec<_> = links
             .all()
             .into_iter()
@@ -1149,7 +1166,7 @@ mod tests {
         let mut svc = service();
         svc.bases = vec![base];
         let _bob = linked_at(&svc, &home()).await;
-        let presence = tokio::spawn(keep_in_touch(svc.links.clone()));
+        let presence = tokio::spawn(keep_in_touch(svc.links.clone(), Arc::default()));
         // Real loopback HTTP: no replacement for the scheduler or call path.
         tokio::time::sleep(std::time::Duration::from_secs(32)).await;
         let attempts = requests.load(std::sync::atomic::Ordering::SeqCst);
@@ -1159,6 +1176,68 @@ mod tests {
             attempts, 1,
             "a failed presence check must back off beyond 30s"
         );
+    }
+
+    #[test]
+    fn coming_on_screen_clears_presence_backoff() {
+        let now = tokio::time::Instant::now();
+        let urls = vec!["http://peer/old".to_string()];
+        let mut retry = PresenceRetry::new(urls.clone(), now);
+        let mut now = now;
+        for seconds in [60, 120, 240] {
+            assert!(retry.start(urls.clone(), now));
+            retry.finish(now, false);
+            if seconds < 240 {
+                now += std::time::Duration::from_secs(seconds);
+            }
+        }
+        // Third failure: the next check is 240s away.
+        assert!(!retry.start(urls.clone(), now), "backed off");
+        retry.wake(now);
+        assert!(retry.start(urls.clone(), now), "checked at once on wake");
+        retry.finish(now, false);
+        assert_eq!(
+            retry.next,
+            now + PRESENCE_RETRY_FIRST,
+            "backoff starts over from the first step"
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_wake_checks_a_backed_off_peer_at_once() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(move || {
+                    let count = count.clone();
+                    async move {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+        let mut svc = service();
+        svc.bases = vec![base];
+        let _bob = linked_at(&svc, &home()).await;
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let presence = tokio::spawn(keep_in_touch(svc.links.clone(), wake.clone()));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let first = requests.load(std::sync::atomic::Ordering::SeqCst);
+        // The failed check backs off 60s; coming on screen skips that.
+        wake.notify_one();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let after = requests.load(std::sync::atomic::Ordering::SeqCst);
+        presence.abort();
+        server.abort();
+        assert_eq!(first, 1, "the first sweep checks at once");
+        assert_eq!(after, 2, "coming on screen checks a backed-off peer now");
     }
 
     #[tokio::test]
@@ -1210,7 +1289,7 @@ mod tests {
             }
         });
         let started = tokio::time::Instant::now();
-        let presence = tokio::spawn(keep_in_touch(svc.links.clone()));
+        let presence = tokio::spawn(keep_in_touch(svc.links.clone(), Arc::default()));
         tokio::time::timeout(std::time::Duration::from_secs(50), async {
             while svc.links.last_seen(&alice.id) == before {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1288,7 +1367,7 @@ mod tests {
             unblock.notified().await;
             socket.write_all(b"{}").await.unwrap();
         });
-        let presence = tokio::spawn(keep_in_touch(svc.links.clone()));
+        let presence = tokio::spawn(keep_in_touch(svc.links.clone(), Arc::default()));
         tokio::time::timeout(std::time::Duration::from_secs(5), headers_sent.notified())
             .await
             .unwrap();

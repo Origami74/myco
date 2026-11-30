@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A neighbor that stopped answering is checked on less often, backing off
+  from every minute to every 10 minutes. Opening Myco checks it again at once.
 - Reduce idle UDP descriptor fan-out polling while fencing already-received
   socket announcements across node replacement and withdrawal. LAN and Aware
   descriptor delivery remains event-driven; sockets remain owned by the node.
