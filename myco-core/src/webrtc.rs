@@ -1247,35 +1247,52 @@ impl Session {
             conn,
             gathered: gathered_tx,
         });
-        let config = RTCConfigurationBuilder::new()
-            .with_ice_servers(if self.ice_servers.is_empty() {
-                Vec::new()
-            } else {
-                vec![RTCIceServer {
-                    urls: self.ice_servers.clone(),
-                    ..Default::default()
-                }]
-            })
-            .build();
-        // Give a faster direct path a moment to answer too: otherwise the
-        // first pair to answer is nominated, whatever its priority.
-        let settings = webrtc::peer_connection::SettingEngineBuilder::new()
-            .with_host_acceptance_min_wait(Some(HOST_ACCEPTANCE_WAIT))
-            .build();
-        let pc = PeerConnectionBuilder::new()
-            .with_configuration(config)
-            .with_setting_engine(settings)
-            .with_handler(handler)
-            .with_udp_addrs(self.udp_addrs.clone())
-            .with_udp_sockets(self.fips_socket())
-            .with_data_channel_send_buffer_limit(SEND_BUFFER_LIMIT)
-            .build()
-            .await;
-        let pc = match pc {
+        let build = |mdns: bool| {
+            let config = RTCConfigurationBuilder::new()
+                .with_ice_servers(if self.ice_servers.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![RTCIceServer {
+                        urls: self.ice_servers.clone(),
+                        ..Default::default()
+                    }]
+                })
+                .build();
+            // Give a faster direct path a moment to answer too: otherwise the
+            // first pair to answer is nominated, whatever its priority.
+            let mut settings = webrtc::peer_connection::SettingEngineBuilder::new()
+                .with_host_acceptance_min_wait(Some(HOST_ACCEPTANCE_WAIT));
+            if !mdns {
+                settings =
+                    settings.with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled);
+            }
+            let settings = settings.build();
+            PeerConnectionBuilder::new()
+                .with_configuration(config)
+                .with_setting_engine(settings)
+                .with_handler(handler.clone())
+                .with_udp_addrs(self.udp_addrs.clone())
+                .with_udp_sockets(self.fips_socket())
+                .with_data_channel_send_buffer_limit(SEND_BUFFER_LIMIT)
+                .build()
+        };
+        let pc = match build(true).await {
             Ok(pc) => pc,
+            // webrtc-rs opens a multicast socket for mDNS on every build, and
+            // its failure fails the build. A phone with no usable network
+            // (Wi-Fi and mobile data off, only a placeholder interface left)
+            // can't join the group: "No such device". The mesh may still
+            // reach the peer, and mDNS only resolves another runtime's
+            // `.local` names: build again without it.
             Err(e) => {
-                tracing::warn!("webrtc: peer connection not made: {e}");
-                return None;
+                tracing::info!("webrtc: no mDNS socket ({e}); without mDNS");
+                match build(false).await {
+                    Ok(pc) => pc,
+                    Err(e) => {
+                        tracing::warn!("webrtc: peer connection not made: {e}");
+                        return None;
+                    }
+                }
             }
         };
         Some((Arc::new(pc), gathered_rx))
