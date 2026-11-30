@@ -306,6 +306,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copied and rechecked with a fixed-size buffer off the async workers, rather
   than loaded into memory in full. Only a matching SHA-256 replaces the
   installer file; failed exports clean up their private temporary file.
+- **Napplet file writes respect the memory budget before decoding.** Writes
+  refused by the in-flight byte limit no longer allocate a decoded payload,
+  and writes waiting for the same file count toward that limit too. Base64
+  validation, exact byte limits and permission/precondition errors are unchanged.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up
