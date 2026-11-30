@@ -1338,15 +1338,9 @@ impl Neighbors {
             .resolve(napplet, address)
             .ok_or(NeighborError::NotFound)?;
         let record = self
-            .records()
-            .into_iter()
-            .find(|r| r.id == target.neighborhood)
+            .record(target.neighborhood)
             .ok_or(NeighborError::NotFound)?;
         Ok((target, record))
-    }
-
-    pub(super) fn record(&self, n: NeighborhoodId) -> Option<Record> {
-        self.records().into_iter().find(|r| r.id == n)
     }
 
     /// Whether `n` is a neighborhood this device carries over links.

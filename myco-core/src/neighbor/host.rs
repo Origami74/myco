@@ -404,6 +404,11 @@ impl Neighbors {
         });
     }
 
+    /// One carried neighborhood, without cloning unrelated records.
+    pub(super) fn record(&self, n: NeighborhoodId) -> Option<Record> {
+        self.store.lock().unwrap().get(n).cloned()
+    }
+
     /// The neighborhoods on this device, for the shell's own UI.
     pub fn records(&self) -> Vec<Record> {
         self.store.lock().unwrap().neighborhoods.clone()

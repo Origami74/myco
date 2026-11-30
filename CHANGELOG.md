@@ -430,6 +430,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copies only those carrying the requested neighborhood, and checking whether
   a linked peer may see a post no longer copies links or their signed offers.
   Sharing policy and the order and contents of selected links are unchanged.
+- **Reading one neighborhood no longer copies every neighborhood's settings.**
+  Record and address-target lookups clone only the selected record, preserving
+  current settings and existing address access checks.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up
