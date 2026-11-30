@@ -1198,7 +1198,7 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 connections.spawn(async move {
                     let mut request = [0; 8192];
-                    socket.read(&mut request).await.unwrap();
+                    let _request_len = socket.read(&mut request).await.unwrap();
                     socket
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
                         .await
@@ -1279,7 +1279,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 8192];
-            socket.read(&mut request).await.unwrap();
+            let _request_len = socket.read(&mut request).await.unwrap();
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
                 .await
@@ -1323,7 +1323,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 8192];
-            socket.read(&mut request).await.unwrap();
+            let _request_len = socket.read(&mut request).await.unwrap();
             socket
                 .write_all(
                     format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", old.len()).as_bytes(),

@@ -157,7 +157,7 @@ mod wire {
     }
 }
 #[cfg(test)]
-mod tests {
+mod lifecycle {
     use super::*;
     use std::{sync::atomic::Ordering, time::Duration};
     async fn settle() {
