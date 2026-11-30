@@ -61,35 +61,53 @@ pub(crate) const QUERY_EARLY: crate::seams::EarlyAnswer = crate::seams::EarlyAns
 /// know to pick. Regular events pass through, one per id. Newest first.
 pub(crate) fn newest_per_slot(events: impl IntoIterator<Item = Event>) -> Vec<Event> {
     use std::collections::HashMap;
-    let mut slots: HashMap<(u16, nostr::PublicKey, String), Event> = HashMap::new();
-    let mut regular: HashMap<nostr::EventId, Event> = HashMap::new();
-    for event in events {
-        let d = if event.kind.is_addressable() {
-            Some(event.tags.identifier().unwrap_or_default().to_string())
-        } else if event.kind.is_replaceable() {
-            Some(String::new())
-        } else {
-            None
-        };
-        match d {
-            Some(d) => {
-                let key = (event.kind.as_u16(), event.pubkey, d);
-                let newer = slots.get(&key).is_none_or(|held| {
-                    (event.created_at, std::cmp::Reverse(event.id))
-                        > (held.created_at, std::cmp::Reverse(held.id))
-                });
-                if newer {
-                    slots.insert(key, event);
+    let mut events: Vec<Event> = events.into_iter().collect();
+    let mut keep = vec![false; events.len()];
+    {
+        // Borrow identifiers from the input while choosing winners. In
+        // particular, duplicate/older addressable events need no owned copy
+        // of their potentially large `d` tag. Indices let us move the winners
+        // out after the borrowed keys have been dropped.
+        let mut slots: HashMap<(u16, nostr::PublicKey, &str), usize> = HashMap::new();
+        let mut regular: HashMap<nostr::EventId, usize> = HashMap::new();
+        for (index, event) in events.iter().enumerate() {
+            let d = if event.kind.is_addressable() {
+                Some(event.tags.identifier().unwrap_or_default())
+            } else if event.kind.is_replaceable() {
+                Some("")
+            } else {
+                None
+            };
+            match d {
+                Some(d) => {
+                    let key = (event.kind.as_u16(), event.pubkey, d);
+                    let newer = slots.get(&key).is_none_or(|&held| {
+                        (event.created_at, std::cmp::Reverse(event.id))
+                            > (events[held].created_at, std::cmp::Reverse(events[held].id))
+                    });
+                    if newer {
+                        slots.insert(key, index);
+                    }
+                }
+                None => {
+                    regular.entry(event.id).or_insert(index);
                 }
             }
-            None => {
-                regular.entry(event.id).or_insert(event);
-            }
+        }
+        for index in slots.into_values().chain(regular.into_values()) {
+            keep[index] = true;
         }
     }
-    let mut out: Vec<Event> = slots.into_values().chain(regular.into_values()).collect();
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-    out
+    let mut index = 0;
+    events.retain(|_| {
+        let selected = keep[index];
+        index += 1;
+        selected
+    });
+    // Do not retain the input batch's allocation when most versions lost.
+    events.shrink_to_fit();
+    events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+    events
 }
 
 /// The domains that keep live subscriptions, each delivering `<domain>.event`.
@@ -241,6 +259,9 @@ pub(crate) async fn open_subscription(
     out.extend(after);
     Ok(out)
 }
+
+#[cfg(test)]
+mod slot_tests;
 
 #[cfg(test)]
 mod tests {

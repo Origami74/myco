@@ -255,6 +255,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   input trees, preserving filter validation, order and error replies.
 - ContextVM requests borrow their outbound JSON payload instead of deep-copying
   it before policy and connectivity checks or retaining that copy during replies.
+- **Less temporary copying when combining napplet query results.** Relay and
+  outbox queries select the newest event in each replaceable slot using
+  borrowed identifiers, without copying every version's `d` tag. Result
+  ordering and same-timestamp tie-breaks are unchanged.
 - **Round icon buttons on Neighbors and Apps.** Scan sits bottom right on
   both (Join on Neighbors, add an app on Apps), with Invite or Share Myco
   above it. The "+" tile on Apps is gone. Both scan buttons open one
