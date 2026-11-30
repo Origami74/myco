@@ -14,7 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   napplet runtimes over relays, and between Myco phones through a
   neighborhood with no internet: the connection then takes the mesh when it
   reaches the other phone, the local network otherwise. Apps ask for it as
-  "Direct connections".
+  "Direct connections". A lost message no longer strands a call, a peer that
+  reloads is connected again, and a peer the app turns away is told only
+  that. A connection signs with the identity you give the app, and an app
+  that asks for a throwaway identity never reveals this phone's mesh
+  address.
 
 - **Share files with someone near you.** Share a photo or any file from
   another app and pick Myco. It's encrypted and kept for the phones in
