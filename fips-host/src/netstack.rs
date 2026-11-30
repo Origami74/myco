@@ -17,12 +17,14 @@
 //! ## Sharing the node with a VPN
 //!
 //! The stack does not have to own every packet. [`Netstack::claims`] says which
-//! inbound ones are its own: TCP to this address on a port it listens on, or on
-//! one in its ephemeral range ([`Config::ephemeral`]). Anything else is the
-//! embedder's to hand on — to a TUN when other apps are allowed on the mesh, or
-//! nowhere. The default ephemeral range sits above Linux's (and Android's)
-//! `ip_local_port_range` of 32768–60999, so the kernel's own mesh connections
-//! never land in it.
+//! inbound ones are its own: TCP to this address on a port it listens on, or
+//! from the very peer one of its dials went to, on that dial's local port.
+//! Anything else is the embedder's to hand on — to a TUN when other apps are
+//! allowed on the mesh, or nowhere. Dials take their local ports from
+//! [`Config::ephemeral`], whose default sits above Linux's (and Android's)
+//! `ip_local_port_range` of 32768–60999; and as a dial claims only its own
+//! flow, a kernel socket behind the TUN that does land on the same port still
+//! gets its packets.
 //!
 //! ## Holding up against peers
 //!
@@ -44,8 +46,8 @@
 //! TCP over IPv6, plus plain UDP datagrams ([`Netstack::bind_udp`], for
 //! WebRTC's ICE on the mesh) — what FIPS's IPv6 shim carries that an app's
 //! own services use. Of ICMPv6 it reads only "destination unreachable"
-//! for its own dials, which ends the dial at once
-//! ([`io::ErrorKind::HostUnreachable`]). No path-MTU discovery: the stack sends
+//! for its own dials, which ends the dial once [`Config::no_route_limit`] of
+//! them have come back ([`io::ErrorKind::HostUnreachable`]). No path-MTU discovery: the stack sends
 //! at most [`IPV6_MIN_MTU`]-byte packets, which FIPS carries over any path
 //! (fragmenting where a path is narrower). A UDP datagram must fit one such
 //! packet ([`UDP_MAX_PAYLOAD`]): the stack neither fragments nor reassembles.
@@ -120,6 +122,12 @@ pub struct Config {
     pub handshake_timeout: Duration,
     /// How long a dial waits for the peer to answer.
     pub connect_timeout: Duration,
+    /// How many ICMPv6 "destination unreachable" answers a dial takes before
+    /// it gives up with [`io::ErrorKind::HostUnreachable`]; until then the SYN
+    /// is sent again as usual. More than one because an embedder may warm the
+    /// node's route to a peer (a `.fips` lookup) on another channel than the
+    /// SYN takes, and the first SYN can beat it there.
+    pub no_route_limit: u32,
     /// How often an idle open connection checks that its peer is there.
     pub keep_alive: Duration,
     /// How long an open connection's peer may go without a sound — keep-alive
@@ -142,6 +150,7 @@ impl Config {
             rx_queue: 1024,
             handshake_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(15),
+            no_route_limit: 3,
             keep_alive: Duration::from_secs(30),
             dead_peer_timeout: Duration::from_secs(120),
         }
@@ -171,6 +180,9 @@ struct Shared {
     /// The ports listeners hold, readable without the stack's lock — it is
     /// asked once per inbound packet.
     listening: RwLock<HashSet<u16>>,
+    /// Each dial's local port and the peer it went to, read the same way.
+    /// [`State`] holds the same map, to keep it as its dials come and go.
+    dials: Dials,
     state: Mutex<State>,
     /// Wakes the driver: a packet arrived, or a socket has something to send.
     wake: Notify,
@@ -184,6 +196,9 @@ struct Shared {
     stopped: AtomicBool,
 }
 
+/// Dials' local ports and the peers they went to.
+type Dials = Arc<RwLock<HashMap<u16, Ipv6Addr>>>;
+
 struct State {
     iface: Interface,
     device: QueueDevice,
@@ -192,12 +207,16 @@ struct State {
     listeners: HashMap<u16, Listening>,
     /// The ephemeral port each outgoing socket holds.
     ports: HashMap<SocketHandle, u16>,
+    /// [`Shared::dials`].
+    dials: Dials,
     used_ports: HashSet<u16>,
     next_port: u16,
     /// Sockets whose stream was dropped, finishing their close.
     closing: Vec<(SocketHandle, std::time::Instant)>,
-    /// Dials ended by an ICMPv6 "destination unreachable".
+    /// Dials ended by ICMPv6 "destination unreachable".
     unreachable: HashSet<SocketHandle>,
+    /// "Destination unreachable" answers each dial has had so far.
+    no_route: HashMap<SocketHandle, u32>,
     limits: Limits,
     shut: bool,
 }
@@ -213,6 +232,7 @@ struct Limits {
     rx_queue: usize,
     handshake_timeout: smoltcp::time::Duration,
     connect_timeout: Duration,
+    no_route_limit: u32,
     keep_alive: smoltcp::time::Duration,
     dead_peer_timeout: smoltcp::time::Duration,
 }
@@ -281,6 +301,15 @@ impl Shared {
         // smoltcp left it; carrying on beats taking the whole mesh down.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Whether a dial from local `port` went to `remote`.
+    fn dialled(&self, port: u16, remote: Ipv6Addr) -> bool {
+        self.dials
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&port)
+            == Some(&remote)
+    }
 }
 
 impl Netstack {
@@ -300,6 +329,7 @@ impl Netstack {
             rx_queue: config.rx_queue,
             handshake_timeout: smol(config.handshake_timeout),
             connect_timeout: config.connect_timeout,
+            no_route_limit: config.no_route_limit.max(1),
             keep_alive: smol(config.keep_alive),
             dead_peer_timeout: smol(config.dead_peer_timeout),
         };
@@ -312,10 +342,12 @@ impl Netstack {
             let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(config.addr), 8));
         });
         let start = *config.ephemeral.start();
+        let dials = Dials::default();
         let shared = Arc::new(Shared {
             addr: config.addr,
             ephemeral: config.ephemeral.clone(),
             listening: RwLock::new(HashSet::new()),
+            dials: dials.clone(),
             state: Mutex::new(State {
                 iface,
                 device,
@@ -323,10 +355,12 @@ impl Netstack {
                 count: 0,
                 listeners: HashMap::new(),
                 ports: HashMap::new(),
+                dials,
                 used_ports: HashSet::new(),
                 next_port: start,
                 closing: Vec::new(),
                 unreachable: HashSet::new(),
+                no_route: HashMap::new(),
                 limits,
                 shut: false,
             }),
@@ -354,8 +388,9 @@ impl Netstack {
     }
 
     /// Whether an inbound IPv6 `packet` is this stack's: TCP, to its address,
-    /// on a port it listens on or one in its ephemeral range — or an ICMPv6
-    /// "destination unreachable" about one of its own dials.
+    /// on a port it listens on, or from the peer one of its dials went to on
+    /// that dial's port — or an ICMPv6 "destination unreachable" about one of
+    /// its own dials.
     pub fn claims(&self, packet: &[u8]) -> bool {
         if packet.len() < 44 || packet[0] >> 4 != 6 {
             return false;
@@ -363,8 +398,8 @@ impl Netstack {
         if packet[24..40] != self.shared.addr.octets() {
             return false;
         }
-        if let Some((port, _)) = unreachable_dial(packet, &self.shared.addr) {
-            return self.shared.ephemeral.contains(&port);
+        if let Some((port, remote)) = unreachable_dial(packet, &self.shared.addr) {
+            return self.shared.dialled(port, remote);
         }
         // 40-byte fixed header, then (with no extension headers) UDP's ports.
         if packet[6] == 17 {
@@ -376,7 +411,8 @@ impl Netstack {
             return false;
         }
         let port = u16::from_be_bytes([packet[42], packet[43]]);
-        self.shared.ephemeral.contains(&port)
+        let src: [u8; 16] = packet[8..24].try_into().expect("16 bytes");
+        self.shared.dialled(port, Ipv6Addr::from(src))
             || self
                 .shared
                 .listening
@@ -402,7 +438,7 @@ impl Netstack {
         {
             let mut state = self.shared.lock();
             if let Some((port, remote)) = unreachable_dial(&packet, &self.shared.addr) {
-                state.abort_dial(port, remote);
+                state.no_route(port, remote);
                 drop(state);
                 self.shared.wake.notify_one();
                 return Ok(());
@@ -480,6 +516,11 @@ impl Netstack {
                 ));
             };
             state.ports.insert(handle, port);
+            state
+                .dials
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(port, *remote.ip());
             let endpoint = IpEndpoint::new(IpAddress::Ipv6(*remote.ip()), remote.port());
             // Twice the dial's own timeout, so that one decides — and reports
             // `TimedOut` — whenever this future is polled to it.
@@ -595,8 +636,13 @@ impl State {
         self.sockets.remove(handle);
         self.count -= 1;
         self.unreachable.remove(&handle);
+        self.no_route.remove(&handle);
         if let Some(port) = self.ports.remove(&handle) {
             self.used_ports.remove(&port);
+            self.dials
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&port);
         }
     }
 
@@ -622,10 +668,11 @@ impl State {
                 .count()
     }
 
-    /// End the dial from `port` to `remote`, which the mesh says it cannot
-    /// reach. Only a dial still waiting for its answer: an open connection
-    /// rides out a route that comes and goes, as a kernel's would.
-    fn abort_dial(&mut self, port: u16, remote: Ipv6Addr) {
+    /// Count a "destination unreachable" against the dial from `port` to
+    /// `remote`, and end the dial once it has had [`Limits::no_route_limit`].
+    /// Only a dial still waiting for its answer: an open connection rides out
+    /// a route that comes and goes, as a kernel's would.
+    fn no_route(&mut self, port: u16, remote: Ipv6Addr) {
         let found = self.ports.iter().find_map(|(&handle, &p)| {
             let socket = self.sockets.get::<tcp::Socket>(handle);
             (p == port
@@ -633,7 +680,12 @@ impl State {
                 && socket.remote_endpoint().map(|e| e.addr) == Some(IpAddress::Ipv6(remote)))
             .then_some(handle)
         });
-        if let Some(handle) = found {
+        let Some(handle) = found else {
+            return;
+        };
+        let seen = self.no_route.entry(handle).or_default();
+        *seen += 1;
+        if *seen >= self.limits.no_route_limit {
             self.unreachable.insert(handle);
             self.sockets.get_mut::<tcp::Socket>(handle).abort();
         }

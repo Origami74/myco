@@ -482,7 +482,10 @@ async fn claims_only_its_own_tcp() {
         p
     };
     assert!(a.claims(&packet(A, 6, 4870)));
-    assert!(a.claims(&packet(A, 6, 61234)));
+    assert!(
+        !a.claims(&packet(A, 6, 61234)),
+        "ephemeral port no dial holds"
+    );
     assert!(!a.claims(&packet(A, 6, 8080)), "port nobody holds");
     assert!(!a.claims(&packet(B, 6, 4870)), "someone else's address");
     assert!(!a.claims(&packet(A, 17, 4870)), "UDP");
@@ -696,27 +699,36 @@ async fn a_dial_nobody_answers_times_out() {
     .expect("the dial's socket was not freed");
 }
 
-/// The node's "destination unreachable" ends a dial at once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_route_ends_a_dial_at_once() {
-    let (a, mut out) = stack(A);
-    let dial = tokio::spawn({
-        let a = a.clone();
-        async move { a.connect(at(B, 4870)).await }
-    });
-    let syn = out.recv().await.unwrap();
-    // What the node sends back: ICMPv6 type 1, from its own address, quoting
-    // the SYN.
+/// What the node sends back for a packet it has no route for: ICMPv6 type 1,
+/// from its own address, quoting the packet.
+fn no_route_for(packet: &[u8]) -> Vec<u8> {
     let mut icmp = vec![0u8; 48];
     icmp[0] = 0x60;
-    let len = (8 + syn.len()) as u16;
+    let len = (8 + packet.len()) as u16;
     icmp[4..6].copy_from_slice(&len.to_be_bytes());
     icmp[6] = 58;
     icmp[7] = 64;
     icmp[8..24].copy_from_slice(&A.octets());
     icmp[24..40].copy_from_slice(&A.octets());
     icmp[40] = 1;
-    icmp.extend_from_slice(&syn);
+    icmp.extend_from_slice(packet);
+    icmp
+}
+
+/// With a limit of one, the node's "destination unreachable" ends a dial at
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_route_ends_a_dial_at_once() {
+    let (a, mut out) = stack_with(Config {
+        no_route_limit: 1,
+        ..config(A)
+    });
+    let dial = tokio::spawn({
+        let a = a.clone();
+        async move { a.connect(at(B, 4870)).await }
+    });
+    let syn = out.recv().await.unwrap();
+    let icmp = no_route_for(&syn);
     assert!(a.claims(&icmp));
     a.offer(icmp).unwrap();
     let err = tokio::time::timeout(Duration::from_secs(1), dial)
@@ -725,6 +737,66 @@ async fn no_route_ends_a_dial_at_once() {
         .unwrap()
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::HostUnreachable);
+}
+
+/// By default a dial outlasts its first "destination unreachable" answers —
+/// the node may learn the route a moment after the first SYN — and ends at
+/// the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_rides_out_its_first_no_routes() {
+    let (a, mut out) = stack(A);
+    let limit = Config::new(A).no_route_limit;
+    assert!(limit > 1);
+    let mut dial = tokio::spawn({
+        let a = a.clone();
+        async move { a.connect(at(B, 4870)).await }
+    });
+    let syn = out.recv().await.unwrap();
+    for _ in 1..limit {
+        a.offer(no_route_for(&syn)).unwrap();
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut dial)
+            .await
+            .is_err(),
+        "the dial ended before its limit"
+    );
+    a.offer(no_route_for(&syn)).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(1), dial)
+        .await
+        .expect("the dial should end at its limit")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::HostUnreachable);
+}
+
+/// A dial claims its own flow only: packets from another peer to its port,
+/// and "destination unreachable" about another peer, are the embedder's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_claims_only_its_own_flow() {
+    let (a, mut out) = stack(A);
+    let _dial = tokio::spawn({
+        let a = a.clone();
+        async move { a.connect(at(B, 4870)).await }
+    });
+    let syn = out.recv().await.unwrap();
+    let port = u16::from_be_bytes([syn[40], syn[41]]);
+    let from = |src: Ipv6Addr| {
+        let mut p = vec![0u8; 60];
+        p[0] = 0x60;
+        p[6] = 6;
+        p[8..24].copy_from_slice(&src.octets());
+        p[24..40].copy_from_slice(&A.octets());
+        p[40..42].copy_from_slice(&4870u16.to_be_bytes());
+        p[42..44].copy_from_slice(&port.to_be_bytes());
+        p
+    };
+    assert!(a.claims(&from(B)));
+    assert!(!a.claims(&from(X)), "another peer on the dial's port");
+    let mut elsewhere = syn.clone();
+    elsewhere[24..40].copy_from_slice(&X.octets());
+    assert!(a.claims(&no_route_for(&syn)));
+    assert!(!a.claims(&no_route_for(&elsewhere)));
 }
 
 static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
