@@ -240,6 +240,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Avoid display-frame retries when a napplet's gamepad reader is unavailable:
   retry once per second while focused and pause retries when inactive.
 
+- **Napplet install reviews stop polling while their window is hidden** and
+  refresh immediately when it returns, without closing the running app.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up

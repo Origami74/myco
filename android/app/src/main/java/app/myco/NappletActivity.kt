@@ -39,9 +39,12 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -631,17 +634,21 @@ class NappletActivity : ComponentActivity() {
         reviewWatch = lifecycleScope.launch {
             val started = SystemClock.uptimeMillis()
             var seen = false
-            while (isActive) {
-                val current = withContext(Dispatchers.IO) {
-                    runCatching { client.state().nappletReview }.getOrNull()
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (isActive) {
+                    val current = withContext(Dispatchers.IO) {
+                        runCatching { client.state().nappletReview }.getOrNull()
+                    }
+                    review = current
+                    if (current != null) {
+                        seen = true
+                    } else if (seen || SystemClock.uptimeMillis() - started > REVIEW_APPEAR_MS) {
+                        // End the watcher, not just this STARTED interval.
+                        this@launch.cancel()
+                        break
+                    }
+                    delay(REVIEW_POLL_MS)
                 }
-                review = current
-                if (current != null) {
-                    seen = true
-                } else if (seen || SystemClock.uptimeMillis() - started > REVIEW_APPEAR_MS) {
-                    break
-                }
-                delay(REVIEW_POLL_MS)
             }
         }
     }
