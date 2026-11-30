@@ -838,7 +838,8 @@ impl NappletHost {
 
     /// Answer a napplet's `webrtc.send` / `webrtc.sendBytes` on the calling
     /// thread, or `None` when this frame is not one or answering it would
-    /// wait: the session is busy, or the call did not finish at once. The
+    /// wait: a lock it needs is held. Every lock is tried, never waited for
+    /// ([`myco_napplet_runtime::nap::webrtc::send_now`]). The
     /// window calls this from its main thread, so it never blocks; on `None`
     /// it queues the frame for [`frame`](Self::frame) as usual.
     ///
