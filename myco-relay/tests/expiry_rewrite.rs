@@ -42,7 +42,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn fixture(entries: BTreeSet<(u64, [u8; 32])>) -> Self {
+    fn new(entries: BTreeSet<(u64, [u8; 32])>) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "myco-expiry-rewrite-{}-{}",
@@ -72,7 +72,7 @@ fn rewrite_allocations_are_bounded_not_per_row() {
                 (n, id)
             })
             .collect();
-        let store = Fixture::fixture(entries);
+        let store = Fixture::new(entries);
         ALLOCATIONS.with(|n| n.set(0));
         BYTES.with(|n| n.set(0));
         MEASURE.with(|v| v.set(true));
@@ -95,7 +95,7 @@ fn rewrite_allocations_are_bounded_not_per_row() {
 
 #[test]
 fn empty_rewrite_replaces_old_contents_with_empty_file() {
-    let store = Fixture::fixture(BTreeSet::new());
+    let store = Fixture::new(BTreeSet::new());
     let path = store.dir.join(EXPIRING_LOG);
     std::fs::write(&path, b"old contents\n").unwrap();
     expiry_log::rewrite(&store.dir.join(EXPIRING_LOG), &store.expiring).unwrap();
@@ -118,7 +118,7 @@ fn format_preserves_leading_zeroes_max_timestamp_and_equal_expiry_order() {
     ]
     .into_iter()
     .collect();
-    let store = Fixture::fixture(entries);
+    let store = Fixture::new(entries);
     expiry_log::rewrite(&store.dir.join(EXPIRING_LOG), &store.expiring).unwrap();
     assert_eq!(
         std::fs::read_to_string(store.dir.join(EXPIRING_LOG)).unwrap(),
@@ -133,7 +133,7 @@ fn format_preserves_leading_zeroes_max_timestamp_and_equal_expiry_order() {
 
 #[test]
 fn temporary_file_creation_failure_preserves_prior_log() {
-    let store = Fixture::fixture([(7, [0; 32])].into_iter().collect());
+    let store = Fixture::new([(7, [0; 32])].into_iter().collect());
     let path = store.dir.join(EXPIRING_LOG);
     std::fs::write(&path, b"prior log\n").unwrap();
     std::fs::create_dir(path.with_extension("log.tmp")).unwrap();
@@ -144,7 +144,7 @@ fn temporary_file_creation_failure_preserves_prior_log() {
 #[cfg(target_os = "linux")]
 #[test]
 fn buffered_flush_failure_preserves_prior_log() {
-    let store = Fixture::fixture([(7, [0; 32])].into_iter().collect());
+    let store = Fixture::new([(7, [0; 32])].into_iter().collect());
     let path = store.dir.join(EXPIRING_LOG);
     std::fs::write(&path, b"prior log\n").unwrap();
     // One short row fits in BufWriter: ENOSPC is only observed on flush.
