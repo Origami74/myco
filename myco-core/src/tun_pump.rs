@@ -432,6 +432,8 @@ mod tests {
         assert!(peer.send(&mesh_packet(1)).is_err(), "TUN fd leaked");
     }
 
+    // Linux datagram buffers and fd limits: macOS answers ENOBUFS early.
+    #[cfg(target_os = "linux")]
     #[test]
     fn socket_allocation_failure_falls_back_to_forwarding_and_stop() {
         const CHILD: &str = "MYCO_TUN_READER_EMFILE_CHILD";
@@ -549,6 +551,8 @@ mod tests {
         println!("idle reader cancellation: {elapsed:?}");
     }
 
+    // Linux datagram buffers and fd limits: macOS answers ENOBUFS early.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn queued_burst_is_drained_in_order_with_one_poll() {
         let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
@@ -593,6 +597,8 @@ mod tests {
         );
     }
 
+    // Linux datagram buffers and fd limits: macOS answers ENOBUFS early.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn repeated_restarts_retire_the_reader_under_continuous_load() {
         let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
