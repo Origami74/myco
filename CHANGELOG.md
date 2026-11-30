@@ -57,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answer: a signal is on its way once one relay has taken it.
 - **Turn the mesh on from an app.** When an app sends into Nearby while
   the mesh is off, its window offers to turn the mesh on, once.
+- **Permissions settings refresh without idle polling.** Re-read permissions on
+  resume, prompt results, relevant settings changes and VPN tunnel transitions,
+  instead of making system permission checks every second while the page is idle.
 
 - **Share files with someone near you.** Share a photo or any file from
   another app and pick Myco. It's encrypted and kept for the phones in

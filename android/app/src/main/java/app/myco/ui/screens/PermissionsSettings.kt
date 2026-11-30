@@ -1,6 +1,7 @@
 package app.myco.ui.screens
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -26,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -43,7 +45,6 @@ import app.myco.ui.onboarding.PhonesIcon
 import app.myco.vpn.MeshSharing
 import app.myco.vpn.MycoVpnService
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** One read of everything the Permissions page shows. */
@@ -96,20 +97,38 @@ internal fun PermissionsSettings(
 ) {
     val context = LocalContext.current
     var snap by remember { mutableStateOf<PermissionSnapshot?>(null) }
-    // Re-read while the page is resumed: every fix happens in another screen
-    // (a system prompt, Android's settings), and the row should say so the
-    // moment the user is back.
+    val asker = LocalSystemAsker.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(Unit) {
+    // A fresh read on every resume catches changes made in Android settings.
+    // While visible, prompt results, relevant preferences and tunnel transitions
+    // invalidate the snapshot without recurring Binder reads.
+    LaunchedEffect(context, lifecycleOwner, asker) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
+            val prefs = context.getSharedPreferences("myco_prefs", Context.MODE_PRIVATE)
+            permissionRefreshes(
+                revisions = snapshotFlow { asker?.revision?.intValue ?: 0 },
+                tunnelUp = MycoVpnService.tunnelState,
+                relevantKeys = setOf(
+                    MainActivity.PREF_NEARBY_ASKED,
+                    MainActivity.PREF_VPN_ASKED,
+                    MeshSharing.PREF,
+                    MainActivity.PREF_EXIT_PROXY,
+                ),
+                registerPreferenceListener = { invalidate ->
+                    val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                        invalidate(key)
+                    }
+                    prefs.registerOnSharedPreferenceChangeListener(listener)
+                    val unregister: () -> Unit = {
+                        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+                    }
+                    unregister
+                },
+            ).collect {
                 snap = withContext(Dispatchers.IO) { PermissionSnapshot.read(context) }
-                delay(1000)
             }
         }
     }
-
-    val asker = LocalSystemAsker.current
 
     SettingsColumn {
         SubHeader("Permissions", onBack)
