@@ -1910,3 +1910,63 @@ async fn a_server_announcing_encryption_is_wrapped_from_the_first_message() {
     );
     assert!(pending.await.unwrap().get("error").is_none());
 }
+
+#[tokio::test]
+async fn an_overlong_request_id_is_refused() {
+    let net = Net::new();
+    let server = Keys::generate();
+    net.auto_initialize(&server, false);
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    let long = "x".repeat(MAX_CLIENT_ID_BYTES);
+    let r = call(
+        &ctx,
+        &mut s,
+        &req("r", &server, tools_call(json!(long)), None),
+    )
+    .await;
+    assert_eq!(r["error"], INVALID_MESSAGE);
+    assert!(net.sent_to(&server).is_empty());
+}
+
+#[tokio::test]
+async fn used_request_ids_are_bounded() {
+    let net = Net::new();
+    let server = Keys::generate();
+    net.auto_initialize(&server, false);
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    // Open the session first, so each short call below reaches the send.
+    let warm = Some(json!({"timeoutMs": 1000}));
+    let r = call(
+        &ctx,
+        &mut s,
+        &req("w", &server, tools_call(json!("w")), warm),
+    )
+    .await;
+    assert_eq!(r["error"], RELAY_TIMEOUT);
+    let fast = || Some(json!({"timeoutMs": 1, "initialize": false}));
+    for n in 0..CLIENT_ID_MEMORY + 50 {
+        let r = call(
+            &ctx,
+            &mut s,
+            &req("r", &server, tools_call(json!(n)), fast()),
+        )
+        .await;
+        assert_eq!(r["error"], RELAY_TIMEOUT, "call {n}");
+    }
+    let endpoint = ctx.cvm.existing_endpoint(&s).unwrap();
+    let session = endpoint.servers.lock().unwrap()[&server.public_key()].clone();
+    assert_eq!(
+        session.state.lock().unwrap().client_ids.len(),
+        CLIENT_ID_MEMORY
+    );
+    let last = json!(CLIENT_ID_MEMORY + 49);
+    let r = call(
+        &ctx,
+        &mut s,
+        &req("again", &server, tools_call(last), fast()),
+    )
+    .await;
+    assert_eq!(r["error"], INVALID_MESSAGE);
+}

@@ -425,6 +425,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Closing a subscription to several neighborhoods lets go of all of
   them.** Closing it, replacing it or closing the app's window stopped only
   the last; the rest kept following their peers until one sent something.
+- **A napplet can't grow memory with ContextVM request ids.** Only the
+  last 1024 are remembered, and an id over 256 bytes is refused.
 - **The mesh is up however Myco starts.** It came up only when Myco's main
   screen opened, so an app opened from its home-screen icon, a share into
   Myco, or a phone just restarted had no mesh until then. It now starts

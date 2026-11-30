@@ -101,6 +101,10 @@ const RECEIVED_MEMORY: usize = 1024;
 /// server sends beyond that is dropped, not delivered: the server picks the
 /// pace, so the bound is the runtime's.
 pub const MAX_SERVER_REQUESTS: usize = 64;
+/// Used request ids one session remembers; the oldest are let go.
+const CLIENT_ID_MEMORY: usize = 1024;
+/// The longest request id taken, as JSON.
+const MAX_CLIENT_ID_BYTES: usize = 256;
 /// What the runtime tells a server it is, in `initialize`. Generic on
 /// purpose: the transport key is thrown away per window and server, and a
 /// build version in plaintext on a public relay would tie them back together.
@@ -308,6 +312,7 @@ struct State {
     pending: HashMap<EventId, Pending>,
     /// JSON-RPC ids the napplet has used for requests in this session.
     client_ids: HashSet<String>,
+    client_id_order: VecDeque<String>,
     /// Server requests delivered to the napplet and not yet answered: by
     /// JSON-RPC id, the id of the event that carried each, which the answer
     /// `e`-tags.
@@ -572,8 +577,14 @@ impl ClaimedId {
         if state.closed {
             return Err(SESSION_CLOSED);
         }
-        if !state.client_ids.insert(key.clone()) {
+        if key.len() > MAX_CLIENT_ID_BYTES || !state.client_ids.insert(key.clone()) {
             return Err(INVALID_MESSAGE);
+        }
+        state.client_id_order.push_back(key.clone());
+        if state.client_id_order.len() > CLIENT_ID_MEMORY {
+            if let Some(oldest) = state.client_id_order.pop_front() {
+                state.client_ids.remove(&oldest);
+            }
         }
         Ok(Self {
             session: session.clone(),
@@ -586,12 +597,11 @@ impl ClaimedId {
 impl Drop for ClaimedId {
     fn drop(&mut self) {
         if !self.sent.load(Ordering::SeqCst) {
-            self.session
-                .state
-                .lock()
-                .unwrap()
-                .client_ids
-                .remove(&self.key);
+            let mut state = self.session.state.lock().unwrap();
+            state.client_ids.remove(&self.key);
+            if let Some(at) = state.client_id_order.iter().rposition(|k| *k == self.key) {
+                state.client_id_order.remove(at);
+            }
         }
     }
 }

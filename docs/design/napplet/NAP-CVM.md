@@ -97,6 +97,8 @@ private-address check at the dial. **Offline:** `request` fails with
   beyond that is dropped.
 - **Request ids** are unique per session. An id whose request never reached
   a relay (initialization failed or timed out first) is free to use again.
+  Only the last 1024 are remembered. An id over 256 bytes is
+  `invalid message`.
 - **Initialization:** before the first request, unless the napplet sends
   `initialize` itself or sets `initialize: false`. Notifications and
   responses initialize only with `initialize: true`. Myco advertises no
