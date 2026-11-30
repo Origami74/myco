@@ -548,9 +548,13 @@ pub struct Scoped {
     writing: Arc<Mutex<()>>,
     me: Weak<Scoped>,
     live: broadcast::Sender<Kept>,
-    /// Signals passed on lately, so each goes through once.
-    signals_seen: Mutex<std::collections::VecDeque<(NeighborhoodId, nostr::EventId)>>,
+    /// Signals passed on lately and what each link may still pass.
+    signals: Mutex<Signals>,
 }
+
+/// Events the live feed holds for a receiver that is behind; one further
+/// behind misses some (a link relay socket then closes its subscriptions).
+const LIVE_FEED: usize = 1024;
 
 /// Kinds a neighborhood carries live and never keeps: NIP-100's WebRTC
 /// signaling. Ephemeral kinds are otherwise refused (the store keeps none,
@@ -559,8 +563,100 @@ pub struct Scoped {
 pub const SIGNAL_KINDS: &[u16] = &[25050];
 /// A signal older or newer than this is not passed on.
 const SIGNAL_MAX_AGE: u64 = 5 * 60;
-/// Signals remembered as seen, across neighborhoods.
-const SIGNALS_REMEMBERED: usize = 2048;
+/// How long a signal is remembered as seen: as long as it could still be
+/// taken (one up to [`SIGNAL_MAX_AGE`] ahead stays fresh twice that), so a
+/// replay is always caught, never forgotten.
+const SIGNAL_REMEMBERED_FOR: std::time::Duration =
+    std::time::Duration::from_secs(2 * SIGNAL_MAX_AGE);
+/// Signals remembered per neighborhood. When full, new ones are refused
+/// rather than older ones forgotten: forgetting would let them be replayed.
+const SIGNALS_REMEMBERED: usize = 16 * 1024;
+/// Signals one link may pass this device per second, and in one burst.
+/// Room for a call's candidates, not for a flood.
+const SIGNALS_PER_SEC: f64 = 20.0;
+const SIGNAL_BURST: f64 = 100.0;
+
+/// Signals seen per neighborhood, and each link's signal budget.
+#[derive(Default)]
+struct Signals {
+    seen: HashMap<NeighborhoodId, Seen>,
+    budget: HashMap<String, Budget>,
+}
+
+/// Signal ids seen in one neighborhood, oldest first.
+#[derive(Default)]
+struct Seen {
+    ids: HashSet<nostr::EventId>,
+    order: std::collections::VecDeque<(std::time::Instant, nostr::EventId)>,
+}
+
+impl Seen {
+    fn forget_before(&mut self, until: std::time::Instant) {
+        while let Some((at, id)) = self.order.front().copied() {
+            if at > until {
+                break;
+            }
+            self.order.pop_front();
+            self.ids.remove(&id);
+        }
+    }
+}
+
+/// A token bucket.
+struct Budget {
+    tokens: f64,
+    at: std::time::Instant,
+}
+
+impl Signals {
+    /// Whether signal `id` may pass in `n`, sent by link `from` (`None`:
+    /// published here), and remember it if so.
+    fn admit(
+        &mut self,
+        n: NeighborhoodId,
+        id: nostr::EventId,
+        from: Option<&str>,
+        now: std::time::Instant,
+    ) -> Added {
+        if let Some(until) = now.checked_sub(SIGNAL_REMEMBERED_FOR) {
+            self.seen.retain(|_, seen| {
+                seen.forget_before(until);
+                !seen.ids.is_empty()
+            });
+        }
+        let seen = self.seen.entry(n).or_default();
+        if seen.ids.contains(&id) {
+            return Added::Already;
+        }
+        if seen.ids.len() >= SIGNALS_REMEMBERED {
+            tracing::warn!("too many signals in a neighborhood; refusing more for now");
+            return Added::Refused;
+        }
+        if let Some(link) = from {
+            if self.budget.len() > 1024 {
+                self.budget.retain(|_, b| {
+                    now.duration_since(b.at).as_secs_f64() * SIGNALS_PER_SEC < SIGNAL_BURST
+                });
+            }
+            let budget = self.budget.entry(link.to_string()).or_insert(Budget {
+                tokens: SIGNAL_BURST,
+                at: now,
+            });
+            let elapsed = now.saturating_duration_since(budget.at).as_secs_f64();
+            budget.tokens = (budget.tokens + elapsed * SIGNALS_PER_SEC).min(SIGNAL_BURST);
+            budget.at = now;
+            if budget.tokens < 1.0 {
+                tracing::debug!(link, "link over its signal budget; signal dropped");
+                return Added::Refused;
+            }
+            budget.tokens -= 1.0;
+        }
+        let seen = self.seen.entry(n).or_default();
+        seen.ids.insert(id);
+        seen.order.push_back((now, id));
+        Added::New
+    }
+}
 
 /// How long a signal may wait to reach a peer: a call that has not heard
 /// within it has moved on (or given up).
@@ -621,8 +717,8 @@ impl Scoped {
             left: Mutex::new(HashSet::new()),
             writing: Arc::new(Mutex::new(())),
             me: me.clone(),
-            live: broadcast::channel(256).0,
-            signals_seen: Mutex::new(std::collections::VecDeque::new()),
+            live: broadcast::channel(LIVE_FEED).0,
+            signals: Mutex::new(Signals::default()),
         })
     }
 
@@ -743,7 +839,8 @@ impl Scoped {
 
     /// A signal (see [`is_signal`]) into `n`: on to this device's subscribers
     /// and, as `provenance` allows, to the links, but never kept. Each id
-    /// once per neighborhood; one too old or too far ahead is refused.
+    /// once per neighborhood; refused when too old or too far ahead, past
+    /// its NIP-40 `expiration`, or past the sending link's budget.
     fn pass(
         &self,
         n: NeighborhoodId,
@@ -755,18 +852,16 @@ impl Scoped {
             return Added::Already;
         }
         let now = nostr::Timestamp::now().as_secs();
-        if now.abs_diff(event.created_at.as_secs()) > SIGNAL_MAX_AGE {
+        if now.abs_diff(event.created_at.as_secs()) > SIGNAL_MAX_AGE || event.is_expired() {
             return Added::Refused;
         }
-        {
-            let mut seen = self.signals_seen.lock().unwrap();
-            if seen.contains(&(n, event.id)) {
-                return Added::Already;
-            }
-            if seen.len() >= SIGNALS_REMEMBERED {
-                seen.pop_front();
-            }
-            seen.push_back((n, event.id));
+        let admitted =
+            self.signals
+                .lock()
+                .unwrap()
+                .admit(n, event.id, from, std::time::Instant::now());
+        if admitted != Added::New {
+            return admitted;
         }
         let _ = self.live.send(Kept {
             n,
@@ -1492,11 +1587,13 @@ impl Neighbors {
         let scoped = self.scoped.clone();
         // Bounded: a peer streaming faster than events are kept waits on its
         // socket instead of growing memory.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(FOLLOW_QUEUE);
+        // Each event with the link it came over: a signal counts against
+        // that link's budget.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, Event)>(FOLLOW_QUEUE);
         let (again_tx, again) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let wanted = filters.clone();
         let keep = tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
+            while let Some((from, event)) = rx.recv().await {
                 // Only what was asked for is kept.
                 if !matches_any(&wanted, &event) {
                     continue;
@@ -1504,7 +1601,9 @@ impl Neighbors {
                 if scoped.has(n, &event) {
                     let _ = again_tx.send(event);
                 } else {
-                    let _ = scoped.add(n, event, Provenance::pulled(), None).await;
+                    let _ = scoped
+                        .add(n, event, Provenance::pulled(), Some(&from))
+                        .await;
                 }
             }
         });
@@ -1581,18 +1680,27 @@ async fn follow_link(
     link: super::link::Link,
     n: NeighborhoodId,
     filters: Vec<Filter>,
-    tx: tokio::sync::mpsc::Sender<Event>,
+    tx: tokio::sync::mpsc::Sender<(String, Event)>,
     wait: std::time::Duration,
     ended: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
 ) {
     let id = link.id.clone();
     let seen = links.clone();
     let started = std::time::Instant::now();
-    let result = super::wire::follow(&link, n, &filters, tx, || {
+    // This link's events, tagged with it on their way to the keeper.
+    let (link_tx, mut link_rx) = tokio::sync::mpsc::channel::<Event>(FOLLOW_QUEUE);
+    let tag = async {
+        while let Some(event) = link_rx.recv().await {
+            if tx.send((id.clone(), event)).await.is_err() {
+                break;
+            }
+        }
+    };
+    let follow = super::wire::follow(&link, n, &filters, link_tx, || {
         tracing::info!(link = %id, "following peer");
         seen.mark_seen(&id)
-    })
-    .await;
+    });
+    let (result, ()) = tokio::join!(follow, tag);
     match result {
         Ok(()) => tracing::info!(link = %link.id, "stopped following peer"),
         Err(e) => tracing::info!(link = %link.id, error = %e, "could not follow peer"),
@@ -2389,5 +2497,112 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(read_paced(resp, MAX_LINK_BLOB, grace, 1024).await, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    fn signal_at(text: &str, at: nostr::Timestamp) -> Event {
+        nostr::EventBuilder::new(nostr::Kind::Custom(25050), text)
+            .custom_created_at(at)
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap()
+    }
+
+    fn signal(text: &str) -> Event {
+        signal_at(text, nostr::Timestamp::now())
+    }
+
+    fn pushed() -> Provenance {
+        Provenance::pushed(1, true)
+    }
+
+    /// A flood of fresh signals does not push an old one out of memory: it
+    /// is still caught when replayed, and only in its own neighborhood.
+    #[tokio::test]
+    async fn a_replayed_signal_is_caught_after_a_flood() {
+        let scoped = open().scoped.clone();
+        let (a, b) = (
+            NeighborhoodId::from_name("a"),
+            NeighborhoodId::from_name("b"),
+        );
+        let first = signal("first");
+        assert_eq!(
+            scoped
+                .add(a, first.clone(), pushed(), Some("l1"))
+                .await
+                .unwrap(),
+            Added::New
+        );
+        for i in 0..3000 {
+            scoped
+                .add(a, signal(&format!("{i}")), Provenance::mine(1), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            scoped
+                .add(a, first.clone(), pushed(), Some("l2"))
+                .await
+                .unwrap(),
+            Added::Already,
+            "replayed after the flood"
+        );
+        assert_eq!(
+            scoped.add(b, first, pushed(), Some("l1")).await.unwrap(),
+            Added::New,
+            "seen once per neighborhood"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_stale_signal_is_refused() {
+        let scoped = open().scoped.clone();
+        let n = NeighborhoodId::from_name("a");
+        let expired = nostr::EventBuilder::new(nostr::Kind::Custom(25050), "gone")
+            .tag(nostr::Tag::expiration(nostr::Timestamp::now() - 10))
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        assert_eq!(
+            scoped.add(n, expired, pushed(), Some("l1")).await.unwrap(),
+            Added::Refused
+        );
+        let stale = signal_at("stale", nostr::Timestamp::now() - 10 * 60);
+        assert_eq!(
+            scoped.add(n, stale, pushed(), Some("l1")).await.unwrap(),
+            Added::Refused
+        );
+        let ahead = signal_at("ahead", nostr::Timestamp::now() + 10 * 60);
+        assert_eq!(
+            scoped.add(n, ahead, pushed(), Some("l1")).await.unwrap(),
+            Added::Refused
+        );
+    }
+
+    /// One link sending signals faster than its budget has the rest dropped;
+    /// another link is not held to its budget.
+    #[tokio::test]
+    async fn a_link_flooding_signals_is_held_to_its_budget() {
+        let scoped = open().scoped.clone();
+        let n = NeighborhoodId::from_name("a");
+        let mut taken = 0;
+        for i in 0..300 {
+            if scoped
+                .add(n, signal(&format!("{i}")), pushed(), Some("flood"))
+                .await
+                .unwrap()
+                == Added::New
+            {
+                taken += 1;
+            }
+        }
+        assert!(
+            (SIGNAL_BURST as usize..SIGNAL_BURST as usize + 50).contains(&taken),
+            "the burst and a little more: {taken}"
+        );
+        assert_eq!(
+            scoped
+                .add(n, signal("calm"), pushed(), Some("calm"))
+                .await
+                .unwrap(),
+            Added::New
+        );
     }
 }
