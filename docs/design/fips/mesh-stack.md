@@ -46,17 +46,20 @@ and a phone on the old VPN path talk to each other as before.
 
 Inbound packets from the node pass through `tun_bridge`:
 
-1. **The stack** takes TCP to its own address on a port it claims. That is a
-   port it listens on (`4873`), or one in its ephemeral range
-   (`61001–65535`, used for its own dials). It also takes an ICMPv6
-   "destination unreachable" about one of its own dials, which ends that dial
-   at once.
+1. **The stack** takes TCP to its own address on a port it listens on
+   (`4873`), or from the peer one of its dials went to, on that dial's port
+   (taken from `61001–65535`). It takes UDP to a port a `UdpSocket` holds,
+   ICMPv6 echo requests to its address (it answers them) and echo replies to
+   its own pings. It also takes ICMPv6 "destination unreachable" about one of
+   its own dials or pings. A ping ends at once; a dial ends at the third,
+   since the node can learn the route a moment after the first SYN.
 2. **The VPN's TUN** gets everything else, if it is attached.
 3. **Nothing** gets it otherwise. It is dropped, not queued.
 
 The ephemeral range sits above the kernel's `ip_local_port_range`
-(32768–60999, or 32768–61000 on older kernels). The kernel's own mesh
-connections, made by other apps through the VPN, never land in it.
+(32768–60999, or 32768–61000 on older kernels), so the kernel's own mesh
+connections, made by other apps through the VPN, rarely land in it. When one
+does, it still gets its packets: a dial claims only its own flow.
 
 ## Native VPN reader lifecycle
 
@@ -137,8 +140,8 @@ forever or take everyone's. The defaults (`fips_host::netstack::Config`):
   on its retransmission timeout. In host tests, 1 MB took about 60 ms with no
   loss, 3 s at 1% loss, and 70 s at 5%. BLE L2CAP is itself reliable, so
   losses at the IP level should be rare. Measure on devices.
-- **TCP only.** No UDP. Of ICMP, only "destination unreachable" for its own
-  dials.
+- **TCP, UDP and ping only.** UDP datagrams must fit one packet. Of other
+  ICMP, only "destination unreachable" for its own dials and pings.
 - **A 1280-byte MTU.** The stack sends IPv6 packets of at most 1280 bytes and
   advertises an MSS of 1220: the IPv6 MTU FIPS carries on its default
   transports. A SYN arriving from a peer is still clamped to the node's ceiling
