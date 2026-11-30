@@ -62,6 +62,8 @@ sha2 = "0.10"
 # From our fork until webrtc-rs takes `with_udp_sockets` (FIPS host candidates):
 # 0.21.1 plus that one change.
 webrtc = { git = "https://github.com/Origami74/webrtc", rev = "116e66276b65cf327f6bf6d13ffac47afd0045ac", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+# The payload type webrtc-rs' data channels take.
+bytes = "1"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"

@@ -2718,7 +2718,6 @@ impl AppRuntime {
                                 signer.clone(),
                                 webrtc_outbox.clone(),
                             )),
-                            signer.clone(),
                             Some(webrtc_outbox),
                             Vec::new(),
                             crate::webrtc::DEFAULT_STUN

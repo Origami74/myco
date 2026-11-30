@@ -17,8 +17,25 @@
 //! - Not trickled: the offer waits for ICE gathering (at most 8 s).
 //!
 //! Admission (#149): a peer the napplet has not admitted is sent nothing —
-//! no `connect`, no offer, no answer. An offer that arrives first is held
-//! until the napplet decides.
+//! no `connect`, no offer, no answer. An offer that arrives first is held,
+//! still encrypted, until the napplet decides. A refused peer is told only
+//! that (`disconnect` with `reason: rejected`) and is not asked about again
+//! in this session.
+//!
+//! Liveness (#149): an offer is re-sent until it is answered, and a
+//! connection that has not joined after [`HANDSHAKE_TIMEOUT`] is given up
+//! (`failed: timeout`), so one lost signal never strands a peer. A peer that
+//! comes back (a new offer, or `connect` while we think it joined) replaces
+//! its old connection, and losing a joined peer re-announces at once.
+//!
+//! Which key: the identity the user presents to this napplet
+//! ([`OpenSpec::signer`]), or a fresh key when the napplet asks for
+//! `ephemeral`.
+//!
+//! Binding: Myco's `disconnect` names the connections it ends (`s` tags,
+//! their signal ids), so closing one session never ends another between the
+//! same keys. Offers, answers and disconnects older than the session are
+//! ignored, so none recorded from an earlier one can be replayed into it.
 //!
 //! Energy: nothing here polls. Relay listens are pushed, peer and channel
 //! state are webrtc-rs callbacks, and stats are not gathered. The one timer
@@ -34,9 +51,17 @@
 //! ([`fips_socket`]). A peer with FIPS (Myco, or any runtime whose OS has a
 //! mesh interface) is then reached over the mesh — BLE, Wi-Fi Aware, USB,
 //! several hops — with no internet; a peer without it ignores the candidate.
+//!
+//! Privacy of paths: candidates go only to admitted peers, but they are
+//! addresses. The mesh address is derived from the node's key, so it names
+//! this device for good: it is offered in a neighborhood, and to peers of a
+//! session signed with the account (which names the user anyway), never to
+//! the peers of an ephemeral session. A neighborhood session asks no STUN
+//! server: its peers are on the mesh or the local network.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -45,14 +70,15 @@ use bytes::BytesMut;
 use myco_napplet_runtime::nap::neighbor::NeighborHost;
 use myco_napplet_runtime::nap::webrtc::{
     IdentityMode, LinkEvent, LinkEvents, OpenSpec, Opened, Payload, Scope, WebrtcLink,
-    WebrtcTransport, IDENTITY_UNAVAILABLE, PEER_UNAVAILABLE, SIGNALING_UNAVAILABLE,
+    WebrtcTransport, IDENTITY_UNAVAILABLE, MAX_PENDING_REQUESTS, PEER_UNAVAILABLE,
+    SIGNALING_UNAVAILABLE,
 };
 use myco_napplet_runtime::{CvmListen, CvmRelays, Direction, OutboxResolver, RelayLane, Signer};
 use nostr::nips::nip44;
 use nostr::{Event, EventBuilder, EventId, Filter, Keys, Kind, PublicKey, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
@@ -182,8 +208,27 @@ const ANNOUNCE_MAX: Duration = Duration::from_secs(60);
 const MAX_PEERS: usize = 8;
 /// Payloads queued to one peer before `send` says the peer is unavailable.
 const SEND_QUEUE: usize = 256;
+/// Bytes queued to one peer, at most, before `send` skips it: what waits in
+/// our queue while its data channel is full.
+const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+/// Bytes a data channel holds unacknowledged before a write waits. With
+/// [`MAX_QUEUED_BYTES`], what one slow peer can hold in memory.
+const SEND_BUFFER_LIMIT: usize = 1024 * 1024;
 /// Signals remembered as seen, per session.
 const SEEN_MEMORY: usize = 512;
+/// Signals being handled at once, per session: past this, more are dropped.
+const SIGNALS_IN_FLIGHT: usize = 32;
+/// Peers we answered `connect` to, or refused, remembered per session.
+const PEER_MEMORY: usize = 256;
+/// `connect` replies to peers per minute, at most: each is a signature.
+const REPLIES_PER_MINUTE: u32 = 30;
+/// A connection that has not joined by then is given up (`timeout`).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// First gap before an unanswered offer is sent again; it doubles.
+const RESEND_FIRST: Duration = Duration::from_secs(2);
+/// How far a peer's clock may run behind ours for a signal to count as
+/// made during this session.
+const CLOCK_SKEW: u64 = 5;
 /// The relays a session signals on, at most.
 const MAX_RELAYS: usize = 12;
 
@@ -199,7 +244,6 @@ pub(crate) type MeshStack = Arc<dyn Fn() -> Option<fips_host::netstack::Netstack
 /// The device's WebRTC: shared by every window.
 pub(crate) struct CoreWebrtc {
     relays: Arc<dyn CvmRelays>,
-    signer: Arc<dyn Signer>,
     /// The user's relays, and the peer's. `None` in tests.
     resolver: Option<Arc<dyn OutboxResolver>>,
     /// Signaling relays when no plan has any.
@@ -210,25 +254,26 @@ pub(crate) struct CoreWebrtc {
     mesh: MeshStack,
     /// The device's neighborhoods, for `signaling.neighborhood`.
     neighbors: Option<Arc<dyn NeighborHost>>,
+    /// [`HANDSHAKE_TIMEOUT`], shorter in tests.
+    handshake_timeout: Duration,
 }
 
 impl CoreWebrtc {
     pub(crate) fn new(
         relays: Arc<dyn CvmRelays>,
-        signer: Arc<dyn Signer>,
         resolver: Option<Arc<dyn OutboxResolver>>,
         fallback: Vec<String>,
         ice_servers: Vec<String>,
     ) -> Self {
         Self {
             relays,
-            signer,
             resolver,
             fallback,
             ice_servers,
             udp_addrs: vec!["0.0.0.0:0".into(), "[::]:0".into()],
             mesh: Arc::new(|| None),
             neighbors: None,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -241,6 +286,13 @@ impl CoreWebrtc {
     /// Offer a FIPS candidate on whatever mesh stack `mesh` returns.
     pub(crate) fn with_mesh(mut self, mesh: MeshStack) -> Self {
         self.mesh = mesh;
+        self
+    }
+
+    /// Give a connection up sooner than [`HANDSHAKE_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
         self
     }
 
@@ -287,6 +339,47 @@ fn push_unique(out: &mut Vec<String>, urls: impl IntoIterator<Item = String>) {
         }
         if !out.contains(&url) {
             out.push(url);
+        }
+    }
+}
+
+/// A set that remembers the last `cap` things put in it.
+struct Recent<T> {
+    order: VecDeque<T>,
+    set: HashSet<T>,
+    cap: usize,
+}
+
+impl<T: Hash + Eq + Clone> Recent<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+            cap,
+        }
+    }
+
+    fn contains(&self, item: &T) -> bool {
+        self.set.contains(item)
+    }
+
+    /// True when `item` was not there.
+    fn insert(&mut self, item: T) -> bool {
+        if !self.set.insert(item.clone()) {
+            return false;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(item);
+        true
+    }
+
+    fn remove(&mut self, item: &T) {
+        if self.set.remove(item) {
+            self.order.retain(|i| i != item);
         }
     }
 }
@@ -363,15 +456,23 @@ impl WebrtcTransport for CoreWebrtc {
         if neighborhood.is_none() && !self.relays.available() {
             return Err(SIGNALING_UNAVAILABLE);
         }
-        let user = self.signer.public_key().await.ok();
-        let (key, me, identity) = match (spec.identity, user) {
-            (Some(IdentityMode::Ephemeral), _) | (None, None) => {
-                let keys = Keys::generate();
-                let me = keys.public_key();
-                (SigKey::Own(keys), me, IdentityMode::Ephemeral)
-            }
-            (Some(IdentityMode::Account), None) => return Err(IDENTITY_UNAVAILABLE),
-            (_, Some(me)) => (SigKey::User(self.signer.clone()), me, IdentityMode::Account),
+        // The napplet's presented identity is asked only when it is used: an
+        // ephemeral session wakes no signer.
+        let fresh = || {
+            let keys = Keys::generate();
+            let me = keys.public_key();
+            (SigKey::Own(keys), me, IdentityMode::Ephemeral)
+        };
+        let (key, me, identity) = match spec.identity {
+            Some(IdentityMode::Ephemeral) => fresh(),
+            Some(IdentityMode::Account) => match spec.signer.public_key().await {
+                Ok(me) => (SigKey::User(spec.signer.clone()), me, IdentityMode::Account),
+                Err(_) => return Err(IDENTITY_UNAVAILABLE),
+            },
+            None => match spec.signer.public_key().await {
+                Ok(me) => (SigKey::User(spec.signer.clone()), me, IdentityMode::Account),
+                Err(_) => fresh(),
+            },
         };
 
         // Where to listen and where to publish.
@@ -426,6 +527,18 @@ impl WebrtcTransport for CoreWebrtc {
             },
             None => Route::Relays(publish),
         };
+        // A neighborhood's peers are on the mesh or the local network: no
+        // STUN server learns this phone's address for them.
+        let in_neighborhood = matches!(route, Route::Neighborhood { .. });
+        let ice_servers = if in_neighborhood {
+            Vec::new()
+        } else {
+            self.ice_servers.clone()
+        };
+        // The mesh address names this device for good: never to the peers of
+        // a session that hides who signs it.
+        let mesh_path = in_neighborhood || identity == IdentityMode::Account;
+        let channel_tag = channel_tag(&spec.channel, spec.protocol.as_deref());
         let session = Arc::new(Session {
             me,
             key,
@@ -434,14 +547,21 @@ impl WebrtcTransport for CoreWebrtc {
             spec,
             route,
             relays: self.relays.clone(),
-            ice_servers: self.ice_servers.clone(),
+            ice_servers,
             udp_addrs: self.udp_addrs.clone(),
             mesh: self.mesh.clone(),
+            mesh_path,
+            channel_tag,
+            nonce: uuid_like(),
+            handshake_timeout: self.handshake_timeout,
             events,
             closed: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             stop: watch::channel(false).0,
+            announce_now: Notify::new(),
+            in_flight: Arc::new(Semaphore::new(SIGNALS_IN_FLIGHT)),
             opened: std::time::Instant::now(),
+            opened_at: Timestamp::now().as_secs(),
             rt,
         });
 
@@ -457,9 +577,23 @@ impl WebrtcTransport for CoreWebrtc {
         };
         let weak = Arc::downgrade(&session);
         let deliver: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |event| {
-            if let Some(session) = weak.upgrade() {
-                tokio::spawn(async move { session.on_signal(event).await });
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            // The same signal arrives once per relay: verified once. Bounded,
+            // so a flood costs dropped signals, not tasks.
+            if session.seen(&event.id) {
+                return;
             }
+            let Ok(permit) = session.in_flight.clone().try_acquire_owned() else {
+                tracing::debug!("webrtc: signal dropped: too many at once");
+                return;
+            };
+            let rt = session.rt.clone();
+            rt.spawn(async move {
+                session.on_signal(event).await;
+                drop(permit);
+            });
         });
         // Listen before announcing: an answer to our `connect` must not miss us.
         match neighborhood {
@@ -525,25 +659,59 @@ struct Peer {
     pc: Arc<dyn PeerConnection>,
     signal_id: String,
     joined: bool,
+    /// When this connection began (unix seconds): signals about the peer
+    /// from before it are about an older one.
+    since: u64,
+    /// The answer we sent, to send again when the peer repeats its offer.
+    answer: Option<RTCSessionDescription>,
     /// Payloads to this peer, in order. `None` until its channel exists.
     tx: Option<mpsc::Sender<Payload>>,
+    /// Bytes in `tx` and not yet written.
+    queued: Arc<AtomicUsize>,
 }
 
-#[derive(Default)]
 struct State {
     peers: HashMap<PublicKey, Peer>,
     /// Peers a connection is being made to: reserved before any await, so
     /// two signals for one peer make one connection.
     connecting: HashSet<PublicKey>,
     next_conn: u64,
+    /// Admitted by the napplet, until they leave.
     admitted: HashSet<PublicKey>,
+    /// Asked about, not answered yet: at most [`MAX_PENDING_REQUESTS`].
     requested: HashSet<PublicKey>,
-    /// Offers from peers not admitted yet.
-    held_offers: HashMap<PublicKey, SignalPayload>,
+    /// Offers from peers asked about, still encrypted.
+    held_offers: HashMap<PublicKey, Event>,
+    /// Refused by the napplet: not asked about again in this session.
+    refused: Recent<PublicKey>,
     /// Peers whose `connect` was answered with ours.
-    acked: HashSet<PublicKey>,
-    seen: VecDeque<EventId>,
+    acked: Recent<PublicKey>,
+    /// Signals handled.
+    seen: Recent<EventId>,
+    /// `connect` replies this minute: (minute, count).
+    replies: (u64, u32),
+    /// The session each peer last said it is (`n`), at most [`PEER_MEMORY`].
+    nonces: HashMap<PublicKey, String>,
     listen: Option<CvmListen>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            peers: HashMap::new(),
+            connecting: HashSet::new(),
+            next_conn: 0,
+            admitted: HashSet::new(),
+            requested: HashSet::new(),
+            held_offers: HashMap::new(),
+            refused: Recent::new(PEER_MEMORY),
+            acked: Recent::new(PEER_MEMORY),
+            seen: Recent::new(SEEN_MEMORY),
+            replies: (0, 0),
+            nonces: HashMap::new(),
+            listen: None,
+        }
+    }
 }
 
 struct Session {
@@ -558,13 +726,26 @@ struct Session {
     ice_servers: Vec<String>,
     udp_addrs: Vec<String>,
     mesh: MeshStack,
+    /// Whether this session offers the mesh path at all.
+    mesh_path: bool,
+    /// This session's channel and protocol, as the `c` tag names them.
+    channel_tag: String,
+    /// This session, as the `n` tag names it.
+    nonce: String,
+    handshake_timeout: Duration,
     events: LinkEvents,
     closed: AtomicBool,
     state: Mutex<State>,
     /// Flipped once, when the session closes: stops the announcer.
     stop: watch::Sender<bool>,
+    /// Wakes the announcer at once (a joined peer was lost).
+    announce_now: Notify,
+    /// Signals being handled ([`SIGNALS_IN_FLIGHT`]).
+    in_flight: Arc<Semaphore>,
     /// When the session was opened: how long joining took, for the log.
     opened: std::time::Instant,
+    /// The same, in unix seconds: replies older than this are not to us.
+    opened_at: u64,
     /// The runtime the session was opened on. The window calls `admit` and
     /// `close` from its own thread, outside any runtime (closing a window
     /// runs on Kotlin's main thread), so work they start goes here.
@@ -572,6 +753,17 @@ struct Session {
 }
 
 impl Session {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the signal `id` was handled already.
+    fn seen(&self, id: &EventId) -> bool {
+        self.lock().seen.contains(id)
+    }
+
     fn emit(&self, event: LinkEvent) {
         if !self.closed.load(Ordering::SeqCst) {
             (self.events)(event);
@@ -624,11 +816,17 @@ impl Session {
                         session.publish_presence("connect", None).await;
                     }
                 }
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(gap) => {}
+                    _ = tokio::time::sleep(gap) => {
+                        gap = (gap * 2).min(ANNOUNCE_MAX);
+                    }
+                    // A joined peer was lost: say we are here again, now.
+                    _ = session.announce_now.notified() => gap = ANNOUNCE_FIRST,
                     _ = stop.changed() => return,
                 }
-                gap = (gap * 2).min(ANNOUNCE_MAX);
             }
         });
     }
@@ -639,6 +837,18 @@ impl Session {
             tags.push(Tag::custom(
                 nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::R)),
                 [hash.as_str()],
+            ));
+        }
+        // Myco's, on presence: which channel, and which session of ours.
+        // Runtimes that do not send them are read as before.
+        if kind == "connect" || kind == "disconnect" {
+            tags.push(Tag::custom(
+                nostr::TagKind::custom("c"),
+                [self.channel_tag.as_str()],
+            ));
+            tags.push(Tag::custom(
+                nostr::TagKind::custom("n"),
+                [self.nonce.as_str()],
             ));
         }
         tags
@@ -659,12 +869,21 @@ impl Session {
             .and_then(|t| t.content())
             .unwrap_or_default()
             .to_string();
+        // Once closed, only the `disconnect` goes out: a `connect` signed
+        // before the close must not land after it.
+        let late = || what != "disconnect" && self.closed.load(Ordering::SeqCst);
+        if late() {
+            return;
+        }
         let started = std::time::Instant::now();
         let builder = EventBuilder::new(Kind::Custom(KIND_SIGNAL), content).tags(tags);
         let Ok(event) = self.key.sign(builder, self.me).await else {
             tracing::debug!("webrtc: signaling not signed");
             return;
         };
+        if late() {
+            return;
+        }
         match &self.route {
             Route::Relays(relays) => {
                 let ok = self.relays.publish(relays, &event, PUBLISH_TIMEOUT).await;
@@ -722,50 +941,103 @@ impl Session {
             tracing::info!(signal = %what, "webrtc: signal dropped: peer not allowed");
             return;
         }
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.seen.contains(&event.id) {
-                return;
-            }
-            tracing::debug!(signal = %what, "webrtc: signal received");
-            if state.seen.len() >= SEEN_MEMORY {
-                state.seen.pop_front();
-            }
-            state.seen.push_back(event.id);
+        if !self.lock().seen.insert(event.id) {
+            return;
         }
-        match tag("type").first().map(String::as_str) {
-            Some("connect") => self.on_connect(peer).await,
-            Some("disconnect") => self.drop_peer(&peer, None, false).await,
-            Some(kind @ ("offer" | "answer")) => {
-                let Ok(plain) = self.key.decrypt(&peer, &event.content).await else {
-                    return;
-                };
-                let Ok(payload) = serde_json::from_str::<SignalPayload>(&plain) else {
-                    return;
-                };
-                if !self.matches(&payload) || payload.description.kind != kind {
-                    tracing::info!(
-                        signal = kind,
-                        "webrtc: signal dropped: other channel or semantics"
-                    );
-                    return;
-                }
-                tracing::debug!(
-                    signal = kind,
-                    candidates = %candidate_lines(&payload.description.sdp),
-                    "webrtc: description received"
-                );
-                if kind == "offer" {
-                    self.on_offer(peer, payload).await;
-                } else {
+        // Presence for another channel between the same keys: not ours.
+        if tag("c").first().is_some_and(|c| *c != self.channel_tag) {
+            return;
+        }
+        tracing::debug!(signal = %what, "webrtc: signal received");
+        let at = event.created_at.as_secs();
+        // Everything but `connect` answers something of this session's: one
+        // from before it opened is a leftover or a replay.
+        if what != "connect" && at + CLOCK_SKEW < self.opened_at {
+            tracing::debug!(signal = %what, "webrtc: signal dropped: older than the session");
+            return;
+        }
+        match what.as_str() {
+            "connect" => {
+                let nonce = tag("n").into_iter().next();
+                self.on_connect(peer, at, nonce).await
+            }
+            "disconnect" => {
+                let reason = tag("reason").into_iter().next();
+                self.on_disconnect(peer, at, &tag("s"), reason.as_deref())
+                    .await
+            }
+            "offer" => self.on_offer(peer, event, at).await,
+            "answer" => {
+                if let Some(payload) = self.open_description(&peer, &event, "answer").await {
                     self.on_answer(peer, payload).await;
                 }
             }
             _ => {}
         }
+    }
+
+    /// The offer or answer in `event`, if it is one for this session.
+    async fn open_description(
+        &self,
+        peer: &PublicKey,
+        event: &Event,
+        kind: &str,
+    ) -> Option<SignalPayload> {
+        let plain = self.key.decrypt(peer, &event.content).await.ok()?;
+        let payload = serde_json::from_str::<SignalPayload>(&plain).ok()?;
+        if !self.matches(&payload) || payload.description.kind != kind {
+            tracing::info!(
+                signal = kind,
+                "webrtc: signal dropped: other channel or semantics"
+            );
+            return None;
+        }
+        tracing::debug!(
+            signal = kind,
+            candidates = %candidate_lines(&payload.description.sdp),
+            "webrtc: description received"
+        );
+        Some(payload)
+    }
+
+    /// A peer ends its side. Myco names the connections it ends (`s`); a
+    /// runtime that does not is believed for a connection older than its
+    /// signal.
+    async fn on_disconnect(&self, peer: PublicKey, at: u64, ends: &[String], reason: Option<&str>) {
+        let rejected = reason == Some("rejected");
+        let conn = {
+            let state = self.lock();
+            match state.peers.get(&peer) {
+                Some(p) => {
+                    let named = if ends.is_empty() {
+                        at + CLOCK_SKEW >= p.since
+                    } else {
+                        ends.contains(&p.signal_id)
+                    };
+                    if !named {
+                        tracing::debug!("webrtc: disconnect for another connection ignored");
+                        return;
+                    }
+                    Some(p.conn)
+                }
+                None => None,
+            }
+        };
+        match conn {
+            Some(conn) => {
+                let reason = rejected.then_some("rejected");
+                self.drop_peer(&peer, Some(conn), reason).await;
+            }
+            // Turned away before any connection: say so, once.
+            None if rejected && self.lock().refused.insert(peer) => {
+                self.emit(LinkEvent::Failed {
+                    pubkey: peer.to_hex(),
+                    reason: "rejected".into(),
+                });
+            }
+            None => {}
+        }
+        self.lock().acked.remove(&peer);
     }
 
     /// Same channel, protocol and delivery semantics, or not a peer of ours.
@@ -779,16 +1051,23 @@ impl Session {
 
     /// Ask the napplet, once, before anything reaches `peer`. True when it
     /// still has to answer.
+    /// Also true for a refused peer, and one past [`MAX_PENDING_REQUESTS`]:
+    /// nothing goes to either.
     fn hold_for_admission(&self, peer: &PublicKey) -> bool {
         if !self.needs_admission(peer) {
             return false;
         }
-        let first = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .requested
-            .insert(*peer);
+        let first = {
+            let mut state = self.lock();
+            if state.refused.contains(peer) {
+                return true;
+            }
+            if !state.requested.contains(peer) && state.requested.len() >= MAX_PENDING_REQUESTS {
+                tracing::debug!("webrtc: request not asked: too many waiting");
+                return true;
+            }
+            state.requested.insert(*peer)
+        };
         if first {
             self.emit(LinkEvent::Request {
                 pubkey: peer.to_hex(),
@@ -798,23 +1077,40 @@ impl Session {
         true
     }
 
-    async fn on_connect(self: Arc<Self>, peer: PublicKey) {
-        {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.peers.contains_key(&peer)
-                || state.connecting.contains(&peer)
-                || state.peers.len() >= MAX_PEERS
-            {
-                tracing::info!(
-                    known = state.peers.contains_key(&peer),
-                    connecting = state.connecting.contains(&peer),
-                    "webrtc: connect ignored: already connected or connecting"
-                );
+    async fn on_connect(self: Arc<Self>, peer: PublicKey, at: u64, nonce: Option<String>) {
+        let stale = {
+            let mut state = self.lock();
+            if state.refused.contains(&peer) || state.connecting.contains(&peer) {
                 return;
             }
+            let known = state.nonces.get(&peer).cloned();
+            let came_back = match (&nonce, &known) {
+                // Myco says which session it is: a new one came back.
+                (Some(n), Some(k)) => n != k,
+                // A runtime that does not: a `connect` after we joined.
+                _ => state.peers.get(&peer).is_some_and(|p| at > p.since),
+            };
+            if let Some(n) = nonce {
+                if state.nonces.len() < PEER_MEMORY || state.nonces.contains_key(&peer) {
+                    state.nonces.insert(peer, n);
+                }
+            }
+            match state.peers.get(&peer) {
+                // Joined, and it says it is here again: it lost us (reloaded,
+                // or its side failed first). The old connection goes.
+                Some(p) if p.joined && came_back => Some(p.conn),
+                // Still connecting: the handshake timeout settles it.
+                Some(_) => return,
+                None if state.peers.len() >= MAX_PEERS => {
+                    tracing::info!("webrtc: connect ignored: session full");
+                    return;
+                }
+                None => None,
+            }
+        };
+        if let Some(conn) = stale {
+            tracing::info!("webrtc: a joined peer announced again: reconnecting");
+            self.drop_peer(&peer, Some(conn), None).await;
         }
         if self.hold_for_admission(&peer) {
             return;
@@ -828,13 +1124,20 @@ impl Session {
         if self.me.to_hex() < peer.to_hex() {
             self.offer(peer).await;
         } else {
-            let first = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .acked
-                .insert(peer);
-            if first {
+            let reply = {
+                let mut state = self.lock();
+                let minute = Timestamp::now().as_secs() / 60;
+                if state.replies.0 != minute {
+                    state.replies = (minute, 0);
+                }
+                if state.acked.contains(&peer) || state.replies.1 >= REPLIES_PER_MINUTE {
+                    false
+                } else {
+                    state.replies.1 += 1;
+                    state.acked.insert(peer)
+                }
+            };
+            if reply {
                 self.publish_presence("connect", Some(peer)).await;
             }
         }
@@ -873,7 +1176,7 @@ impl Session {
 
     /// Turn a reservation into a peer, or give it back (`pc` is closed).
     fn settle(
-        &self,
+        self: &Arc<Self>,
         peer: PublicKey,
         conn: u64,
         made: Option<(Arc<dyn PeerConnection>, String)>,
@@ -900,10 +1203,36 @@ impl Session {
                 pc,
                 signal_id,
                 joined: false,
+                since: Timestamp::now().as_secs(),
+                answer: None,
                 tx: None,
+                queued: Arc::new(AtomicUsize::new(0)),
             },
         );
+        drop(state);
+        self.watch_handshake(peer, conn);
         true
+    }
+
+    /// Give `conn` up if it has not joined in [`HANDSHAKE_TIMEOUT`]: a lost
+    /// answer or a peer that went away must not hold its place for good.
+    fn watch_handshake(self: &Arc<Self>, peer: PublicKey, conn: u64) {
+        let weak = Arc::downgrade(self);
+        let timeout = self.handshake_timeout;
+        self.rt.spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            let waiting = matches!(
+                session.lock().peers.get(&peer),
+                Some(p) if p.conn == conn && !p.joined
+            );
+            if waiting {
+                tracing::info!("webrtc: peer gave no answer in time");
+                session.drop_peer(&peer, Some(conn), Some("timeout")).await;
+            }
+        });
     }
 
     async fn new_pc(
@@ -939,6 +1268,7 @@ impl Session {
             .with_handler(handler)
             .with_udp_addrs(self.udp_addrs.clone())
             .with_udp_sockets(self.fips_socket())
+            .with_data_channel_send_buffer_limit(SEND_BUFFER_LIMIT)
             .build()
             .await;
         let pc = match pc {
@@ -954,6 +1284,9 @@ impl Session {
     /// A FIPS socket for one peer connection, if this process runs the mesh
     /// stack. Freed with the connection.
     fn fips_socket(&self) -> Vec<Arc<dyn webrtc::runtime::AsyncUdpSocket>> {
+        if !self.mesh_path {
+            return Vec::new();
+        }
         let Some(stack) = (self.mesh)() else {
             return Vec::new();
         };
@@ -980,7 +1313,7 @@ impl Session {
         &self,
         peer: PublicKey,
         signal_id: &str,
-        desc: RTCSessionDescription,
+        desc: &RTCSessionDescription,
     ) {
         let kind = desc.sdp_type.to_string();
         tracing::debug!(
@@ -1025,8 +1358,11 @@ impl Session {
         if !self.settle(peer, conn, Some((pc.clone(), signal_id.clone()))) {
             return;
         }
-        let failed =
-            |session: Arc<Self>| async move { session.drop_peer(&peer, Some(conn), true).await };
+        let failed = |session: Arc<Self>| async move {
+            session
+                .drop_peer(&peer, Some(conn), Some("ice failed"))
+                .await
+        };
         let Ok(dc) = pc
             .create_data_channel(&self.spec.channel, Some(self.channel_init()))
             .await
@@ -1041,35 +1377,89 @@ impl Session {
             return failed(self).await;
         }
         self.gathered(gathered).await;
-        if let Some(desc) = pc.local_description().await {
-            self.send_description(peer, &signal_id, desc).await;
+        let Some(desc) = pc.local_description().await else {
+            return;
+        };
+        // Sent again, backing off, until it is answered: a lost offer or a
+        // peer that was not listening yet must not strand the connection.
+        // The handshake timeout ends this.
+        let mut gap = RESEND_FIRST;
+        loop {
+            self.send_description(peer, &signal_id, &desc).await;
+            tokio::time::sleep(gap).await;
+            gap *= 2;
+            let unanswered = matches!(
+                self.lock().peers.get(&peer),
+                Some(p) if p.conn == conn && !p.joined
+            ) && pc.remote_description().await.is_none();
+            if !unanswered || self.closed.load(Ordering::SeqCst) {
+                return;
+            }
         }
     }
 
-    async fn on_offer(self: Arc<Self>, peer: PublicKey, payload: SignalPayload) {
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.peers.contains_key(&peer)
-                || state.connecting.contains(&peer)
-                || state.peers.len() >= MAX_PEERS
-            {
-                tracing::info!(
-                    known = state.peers.contains_key(&peer),
-                    connecting = state.connecting.contains(&peer),
-                    "webrtc: offer ignored: already connected or connecting"
-                );
+    async fn on_offer(self: Arc<Self>, peer: PublicKey, event: Event, at: u64) {
+        let admitted = !self.spec.napplet_admits || self.lock().admitted.contains(&peer);
+        if !admitted {
+            // Held encrypted: nothing is decrypted (no signer is asked) for a
+            // peer the napplet has not let in.
+            if !self.hold_for_admission(&peer) {
                 return;
             }
-            if self.spec.napplet_admits && !state.admitted.contains(&peer) {
+            let mut state = self.lock();
+            if state.requested.contains(&peer) {
                 tracing::info!("webrtc: offer held until the napplet admits");
-                state.held_offers.insert(peer, payload);
-                drop(state);
-                self.hold_for_admission(&peer);
+                state.held_offers.insert(peer, event);
+            }
+            return;
+        }
+        let Some(payload) = self.open_description(&peer, &event, "offer").await else {
+            return;
+        };
+        self.offered(peer, payload, at).await;
+    }
+
+    /// An admitted peer's offer.
+    async fn offered(self: Arc<Self>, peer: PublicKey, payload: SignalPayload, at: u64) {
+        enum Next {
+            Ignore,
+            Again(Option<Box<RTCSessionDescription>>),
+            Replace(u64),
+            Answer,
+        }
+        let next = {
+            let state = self.lock();
+            match state.peers.get(&peer) {
+                _ if state.connecting.contains(&peer) => Next::Ignore,
+                // The offer we answered, again: our answer was lost.
+                Some(p) if p.signal_id == payload.signal_id => {
+                    Next::Again(p.answer.clone().map(Box::new))
+                }
+                // A new offer from a peer we have: it started over.
+                Some(p) if at + CLOCK_SKEW >= p.since => Next::Replace(p.conn),
+                Some(_) => Next::Ignore,
+                None if state.peers.len() >= MAX_PEERS => {
+                    tracing::info!("webrtc: offer ignored: session full");
+                    Next::Ignore
+                }
+                None => Next::Answer,
+            }
+        };
+        let stale = match next {
+            Next::Ignore => return,
+            Next::Again(answer) => {
+                if let Some(answer) = answer {
+                    self.send_description(peer, &payload.signal_id, &answer)
+                        .await;
+                }
                 return;
             }
+            Next::Replace(conn) => Some(conn),
+            Next::Answer => None,
+        };
+        if let Some(conn) = stale {
+            tracing::info!("webrtc: a peer offered again: replacing its connection");
+            self.drop_peer(&peer, Some(conn), None).await;
         }
         self.answer(peer, payload).await;
     }
@@ -1088,8 +1478,11 @@ impl Session {
         if !self.settle(peer, conn, Some((pc.clone(), payload.signal_id.clone()))) {
             return;
         }
-        let failed =
-            |session: Arc<Self>| async move { session.drop_peer(&peer, Some(conn), true).await };
+        let failed = |session: Arc<Self>| async move {
+            session
+                .drop_peer(&peer, Some(conn), Some("ice failed"))
+                .await
+        };
         if pc.set_remote_description(offer).await.is_err() {
             return failed(self).await;
         }
@@ -1101,7 +1494,12 @@ impl Session {
         }
         self.gathered(gathered).await;
         if let Some(desc) = pc.local_description().await {
-            self.send_description(peer, &payload.signal_id, desc).await;
+            if let Some(p) = self.lock().peers.get_mut(&peer) {
+                if p.conn == conn {
+                    p.answer = Some(desc.clone());
+                }
+            }
+            self.send_description(peer, &payload.signal_id, &desc).await;
         }
     }
 
@@ -1123,7 +1521,7 @@ impl Session {
             return;
         }
         if pc.set_remote_description(answer).await.is_err() {
-            self.drop_peer(&peer, Some(conn), true).await;
+            self.drop_peer(&peer, Some(conn), Some("ice failed")).await;
         }
     }
 
@@ -1131,23 +1529,27 @@ impl Session {
     /// what the napplet sends, in order.
     fn attach(self: &Arc<Self>, peer: PublicKey, conn: u64, dc: Arc<dyn DataChannel>) {
         let (tx, mut rx) = mpsc::channel::<Payload>(SEND_QUEUE);
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let queued = {
+            let mut state = self.lock();
             match state.peers.get_mut(&peer) {
-                Some(p) if p.conn == conn => p.tx = Some(tx),
+                Some(p) if p.conn == conn => {
+                    p.tx = Some(tx);
+                    p.queued.clone()
+                }
                 _ => return,
             }
-        }
+        };
         let writer = dc.clone();
         tokio::spawn(async move {
+            // Waits while the channel holds [`SEND_BUFFER_LIMIT`]: the queue
+            // then fills and `send` skips this peer, so memory stays bounded.
             while let Some(payload) = rx.recv().await {
+                let size = payload_len(&payload);
                 let sent = match payload {
                     Payload::Text(text) => writer.send_text(&text).await,
                     Payload::Bytes(bytes) => writer.send(BytesMut::from(&bytes[..])).await,
                 };
+                queued.fetch_sub(size, Ordering::SeqCst);
                 if sent.is_err() {
                     break;
                 }
@@ -1196,7 +1598,7 @@ impl Session {
                         });
                     }
                     DataChannelEvent::OnClose => {
-                        session.drop_peer(&peer, Some(conn), false).await;
+                        session.drop_peer(&peer, Some(conn), None).await;
                         return;
                     }
                     _ => {}
@@ -1288,18 +1690,23 @@ impl Session {
     }
 
     /// Forget `peer`: close its connection, and tell the napplet it left
-    /// (or, if it never joined and `failed`, that it failed). With `conn`,
-    /// only if that is still the peer's connection.
-    async fn drop_peer(&self, peer: &PublicKey, conn: Option<u64>, failed: bool) {
+    /// (or, if it never joined and `failed` names why, that it failed). With
+    /// `conn`, only if that is still the peer's connection. Its admission
+    /// and our reply to its `connect` go too: if it comes back, it asks and
+    /// is answered again.
+    async fn drop_peer(&self, peer: &PublicKey, conn: Option<u64>, failed: Option<&str>) {
         let gone = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match state.peers.get(peer) {
+            let mut state = self.lock();
+            let gone = match state.peers.get(peer) {
                 Some(p) if conn.is_none_or(|c| c == p.conn) => state.peers.remove(peer),
                 _ => None,
+            };
+            if gone.is_some() {
+                state.admitted.remove(peer);
+                state.acked.remove(peer);
+                state.nonces.remove(peer);
             }
+            gone
         };
         let Some(gone) = gone else { return };
         let _ = gone.pc.close().await;
@@ -1307,25 +1714,44 @@ impl Session {
             self.emit(LinkEvent::Left {
                 pubkey: peer.to_hex(),
             });
-        } else if failed {
+            self.announce_now.notify_one();
+        } else if let Some(reason) = failed {
             self.emit(LinkEvent::Failed {
                 pubkey: peer.to_hex(),
-                reason: "ice failed".into(),
+                reason: reason.into(),
             });
         }
     }
 
     fn send(&self, payload: Payload) -> Result<(), &'static str> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.send_to_peers(&self.lock(), payload)
+    }
+
+    /// [`send`](Self::send), or `None` if the state is held elsewhere.
+    fn try_send(&self, payload: Payload) -> Option<Result<(), &'static str>> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(self.send_to_peers(&state, payload))
+    }
+
+    fn send_to_peers(&self, state: &State, payload: Payload) -> Result<(), &'static str> {
+        let size = payload_len(&payload);
         let mut any = false;
         for p in state.peers.values().filter(|p| p.joined) {
-            if let Some(tx) = &p.tx {
-                if tx.try_send(payload.clone()).is_ok() {
-                    any = true;
-                }
+            let Some(tx) = &p.tx else { continue };
+            // A peer whose path is this far behind is skipped: what it
+            // misses on a reliable channel is the napplet's to notice.
+            if p.queued.load(Ordering::SeqCst) + size > MAX_QUEUED_BYTES {
+                continue;
+            }
+            p.queued.fetch_add(size, Ordering::SeqCst);
+            if tx.try_send(payload.clone()).is_ok() {
+                any = true;
+            } else {
+                p.queued.fetch_sub(size, Ordering::SeqCst);
             }
         }
         if any {
@@ -1337,26 +1763,41 @@ impl Session {
 
     async fn admit(self: Arc<Self>, peer: PublicKey, accept: bool) {
         tracing::info!(accept, "webrtc: napplet answered the request");
-        let held = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.requested.remove(&peer);
+        let (held, asked) = {
+            let mut state = self.lock();
+            let asked = state.requested.remove(&peer);
             let held = state.held_offers.remove(&peer);
             if accept {
                 state.admitted.insert(peer);
+            } else {
+                state.admitted.remove(&peer);
+                if asked {
+                    state.refused.insert(peer);
+                }
             }
-            held
+            (held, asked)
         };
         if !accept {
-            // A joined peer turned away later (the runtime does this past
-            // its limits): closed. One never admitted was sent nothing.
-            self.drop_peer(&peer, None, false).await;
+            // A joined peer turned away later (the napplet, or the runtime
+            // past its limits): closed.
+            self.drop_peer(&peer, None, None).await;
+            // One never admitted was sent nothing but this: that it was
+            // turned away. No description, no address.
+            if asked {
+                let mut tags = self.base_tags("disconnect");
+                tags.push(Tag::public_key(peer));
+                tags.push(Tag::custom(nostr::TagKind::custom("reason"), ["rejected"]));
+                self.publish(tags, String::new()).await;
+            }
             return;
         }
         match held {
-            Some(offer) => self.answer(peer, offer).await,
+            Some(event) => {
+                let at = event.created_at.as_secs();
+                if let Some(payload) = self.open_description(&peer, &event, "offer").await {
+                    self.offered(peer, payload, at).await;
+                }
+            }
             None => self.reach(peer).await,
         }
     }
@@ -1367,20 +1808,27 @@ impl Session {
         }
         let _ = self.stop.send(true);
         let (peers, listen) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                state.peers.drain().map(|(_, p)| p).collect::<Vec<_>>(),
-                state.listen.take(),
-            )
+            let mut state = self.lock();
+            (state.peers.drain().collect::<Vec<_>>(), state.listen.take())
         };
         drop(listen);
-        for p in peers {
+        let mut tags = self.base_tags("disconnect");
+        tags.extend(self.named.iter().map(|p| Tag::public_key(*p)));
+        for (peer, p) in &peers {
+            if !self.named.contains(peer) {
+                tags.push(Tag::public_key(*peer));
+            }
+            // Which connections end: a peer with another session to these
+            // keys keeps it.
+            tags.push(Tag::custom(
+                nostr::TagKind::custom("s"),
+                [p.signal_id.as_str()],
+            ));
+        }
+        for (_, p) in peers {
             let _ = p.pc.close().await;
         }
-        self.publish_presence("disconnect", None).await;
+        self.publish(tags, String::new()).await;
     }
 }
 
@@ -1411,13 +1859,8 @@ impl PeerConnectionEventHandler for PeerHandler {
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
         ) {
             if let Some(session) = self.session.upgrade() {
-                session
-                    .drop_peer(
-                        &self.peer,
-                        Some(self.conn),
-                        state == RTCPeerConnectionState::Failed,
-                    )
-                    .await;
+                let failed = (state == RTCPeerConnectionState::Failed).then_some("ice failed");
+                session.drop_peer(&self.peer, Some(self.conn), failed).await;
             }
         }
     }
@@ -1447,6 +1890,10 @@ impl WebrtcLink for SessionLink {
         self.0.send(payload)
     }
 
+    fn try_send(&self, payload: Payload) -> Option<Result<(), &'static str>> {
+        self.0.try_send(payload)
+    }
+
     fn admit(&self, pubkey: &str, accept: bool) {
         let Ok(peer) = PublicKey::from_hex(pubkey) else {
             return;
@@ -1471,6 +1918,22 @@ impl Drop for SessionLink {
             let session = self.0.clone();
             self.0.rt.spawn(async move { session.close().await });
         }
+    }
+}
+
+/// The `c` tag: channel and protocol, hashed and cut short.
+fn channel_tag(channel: &str, protocol: Option<&str>) -> String {
+    let mut h = Sha256::new();
+    h.update(channel.as_bytes());
+    h.update([0]);
+    h.update(protocol.unwrap_or_default().as_bytes());
+    hex::encode(&h.finalize()[..8])
+}
+
+fn payload_len(payload: &Payload) -> usize {
+    match payload {
+        Payload::Text(t) => t.len(),
+        Payload::Bytes(b) => b.len(),
     }
 }
 

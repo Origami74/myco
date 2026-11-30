@@ -1587,7 +1587,6 @@ async fn a_call_is_set_up_inside_a_neighborhood_with_no_relay() {
     let device = |dev: &Device| {
         crate::webrtc::CoreWebrtc::new(
             Arc::new(myco_napplet_runtime::NoCvmRelays),
-            Arc::new(myco_napplet_runtime::testing::TestSigner::new()),
             None,
             Vec::new(),
             Vec::new(),
@@ -1597,6 +1596,7 @@ async fn a_call_is_set_up_inside_a_neighborhood_with_no_relay() {
     };
     let spec = |addr: &str| OpenSpec {
         napplet: app(),
+        signer: Arc::new(myco_napplet_runtime::testing::TestSigner::new()),
         window: 1,
         scope: Scope::Room {
             room: "game-1".into(),

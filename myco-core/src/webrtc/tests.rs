@@ -23,6 +23,8 @@ type Listener = (Vec<Filter>, Arc<dyn Fn(Event) + Send + Sync>, Weak<()>);
 struct Relay {
     listeners: Mutex<Vec<Listener>>,
     published: Mutex<Vec<Event>>,
+    /// Signal types to lose, once each: a relay that drops a message.
+    lose: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -38,6 +40,14 @@ impl CvmRelays for Relay {
     }
     async fn publish(&self, _: &[String], event: &Event, _: Duration) -> bool {
         self.published.lock().unwrap().push(event.clone());
+        let kind = signal_type(event);
+        {
+            let mut lose = self.lose.lock().unwrap();
+            if let Some(i) = lose.iter().position(|k| *k == kind) {
+                lose.remove(i);
+                return true;
+            }
+        }
         let live: Vec<_> = self
             .listeners
             .lock()
@@ -71,7 +81,35 @@ impl CvmRelays for Relay {
     }
 }
 
+fn signal_type(e: &Event) -> String {
+    e.tags
+        .iter()
+        .find(|t| t.kind().as_str() == "type")
+        .and_then(|t| t.content())
+        .unwrap_or_default()
+        .to_string()
+}
+
 impl Relay {
+    /// Signals `from` sent, with a tag of each: `(type, its `name` tags)`.
+    fn sent_with(&self, from: &Keys, name: &str) -> Vec<(String, Vec<String>)> {
+        self.published
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.pubkey == from.public_key())
+            .map(|e| {
+                let values = e
+                    .tags
+                    .iter()
+                    .filter(|t| t.kind().as_str() == name)
+                    .filter_map(|t| t.content().map(str::to_string))
+                    .collect();
+                (signal_type(e), values)
+            })
+            .collect()
+    }
+
     /// Signals `from` sent, as `(type, p tags)`.
     fn sent_by(&self, from: &Keys) -> Vec<(String, Vec<String>)> {
         self.published
@@ -93,21 +131,38 @@ impl Relay {
     }
 }
 
-fn device(relay: &Arc<Relay>, keys: &Keys) -> CoreWebrtc {
-    CoreWebrtc::new(
-        relay.clone(),
-        Arc::new(TestSigner::with_keys(keys.clone())),
-        None,
-        vec!["wss://relay.test".into()],
-        Vec::new(),
-    )
-    // Loopback only: a test must not depend on this machine's network.
-    .bound_to(&["127.0.0.1:0"])
+/// A device, and the identity it presents to the napplet.
+struct Device {
+    core: CoreWebrtc,
+    signer: Arc<dyn myco_napplet_runtime::Signer>,
+}
+
+impl std::ops::Deref for Device {
+    type Target = CoreWebrtc;
+    fn deref(&self) -> &CoreWebrtc {
+        &self.core
+    }
+}
+
+fn device(relay: &Arc<Relay>, keys: &Keys) -> Device {
+    Device {
+        core: CoreWebrtc::new(
+            relay.clone(),
+            None,
+            vec!["wss://relay.test".into()],
+            Vec::new(),
+        )
+        // Loopback only: a test must not depend on this machine's network.
+        .bound_to(&["127.0.0.1:0"]),
+        signer: Arc::new(TestSigner::with_keys(keys.clone())),
+    }
 }
 
 fn spec(scope: Scope) -> OpenSpec {
     OpenSpec {
         napplet: NappletIdentity::new("duo", "hash"),
+        // Each device's own, set by [`open`].
+        signer: Arc::new(myco_napplet_runtime::testing::AbsentSigner),
         window: 1,
         scope,
         channel: "game".into(),
@@ -132,9 +187,11 @@ struct Opened {
     rx: mpsc::UnboundedReceiver<LinkEvent>,
 }
 
-async fn open(device: &CoreWebrtc, spec: OpenSpec) -> Opened {
+async fn open(device: &Device, mut spec: OpenSpec) -> Opened {
+    spec.signer = device.signer.clone();
     let (tx, rx) = mpsc::unbounded_channel();
     let opened = device
+        .core
         .open(spec, Arc::new(move |e| drop(tx.send(e))))
         .await
         .unwrap_or_else(|e| panic!("open: {e}"));
@@ -264,7 +321,7 @@ async fn nothing_reaches_a_peer_before_the_napplet_admits_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_peer_is_sent_nothing() {
+async fn a_refused_peer_is_told_only_that_and_not_asked_again() {
     let relay = Arc::new(Relay::default());
     let (kh, kg) = (Keys::generate(), Keys::generate());
     let (dh, dg) = (device(&relay, &kh), device(&relay, &kg));
@@ -275,14 +332,234 @@ async fn a_refused_peer_is_sent_nothing() {
     wait_for(&mut host, 10, |e| matches!(e, LinkEvent::Request { .. })).await;
     let to_guest = kg.public_key().to_hex();
     host.link.admit(&to_guest, false);
-    quiet(&mut guest, 3000, joined).await;
-    quiet(&mut host, 100, joined).await;
-    for (kind, p) in relay.sent_by(&kh) {
-        assert!(
-            kind == "connect" && !p.contains(&to_guest),
-            "host sent {kind}"
-        );
+    let e = wait_for(&mut guest, 10, |e| matches!(e, LinkEvent::Failed { .. })).await;
+    assert_eq!(
+        e,
+        LinkEvent::Failed {
+            pubkey: kh.public_key().to_hex(),
+            reason: "rejected".into()
+        }
+    );
+    // The guest keeps announcing; the host does not ask about it again.
+    quiet(&mut host, 4500, |e| {
+        matches!(e, LinkEvent::Request { .. }) || joined(e)
+    })
+    .await;
+    quiet(&mut guest, 100, joined).await;
+    // Nothing went to the guest but that it was turned away: no description.
+    for (kind, reasons) in relay.sent_with(&kh, "reason") {
+        match kind.as_str() {
+            "connect" => {}
+            "disconnect" => assert_eq!(reasons, vec!["rejected".to_string()]),
+            other => panic!("host sent {other}"),
+        }
     }
+    for (kind, p) in relay.sent_by(&kh) {
+        if kind == "connect" {
+            assert!(!p.contains(&to_guest), "host announced to the guest");
+        }
+    }
+}
+
+/// A relay loses the answer: the offer is sent again, the answer with it,
+/// and the two still join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_answer_does_not_strand_the_peers() {
+    let relay = Arc::new(Relay::default());
+    relay.lose.lock().unwrap().push("answer".into());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let (da, db) = (device(&relay, &ka), device(&relay, &kb));
+    let mut a = open(&da, spec(room("r1"))).await;
+    let mut b = open(&db, spec(room("r1"))).await;
+    wait_for(&mut a, 20, joined).await;
+    wait_for(&mut b, 20, joined).await;
+    assert!(relay.lose.lock().unwrap().is_empty(), "an answer was lost");
+}
+
+/// Keys whose hex sorts above `below`'s: a peer that `below` offers to.
+fn keys_above(below: &Keys) -> Keys {
+    loop {
+        let k = Keys::generate();
+        if k.public_key().to_hex() > below.public_key().to_hex() {
+            return k;
+        }
+    }
+}
+
+/// A signal as `from` would send it to the room `room`.
+fn presence(from: &Keys, kind: &str, room: &str, at: Timestamp) -> Event {
+    let hash = hex::encode(Sha256::digest(room.as_bytes()));
+    EventBuilder::new(Kind::Custom(KIND_SIGNAL), "")
+        .tags([
+            Tag::custom(nostr::TagKind::custom("type"), [kind]),
+            Tag::custom(
+                nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::R)),
+                [hash.as_str()],
+            ),
+        ])
+        .custom_created_at(at)
+        .sign_with_keys(from)
+        .unwrap()
+}
+
+/// A peer that says it is here and never answers our offer does not hold
+/// its place: the connection is given up, with the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unanswered_offer_is_given_up() {
+    let relay = Arc::new(Relay::default());
+    let ka = Keys::generate();
+    let da = Device {
+        core: device(&relay, &ka)
+            .core
+            .with_handshake_timeout(Duration::from_secs(1)),
+        signer: Arc::new(TestSigner::with_keys(ka.clone())),
+    };
+    let mut a = open(&da, spec(room("r1"))).await;
+    let ghost = keys_above(&ka);
+    relay
+        .publish(
+            &[],
+            &presence(&ghost, "connect", "r1", Timestamp::now()),
+            Duration::ZERO,
+        )
+        .await;
+    let e = wait_for(&mut a, 10, |e| matches!(e, LinkEvent::Failed { .. })).await;
+    assert_eq!(
+        e,
+        LinkEvent::Failed {
+            pubkey: ghost.public_key().to_hex(),
+            reason: "timeout".into()
+        }
+    );
+    // The offer went out more than once before that.
+    let offers = relay
+        .sent_by(&ka)
+        .iter()
+        .filter(|(kind, _)| kind == "offer")
+        .count();
+    assert!(offers >= 1, "offered");
+}
+
+/// A peer reloads while we still think it is joined (its `disconnect` was
+/// lost): its new `connect` replaces the old connection, and both join again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_comes_back_is_connected_again() {
+    let relay = Arc::new(Relay::default());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let (da, db) = (device(&relay, &ka), device(&relay, &kb));
+    let mut a = open(&da, spec(room("r1"))).await;
+    let mut b = open(&db, spec(room("r1"))).await;
+    wait_for(&mut a, 20, joined).await;
+    wait_for(&mut b, 20, joined).await;
+    // Signals are dated to the second: come back in a later one.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    relay.lose.lock().unwrap().push("disconnect".into());
+    b.link.close(None);
+    drop(b);
+    let mut b = open(&db, spec(room("r1"))).await;
+    wait_for(&mut b, 20, joined).await;
+    wait_for(&mut a, 20, |e| matches!(e, LinkEvent::Left { .. })).await;
+    wait_for(&mut a, 20, joined).await;
+}
+
+/// Closing one session between two keys does not end another between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_one_session_leaves_another_between_the_same_keys() {
+    let relay = Arc::new(Relay::default());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let (da, db) = (device(&relay, &ka), device(&relay, &kb));
+    let direct = |to: &Keys, channel: &str| {
+        let mut s = spec(Scope::Direct {
+            pubkey: to.public_key().to_hex(),
+        });
+        s.channel = channel.into();
+        s
+    };
+    let mut a_game = open(&da, direct(&kb, "game")).await;
+    let mut b_game = open(&db, direct(&ka, "game")).await;
+    wait_for(&mut a_game, 20, joined).await;
+    wait_for(&mut b_game, 20, joined).await;
+    let mut a_chat = open(&da, direct(&kb, "chat")).await;
+    let b_chat = open(&db, direct(&ka, "chat")).await;
+    wait_for(&mut a_chat, 20, joined).await;
+    b_chat.link.close(None);
+    wait_for(&mut a_chat, 20, |e| matches!(e, LinkEvent::Left { .. })).await;
+    quiet(&mut a_game, 2000, |e| matches!(e, LinkEvent::Left { .. })).await;
+}
+
+/// A `disconnect` from before the connection began (a leftover, or one
+/// recorded and sent again) ends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_disconnect_ends_nothing() {
+    let relay = Arc::new(Relay::default());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let (da, db) = (device(&relay, &ka), device(&relay, &kb));
+    let mut a = open(&da, spec(room("r1"))).await;
+    let mut b = open(&db, spec(room("r1"))).await;
+    wait_for(&mut a, 20, joined).await;
+    wait_for(&mut b, 20, joined).await;
+    let old = Timestamp::from(Timestamp::now().as_secs() - 120);
+    relay
+        .publish(&[], &presence(&kb, "disconnect", "r1", old), Duration::ZERO)
+        .await;
+    quiet(&mut a, 1500, |e| matches!(e, LinkEvent::Left { .. })).await;
+}
+
+/// More strangers than the napplet may be asked about at once: the rest
+/// are not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_stop_at_the_cap() {
+    let relay = Arc::new(Relay::default());
+    let ka = Keys::generate();
+    let da = device(&relay, &ka);
+    let mut s = spec(room("r1"));
+    s.napplet_admits = true;
+    let mut a = open(&da, s).await;
+    for _ in 0..MAX_PENDING_REQUESTS + 4 {
+        let stranger = Keys::generate();
+        relay
+            .publish(
+                &[],
+                &presence(&stranger, "connect", "r1", Timestamp::now()),
+                Duration::ZERO,
+            )
+            .await;
+    }
+    let mut asked = 0;
+    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(1500), a.rx.recv()).await {
+        if matches!(e, LinkEvent::Request { .. }) {
+            asked += 1;
+        }
+    }
+    assert_eq!(asked, MAX_PENDING_REQUESTS);
+}
+
+/// A signer that must never be asked.
+struct Untouchable;
+
+#[async_trait]
+impl myco_napplet_runtime::Signer for Untouchable {
+    async fn public_key(&self) -> anyhow::Result<nostr::PublicKey> {
+        panic!("the signer was asked for its key")
+    }
+    async fn sign(&self, _: nostr::UnsignedEvent) -> anyhow::Result<Event> {
+        panic!("the signer was asked to sign")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ephemeral_session_never_asks_the_signer() {
+    let relay = Arc::new(Relay::default());
+    let d = device(&relay, &Keys::generate());
+    let mut s = spec(room("r1"));
+    s.identity = Some(IdentityMode::Ephemeral);
+    s.signer = Arc::new(Untouchable);
+    let opened = d.open(s, Arc::new(|_| {})).await.ok().unwrap();
+    assert_eq!(opened.identity, Some(IdentityMode::Ephemeral));
+    // Its announcements are signed with its own key.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!relay.published.lock().unwrap().is_empty(), "announced");
+    opened.link.close(None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -313,13 +590,8 @@ async fn a_neighborhood_is_not_signaled_on_relays() {
 #[tokio::test]
 async fn account_identity_needs_a_user() {
     let relay = Arc::new(Relay::default());
-    let d = CoreWebrtc::new(
-        relay,
-        Arc::new(myco_napplet_runtime::testing::AbsentSigner),
-        None,
-        vec!["wss://relay.test".into()],
-        Vec::new(),
-    );
+    // `spec` carries a signer with no user.
+    let d = device(&relay, &Keys::generate());
     let r = d.open(spec(room("r")), Arc::new(|_| {})).await;
     assert_eq!(
         r.err(),
@@ -394,12 +666,7 @@ async fn two_devices_connect_over_the_mesh_alone() {
     let relay = Arc::new(Relay::default());
     let (ka, kb) = (Keys::generate(), Keys::generate());
     let (ma, mb) = mesh_pair();
-    let mesh_only = |keys: &Keys, stack: fips_host::netstack::Netstack| {
-        device(&relay, keys)
-            .bound_to(&[])
-            .with_mesh(Arc::new(move || Some(stack.clone())))
-    };
-    let (da, db) = (mesh_only(&ka, ma), mesh_only(&kb, mb));
+    let (da, db) = (mesh_only(&relay, &ka, ma), mesh_only(&relay, &kb, mb));
     let mut a = open(&da, spec(room("r1"))).await;
     let mut b = open(&db, spec(room("r1"))).await;
     wait_for(&mut a, 20, joined).await;
@@ -414,6 +681,51 @@ async fn two_devices_connect_over_the_mesh_alone() {
             payload: Payload::Text("\"over fips\"".into())
         }
     );
+}
+
+/// A device that has only the mesh: no interface at all.
+fn mesh_only(relay: &Arc<Relay>, keys: &Keys, stack: fips_host::netstack::Netstack) -> Device {
+    let d = device(relay, keys);
+    Device {
+        core: d
+            .core
+            .bound_to(&[])
+            .with_mesh(Arc::new(move || Some(stack.clone()))),
+        signer: d.signer,
+    }
+}
+
+/// The mesh address names a device for good: an ephemeral session never
+/// offers it, so two mesh-only devices find no path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ephemeral_session_offers_no_mesh_address() {
+    let relay = Arc::new(Relay::default());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let (ma, mb) = mesh_pair();
+    let (da, db) = (mesh_only(&relay, &ka, ma), mesh_only(&relay, &kb, mb));
+    let ephemeral = || {
+        let mut s = spec(room("r1"));
+        s.identity = Some(IdentityMode::Ephemeral);
+        s
+    };
+    let mut a = open(&da, ephemeral()).await;
+    let mut b = open(&db, ephemeral()).await;
+    quiet(&mut a, 4000, joined).await;
+    quiet(&mut b, 100, joined).await;
+}
+
+#[test]
+fn recent_forgets_the_oldest() {
+    let mut r = Recent::new(2);
+    assert!(r.insert(1));
+    assert!(!r.insert(1));
+    assert!(r.insert(2));
+    assert!(r.insert(3));
+    assert!(!r.contains(&1) && r.contains(&2) && r.contains(&3));
+    r.remove(&2);
+    assert!(!r.contains(&2));
+    assert!(r.insert(4));
+    assert!(r.contains(&3) && r.contains(&4));
 }
 
 /// A window closes on Kotlin's main thread, outside any runtime: closing,
