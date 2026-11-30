@@ -836,10 +836,6 @@ impl NappletHost {
         }
     }
 
-    /// Carry one frame from a window's shell, and return what to send back.
-    ///
-    /// An unparseable frame yields nothing: the shell is trusted to tag frames,
-    /// but what it relays came from the napplet and may be anything at all.
     /// Answer a napplet's `webrtc.send` / `webrtc.sendBytes` on the calling
     /// thread, or `None` when this frame is not one or answering it would
     /// wait: the session is busy, or the call did not finish at once. The
@@ -872,6 +868,10 @@ impl NappletHost {
         Some(vec![ToShell::to_napplet(reply)])
     }
 
+    /// Carry one frame from a window's shell, and return what to send back.
+    ///
+    /// An unparseable frame yields nothing: the shell is trusted to tag frames,
+    /// but what it relays came from the napplet and may be anything at all.
     pub async fn frame(&self, session_id: &str, frame_json: &str) -> Vec<ToShell> {
         let Ok(frame) = serde_json::from_str::<ToRuntime>(frame_json) else {
             return Vec::new();
