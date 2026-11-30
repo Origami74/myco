@@ -799,6 +799,55 @@ async fn a_dial_claims_only_its_own_flow() {
     assert!(!a.claims(&no_route_for(&elsewhere)));
 }
 
+// --- ping ---
+
+/// A ping to a stack that answers comes back, and leaves no socket behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ping_comes_back() {
+    let (a, _b) = pair(lossless);
+    let rtt = a.ping(B, WAIT).await.unwrap();
+    assert!(rtt < WAIT);
+    assert_eq!(a.socket_count(), 0);
+}
+
+/// A stack told not to answer pings does not: the ping times out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stack_can_keep_quiet() {
+    let (a, _b) = pair_with(
+        config(A),
+        Config {
+            answer_pings: false,
+            ..config(B)
+        },
+        lossless,
+    );
+    let err = a.ping(B, Duration::from_millis(300)).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(a.socket_count(), 0);
+}
+
+/// The node's "destination unreachable" for a ping ends it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_route_ends_a_ping() {
+    let (a, mut out) = stack(A);
+    let ping = tokio::spawn({
+        let a = a.clone();
+        async move { a.ping(B, WAIT).await }
+    });
+    let request = out.recv().await.unwrap();
+    let icmp = no_route_for(&request);
+    assert!(a.claims(&icmp));
+    a.offer(icmp).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(1), ping)
+        .await
+        .expect("the ping should end at once")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::HostUnreachable);
+    // Nobody is pinging now, so the same answer is not the stack's.
+    assert!(!a.claims(&no_route_for(&request)));
+}
+
 static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// An open connection whose peer goes silent is reset, and its socket freed.

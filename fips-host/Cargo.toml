@@ -13,6 +13,8 @@ smoltcp = { workspace = true, features = [
     "proto-ipv6",
     "socket-tcp",
     "socket-tcp-cubic",
+    "socket-icmp",
+    "auto-icmp-echo-reply",
     "async",
 ] }
 tokio = { workspace = true }

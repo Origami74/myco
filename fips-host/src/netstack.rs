@@ -45,9 +45,12 @@
 //!
 //! TCP over IPv6, plus plain UDP datagrams ([`Netstack::bind_udp`], for
 //! WebRTC's ICE on the mesh) — what FIPS's IPv6 shim carries that an app's
-//! own services use. Of ICMPv6 it reads only "destination unreachable"
-//! for its own dials, which ends the dial once [`Config::no_route_limit`] of
-//! them have come back ([`io::ErrorKind::HostUnreachable`]). No path-MTU discovery: the stack sends
+//! own services use. Of ICMPv6, [`Netstack::ping`] sends echo requests, and
+//! the stack answers those sent to it unless [`Config::answer_pings`] is off.
+//! Beyond that it reads only "destination unreachable" about its own pings,
+//! which ends the ping at once, and about its own dials, which ends the dial
+//! once [`Config::no_route_limit`] of them have come back (both
+//! [`io::ErrorKind::HostUnreachable`]). No path-MTU discovery: the stack sends
 //! at most [`IPV6_MIN_MTU`]-byte packets, which FIPS carries over any path
 //! (fragmenting where a path is narrower). A UDP datagram must fit one such
 //! packet ([`UDP_MAX_PAYLOAD`]): the stack neither fragments nor reassembles.
@@ -67,10 +70,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp;
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::{icmp, tcp};
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
+use smoltcp::wire::{HardwareAddress, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpEndpoint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
@@ -133,6 +136,9 @@ pub struct Config {
     /// How long an open connection's peer may go without a sound — keep-alive
     /// answers included — before the connection is reset.
     pub dead_peer_timeout: Duration,
+    /// Whether the stack answers ICMPv6 echo requests to its address, so a
+    /// peer's [`Netstack::ping`] reaches it.
+    pub answer_pings: bool,
 }
 
 impl Config {
@@ -153,6 +159,7 @@ impl Config {
             no_route_limit: 3,
             keep_alive: Duration::from_secs(30),
             dead_peer_timeout: Duration::from_secs(120),
+            answer_pings: true,
         }
     }
 }
@@ -183,6 +190,9 @@ struct Shared {
     /// Each dial's local port and the peer it went to, read the same way.
     /// [`State`] holds the same map, to keep it as its dials come and go.
     dials: Dials,
+    /// The identifiers of pings waiting for their reply, read the same way.
+    pings: RwLock<HashSet<u16>>,
+    answer_pings: bool,
     state: Mutex<State>,
     /// Wakes the driver: a packet arrived, or a socket has something to send.
     wake: Notify,
@@ -217,6 +227,9 @@ struct State {
     unreachable: HashSet<SocketHandle>,
     /// "Destination unreachable" answers each dial has had so far.
     no_route: HashMap<SocketHandle, u32>,
+    /// Pings waiting for their reply, by identifier.
+    pings: HashMap<u16, Ping>,
+    next_ident: u16,
     limits: Limits,
     shut: bool,
 }
@@ -224,6 +237,7 @@ struct State {
 /// The parts of [`Config`] the stack consults as it runs.
 #[derive(Clone, Copy)]
 struct Limits {
+    mtu: usize,
     buffer: usize,
     max_sockets: usize,
     dial_reserve: usize,
@@ -271,6 +285,59 @@ fn unreachable_dial(packet: &[u8], ours: &Ipv6Addr) -> Option<(u16, Ipv6Addr)> {
     Some((port, Ipv6Addr::from(dst)))
 }
 
+/// ICMPv6 header (8 bytes) before the packet an error message quotes.
+const ICMP_QUOTE: usize = 40 + 8;
+
+/// For an ICMPv6 "destination unreachable" about one of `ours` echo
+/// requests: that ping's identifier.
+fn unreachable_ping(packet: &[u8], ours: &Ipv6Addr) -> Option<u16> {
+    if packet.len() < ICMP_QUOTE + 48 || packet[6] != 58 || packet[40] != 1 {
+        return None;
+    }
+    let inner = &packet[ICMP_QUOTE..];
+    if inner[0] >> 4 != 6 || inner[6] != 58 || inner[8..24] != ours.octets() || inner[40] != 128 {
+        return None;
+    }
+    Some(u16::from_be_bytes([inner[44], inner[45]]))
+}
+
+/// For an ICMPv6 echo request (128) or reply (129): its type and identifier.
+fn echo(packet: &[u8]) -> Option<(u8, u16)> {
+    if packet.len() < 48 || packet[6] != 58 || !matches!(packet[40], 128 | 129) {
+        return None;
+    }
+    Some((packet[40], u16::from_be_bytes([packet[44], packet[45]])))
+}
+
+/// A ping waiting for its reply.
+#[derive(Default)]
+struct Ping {
+    /// The node answered that it has no route to the peer.
+    unreachable: bool,
+    waker: Option<Waker>,
+}
+
+/// Frees a ping's socket and identifier, however its future ends.
+struct PingGuard {
+    shared: Arc<Shared>,
+    handle: SocketHandle,
+    ident: u16,
+}
+
+impl Drop for PingGuard {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.sockets.remove(self.handle);
+        state.count -= 1;
+        state.pings.remove(&self.ident);
+        self.shared
+            .pings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.ident);
+    }
+}
+
 #[derive(Default)]
 struct Listening {
     /// Sockets listening on the port, or mid-handshake.
@@ -302,6 +369,14 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether a ping with identifier `ident` is waiting for its reply.
+    fn pinging(&self, ident: u16) -> bool {
+        self.pings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&ident)
+    }
+
     /// Whether a dial from local `port` went to `remote`.
     fn dialled(&self, port: u16, remote: Ipv6Addr) -> bool {
         self.dials
@@ -321,6 +396,7 @@ impl Netstack {
             mtu: config.mtu,
         };
         let limits = Limits {
+            mtu: config.mtu,
             buffer: config.buffer,
             max_sockets: config.max_sockets,
             dial_reserve: config.dial_reserve.min(config.max_sockets),
@@ -348,6 +424,8 @@ impl Netstack {
             ephemeral: config.ephemeral.clone(),
             listening: RwLock::new(HashSet::new()),
             dials: dials.clone(),
+            pings: RwLock::new(HashSet::new()),
+            answer_pings: config.answer_pings,
             state: Mutex::new(State {
                 iface,
                 device,
@@ -361,6 +439,8 @@ impl Netstack {
                 closing: Vec::new(),
                 unreachable: HashSet::new(),
                 no_route: HashMap::new(),
+                pings: HashMap::new(),
+                next_ident: seed(&config.addr) as u16,
                 limits,
                 shut: false,
             }),
@@ -400,6 +480,15 @@ impl Netstack {
         }
         if let Some((port, remote)) = unreachable_dial(packet, &self.shared.addr) {
             return self.shared.dialled(port, remote);
+        }
+        if let Some(ident) = unreachable_ping(packet, &self.shared.addr) {
+            return self.shared.pinging(ident);
+        }
+        if let Some((kind, ident)) = echo(packet) {
+            return match kind {
+                128 => self.shared.answer_pings,
+                _ => self.shared.pinging(ident),
+            };
         }
         // 40-byte fixed header, then (with no extension headers) UDP's ports.
         if packet[6] == 17 {
@@ -441,6 +530,15 @@ impl Netstack {
                 state.no_route(port, remote);
                 drop(state);
                 self.shared.wake.notify_one();
+                return Ok(());
+            }
+            if let Some(ident) = unreachable_ping(&packet, &self.shared.addr) {
+                if let Some(ping) = state.pings.get_mut(&ident) {
+                    ping.unreachable = true;
+                    if let Some(waker) = ping.waker.take() {
+                        waker.wake();
+                    }
+                }
                 return Ok(());
             }
             if let Some(src) = tcp_syn_from(&packet) {
@@ -584,6 +682,112 @@ impl Netstack {
         }
     }
 
+    /// Send `remote` an ICMPv6 echo request and wait up to `timeout` for the
+    /// reply: the round trip. Fails when the mesh has no route to it
+    /// ([`io::ErrorKind::HostUnreachable`]) or nothing answers in time
+    /// ([`io::ErrorKind::TimedOut`]) — which includes a peer that does not
+    /// answer pings.
+    pub async fn ping(&self, remote: Ipv6Addr, timeout: Duration) -> io::Result<Duration> {
+        let ours = self.shared.addr;
+        let ping = {
+            let mut state = self.shared.lock();
+            if state.shut {
+                return Err(stopped());
+            }
+            let mut pings = self.shared.pings.write().unwrap_or_else(|e| e.into_inner());
+            let ident = (0..=u16::MAX)
+                .map(|_| {
+                    let ident = state.next_ident;
+                    state.next_ident = ident.wrapping_add(1);
+                    ident
+                })
+                .find(|ident| !pings.contains(ident))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "too many pings at once")
+                })?;
+            let cap = state.limits.max_sockets;
+            let handle = state.new_icmp_socket(cap, ident).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::OutOfMemory, "too many open sockets")
+            })?;
+            pings.insert(ident);
+            state.pings.insert(ident, Ping::default());
+            PingGuard {
+                shared: self.shared.clone(),
+                handle,
+                ident,
+            }
+        };
+        let (handle, ident) = (ping.handle, ping.ident);
+        // An identifier and sequence number are all a reply has to match.
+        let request = Icmpv6Repr::EchoRequest {
+            ident,
+            seq_no: 0,
+            data: &[],
+        };
+        {
+            let mut state = self.shared.lock();
+            let socket = state.sockets.get_mut::<icmp::Socket>(handle);
+            match socket.send(request.buffer_len(), IpAddress::Ipv6(remote)) {
+                Ok(buf) => request.emit(
+                    &ours,
+                    &remote,
+                    &mut Icmpv6Packet::new_unchecked(buf),
+                    &ChecksumCapabilities::default(),
+                ),
+                Err(e) => {
+                    drop(state);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{remote}: {e}"),
+                    ));
+                }
+            }
+        }
+        self.shared.wake.notify_one();
+        let sent = std::time::Instant::now();
+        let replied = poll_fn(|cx| {
+            let mut state = self.shared.lock();
+            if state.shut {
+                return Poll::Ready(Err(stopped()));
+            }
+            if state.pings.get(&ident).is_some_and(|p| p.unreachable) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::HostUnreachable,
+                    format!("{remote}: no route to host"),
+                )));
+            }
+            let socket = state.sockets.get_mut::<icmp::Socket>(handle);
+            while let Ok((data, from)) = socket.recv() {
+                if from != IpAddress::Ipv6(remote) {
+                    continue;
+                }
+                let Ok(packet) = Icmpv6Packet::new_checked(data) else {
+                    continue;
+                };
+                let reply =
+                    Icmpv6Repr::parse(&remote, &ours, &packet, &ChecksumCapabilities::default());
+                if matches!(reply, Ok(Icmpv6Repr::EchoReply { ident: i, seq_no: 0, .. }) if i == ident)
+                {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            socket.register_recv_waker(cx.waker());
+            if let Some(ping) = state.pings.get_mut(&ident) {
+                ping.waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        });
+        let result = match tokio::time::timeout(timeout, replied).await {
+            Ok(result) => result.map(|()| sent.elapsed()),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{remote} did not answer"),
+            )),
+        };
+        drop(ping);
+        result
+    }
+
     /// Sockets the stack holds right now, of every kind.
     #[doc(hidden)]
     pub fn socket_count(&self) -> usize {
@@ -627,6 +831,24 @@ impl State {
         // Request/response traffic (HTTP, WebSocket frames) waits on every
         // small write; Nagle would hold each for an ACK.
         socket.set_nagle_enabled(false);
+        self.count += 1;
+        Some(self.sockets.add(socket))
+    }
+
+    /// A fresh ICMP socket for the ping with identifier `ident`, if fewer than
+    /// `cap` sockets are held.
+    fn new_icmp_socket(&mut self, cap: usize, ident: u16) -> Option<SocketHandle> {
+        if self.count >= cap {
+            return None;
+        }
+        let buffer = || {
+            icmp::PacketBuffer::new(
+                vec![icmp::PacketMetadata::EMPTY; 4],
+                vec![0; 2 * self.limits.mtu],
+            )
+        };
+        let mut socket = icmp::Socket::new(buffer(), buffer());
+        socket.bind(icmp::Endpoint::Ident(ident)).ok()?;
         self.count += 1;
         Some(self.sockets.add(socket))
     }
@@ -863,9 +1085,17 @@ async fn drive(shared: Arc<Shared>) {
     }
     // Stopped: wake everything still waiting so it sees the end.
     let mut state = shared.lock();
-    let handles: Vec<SocketHandle> = state.sockets.iter().map(|(h, _)| h).collect();
-    for handle in handles {
-        state.sockets.get_mut::<tcp::Socket>(handle).abort();
+    for (_, socket) in state.sockets.iter_mut() {
+        match socket {
+            smoltcp::socket::Socket::Tcp(t) => t.abort(),
+            // Woken below, through its ping.
+            smoltcp::socket::Socket::Icmp(_) => {}
+        }
+    }
+    for ping in state.pings.values_mut() {
+        if let Some(waker) = ping.waker.take() {
+            waker.wake();
+        }
     }
     for listening in state.listeners.values_mut() {
         if let Some(waker) = listening.waker.take() {
