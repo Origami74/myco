@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Repeated reads of the newest protected cache entry no longer mark its
   unchanged index for a full snapshot rewrite. Other reads still update cache
   eviction order normally.
+### Performance
+
+- Custom Blossom size preflights use HEAD metadata instead of downloading and
+  hashing the full blob. Servers without usable HEAD metadata retain verified
+  GET fallback; subsequent content reads still verify the requested hash.
 
 ### Added
 
