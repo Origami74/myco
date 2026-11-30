@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Neighborhood live feeds and link relay sessions receive only their own
   neighborhood's events, avoiding unrelated wakeups and event clones. Quiet
   neighborhoods no longer lose pending live events to another scope's traffic.
+### Changed
+
+- Search all eligible local neighborhood scopes before fetching app, site, or
+  release blobs from linked peers. A local hit avoids an unnecessary transfer
+  and the incidental scoped write in an earlier neighborhood.
 
 ### Added
 

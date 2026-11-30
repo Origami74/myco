@@ -1,0 +1,28 @@
+[package]
+name = "extension-source-routing-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+nostr = { version = "0.44", default-features = false, features = ["std", "nip44", "nip59"] }
+nsite-deck = { path = "../../../nsite-deck" }
+myco-napplet-runtime = { path = "../../../myco-napplet-runtime" }
+sha2 = "0.10"
+hex = "0.4"
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
