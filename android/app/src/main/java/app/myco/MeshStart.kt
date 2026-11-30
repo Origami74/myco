@@ -13,6 +13,7 @@ import app.myco.ble.BleService
 import app.myco.core.MycoCore
 import app.myco.core.NativeActions
 import app.myco.onboarding.SystemAsk
+import app.myco.usb.UsbAccessoryActivity
 import app.myco.usb.UsbHostWatcher
 
 /**
@@ -79,7 +80,7 @@ object MeshStart {
             .putBoolean(MainActivity.PREF_MESH, true).apply()
         ensure(app, introDone = true)
         // The stopped node closed its USB link; the cable is still in.
-        app.myco.usb.UsbAccessoryActivity.reattachAttached(app)
+        UsbAccessoryActivity.reattachAttached(app)
     }
 }
 
