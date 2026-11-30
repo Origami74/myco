@@ -507,6 +507,8 @@ async fn offered_but_refused_without_the_grant() {
 struct Scripted {
     events: Mutex<Option<LinkEvents>>,
     admitted: Arc<Mutex<Vec<(String, bool)>>>,
+    /// The key of the signer each `open` was handed.
+    signers: Mutex<Vec<Option<nostr::PublicKey>>>,
 }
 
 struct ScriptedLink(Arc<Mutex<Vec<(String, bool)>>>);
@@ -524,6 +526,8 @@ impl WebrtcLink for ScriptedLink {
 #[async_trait]
 impl WebrtcTransport for Scripted {
     async fn open(&self, spec: OpenSpec, events: LinkEvents) -> Result<Opened, &'static str> {
+        let key = spec.signer.public_key().await.ok();
+        self.signers.lock().unwrap().push(key);
         *self.events.lock().unwrap() = Some(events);
         Ok(Opened {
             link: Box::new(ScriptedLink(self.admitted.clone())),
@@ -657,4 +661,123 @@ async fn a_transport_closing_the_session_says_why_and_ends_it() {
     // Nothing after the end.
     t.emit(joined(CAROL));
     assert_eq!(events_of(&p, "peer").len(), 1);
+}
+
+fn request(pubkey: &str) -> LinkEvent {
+    LinkEvent::Request {
+        pubkey: pubkey.into(),
+        identity: None,
+    }
+}
+
+fn admitting() -> Value {
+    json!({ "scope": { "type": "room", "room": "r" }, "admission": "napplet" })
+}
+
+#[tokio::test]
+async fn under_admission_only_a_peer_the_napplet_let_in_joins() {
+    let (t, ctx, mut s, p, id) = scripted(admitting()).await;
+    // Never asked about: turned away, unseen, whatever the transport says.
+    t.emit(joined(BOB));
+    assert!(events_of(&p, "peer").is_empty());
+    assert_eq!(*t.admitted.lock().unwrap(), vec![(BOB.to_string(), false)]);
+
+    t.emit(request(BOB));
+    let r = call(&ctx, &mut s, &p, admit(&id, BOB, true)).await;
+    assert!(r.get("error").is_none(), "{r}");
+    t.emit(joined(BOB));
+    assert_eq!(events_of(&p, "peer")[0]["state"], "joined");
+
+    // An admission lasts while the peer is joined: back again, it asks again.
+    t.emit(LinkEvent::Left { pubkey: BOB.into() });
+    t.emit(joined(BOB));
+    let states: Vec<_> = events_of(&p, "peer")
+        .iter()
+        .map(|e| e["state"].clone())
+        .collect();
+    assert_eq!(states, vec![json!("joined"), json!("left")]);
+}
+
+#[tokio::test]
+async fn the_napplet_can_remove_a_joined_peer() {
+    let (t, ctx, mut s, p, id) = scripted(room("r")).await;
+    t.emit(joined(BOB));
+    let r = call(&ctx, &mut s, &p, admit(&id, BOB, false)).await;
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(*t.admitted.lock().unwrap(), vec![(BOB.to_string(), false)]);
+    // Not a peer, not asked about: nothing to answer.
+    let r = call(&ctx, &mut s, &p, admit(&id, CAROL, false)).await;
+    assert_eq!(r["error"], PEER_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn requests_stop_at_the_cap() {
+    let (t, _ctx, _s, p, _id) = scripted(admitting()).await;
+    for i in 0..MAX_PENDING_REQUESTS + 5 {
+        t.emit(request(&format!("{i:064x}")));
+    }
+    assert_eq!(events_of(&p, "request").len(), MAX_PENDING_REQUESTS);
+}
+
+#[tokio::test]
+async fn the_transport_signs_with_the_napplets_presented_identity() {
+    let t = Arc::new(Scripted::default());
+    let (mut ctx, signer) = test_context();
+    ctx.webrtc = Arc::new(Webrtc::new(t.clone()));
+    let (mut s, p) = window();
+    open_ok(&ctx, &mut s, &p, room("r")).await;
+    assert_eq!(*t.signers.lock().unwrap(), vec![Some(signer.public_key())]);
+}
+
+#[tokio::test]
+async fn a_send_from_the_main_thread_never_waits() {
+    let (t, ctx, s, _p, id) = scripted(room("r")).await;
+    t.emit(joined(BOB));
+    let reply = send_now(&ctx, &s, &send(&id, json!(1))).expect("answered at once");
+    assert!(reply.field("error").is_none());
+    // A lock held elsewhere: not waited for.
+    {
+        let _held = ctx.webrtc.windows.lock().unwrap();
+        assert!(send_now(&ctx, &s, &send(&id, json!(2))).is_none());
+    }
+    // Only sends.
+    assert!(send_now(&ctx, &s, &admit(&id, BOB, false)).is_none());
+    // Errors are answered here too.
+    let reply = send_now(&ctx, &s, &send("webrtc-none", json!(3))).unwrap();
+    assert_eq!(
+        reply.field("error").and_then(Value::as_str),
+        Some(SESSION_NOT_FOUND)
+    );
+}
+
+#[tokio::test]
+async fn a_send_from_the_main_thread_still_needs_the_grant() {
+    let (t, ctx, _s, _p, id) = scripted(room("r")).await;
+    t.emit(joined(BOB));
+    let implemented = IMPLEMENTED_DOMAINS.iter().copied().chain(["webrtc"]);
+    let mut bare = Session::with_implemented(
+        NappletIdentity::new("duo", "hash"),
+        std::iter::empty::<&str>(),
+        implemented,
+    );
+    bare.on_ready();
+    assert!(send_now(&ctx, &bare, &send(&id, json!(1))).is_none());
+}
+
+#[tokio::test]
+async fn taking_back_neighbor_ends_only_neighborhood_sessions() {
+    let (ca, _) = two();
+    let (mut sa, pa) = window_with(&["neighbor"]);
+    open_ok(&ca, &mut sa, &pa, room("r1")).await;
+    open_ok(
+        &ca,
+        &mut sa,
+        &pa,
+        json!({ "scope": { "type": "room", "room": "r2" }, "signaling": { "neighborhood": "neighborhood://h1" } }),
+    )
+    .await;
+    assert_eq!(ca.webrtc.open_sessions(), 2);
+    ca.webrtc
+        .end_neighborhood_sessions(sa.work().session().id().unwrap());
+    assert_eq!(ca.webrtc.open_sessions(), 1);
 }

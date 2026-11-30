@@ -7,7 +7,7 @@ import vm from 'node:vm';
 
 const supplement = readFileSync(new URL('../../assets/myco-prelude.js', import.meta.url), 'utf8');
 
-function harness(domains = ['shell', 'webrtc']) {
+function harness(domains = ['shell', 'webrtc'], timers = null) {
   const posted = [];
   const listeners = [];
   const parent = { postMessage: (m) => posted.push(structuredClone(m)) };
@@ -20,7 +20,9 @@ function harness(domains = ['shell', 'webrtc']) {
     window, crypto, TextDecoder, Uint8Array, Promise, Set, Map, Object, Error,
     JSON, clearTimeout, decodeURIComponent, Array, navigator: {},
     console: { error: (...a) => errors.push(a) },
-    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t.unref(); return t; },
+    setTimeout: timers
+      ? (fn, ms) => { timers.push({ fn, ms }); return timers.length; }
+      : (fn, ms) => { const t = setTimeout(fn, ms); t.unref(); return t; },
     Navigator: function () {},
   });
   context.Navigator.prototype = {};
@@ -121,6 +123,38 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
   h.deliver({ type: 'webrtc.event' });
   assert.deepEqual(seen, [['one', 'request'], ['two', 'request'], ['two', 'peer']]);
   assert.equal(h.errors.length, 2);
+}
+
+// An open the napplet gave up on is closed when its answer comes late: the
+// napplet never learned the session, so it must not hold a slot or peers.
+{
+  const timers = [];
+  const h = harness(['shell', 'webrtc'], timers);
+  const opened = h.napplet.webrtc.open({ scope: { type: 'room', room: 'late' } });
+  const call = h.last('webrtc.open');
+  const timeout = timers.find((t) => t.ms === 300000);
+  assert.ok(timeout, 'open waits the signing timeout');
+  timeout.fn();
+  await assert.rejects(opened, /timed out/);
+  assert.equal(h.last('webrtc.close'), undefined);
+  h.deliver({ type: 'webrtc.open.result', id: call.id, session: { id: 'webrtc-9', state: 'connecting' } });
+  const close = h.last('webrtc.close');
+  assert.equal(close.sessionId, 'webrtc-9');
+  // Once only: a repeat of the late answer closes nothing more.
+  h.deliver({ type: 'webrtc.open.result', id: call.id, session: { id: 'webrtc-9', state: 'connecting' } });
+  assert.equal(h.posted.filter((m) => m.type === 'webrtc.close').length, 1);
+}
+
+// A late refusal closes nothing.
+{
+  const timers = [];
+  const h = harness(['shell', 'webrtc'], timers);
+  const opened = h.napplet.webrtc.open({ scope: { type: 'room', room: 'late' } });
+  const call = h.last('webrtc.open');
+  timers.find((t) => t.ms === 300000).fn();
+  await assert.rejects(opened, /timed out/);
+  h.deliver({ type: 'webrtc.open.result', id: call.id, error: 'policy denied' });
+  assert.equal(h.last('webrtc.close'), undefined);
 }
 
 console.log('webrtc binding: ok');

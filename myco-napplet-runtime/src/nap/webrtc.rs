@@ -21,10 +21,17 @@
 //!   the push, not the call's reply.
 //! - **Peers are checked twice.** The transport authenticates peers; this
 //!   module still drops anything from a key that is not a joined peer of the
-//!   session, and any peer the scope did not allow.
+//!   session, any peer the scope did not allow, and, under admission, any
+//!   peer the napplet did not admit.
 //! - **Admission (#149).** With `admission: "napplet"`, a peer arrives as a
 //!   `request` event and joins only once the napplet calls `admit`. The
 //!   transport must send it nothing — no offer, no candidates — before then.
+//!   An admission lasts while the peer is joined: one that leaves asks again.
+//!   `admit(pubkey, false)` on a joined peer removes it.
+//! - **Whose key.** Signaling is signed with the identity the user presents
+//!   to this napplet ([`NapContext::signer`]), or a fresh key per session
+//!   when the napplet asks for `ephemeral`. Never the account behind the
+//!   user's back.
 //! - **One window, one set of sessions.** Sessions belong to the window that
 //!   opened them and end when it closes.
 
@@ -38,7 +45,7 @@ use serde_json::{json, Map, Value};
 
 use crate::dispatch::{NapContext, Outcome};
 use crate::nap::neighbor::address;
-use crate::seams::{Envelope, RelayLane};
+use crate::seams::{Envelope, RelayLane, Signer};
 use crate::session::{NappletIdentity, Session};
 
 pub mod loopback;
@@ -53,6 +60,9 @@ pub const MAX_PEERS: usize = 8;
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Keys a room scope's `peers` may name.
 const MAX_SCOPE_PEERS: usize = 64;
+/// Peers waiting for the napplet's answer, per session. More are not asked
+/// about: a flood of fresh keys must not become a flood of prompts.
+pub const MAX_PENDING_REQUESTS: usize = 16;
 /// Signaling relays a napplet may name.
 const MAX_SIGNALING_RELAYS: usize = 8;
 /// Longest `room`. #149 asks for at least 64 hex characters (derived rooms).
@@ -151,10 +161,14 @@ impl Signaling {
 }
 
 /// A checked `webrtc.open` request, as the transport receives it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenSpec {
     /// The napplet asking, for policy and for resolving its addresses.
     pub napplet: NappletIdentity,
+    /// The identity the user presents to this napplet: what `identity:
+    /// "account"` (or no `identity`) signs with. Never the account signer
+    /// unless that is the user's choice for this napplet.
+    pub signer: Arc<dyn Signer>,
     /// The window it asked from ([`crate::seams::WorkScope::id`]).
     pub window: u64,
     pub scope: Scope,
@@ -168,6 +182,23 @@ pub struct OpenSpec {
     /// The napplet admits each peer (#149) before anything reaches it.
     pub napplet_admits: bool,
     pub signaling: Signaling,
+}
+
+impl std::fmt::Debug for OpenSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenSpec")
+            .field("napplet", &self.napplet)
+            .field("window", &self.window)
+            .field("scope", &self.scope)
+            .field("channel", &self.channel)
+            .field("protocol", &self.protocol)
+            .field("ordered", &self.ordered)
+            .field("max_retransmits", &self.max_retransmits)
+            .field("identity", &self.identity)
+            .field("napplet_admits", &self.napplet_admits)
+            .field("signaling", &self.signaling)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a transport established for an [`OpenSpec`].
@@ -228,6 +259,11 @@ pub type LinkEvents = Arc<dyn Fn(LinkEvent) + Send + Sync>;
 pub trait WebrtcLink: Send + Sync {
     /// Send to every joined peer. `peer unavailable` with none.
     fn send(&self, payload: Payload) -> Result<(), &'static str>;
+    /// [`send`](Self::send) without waiting on any lock: `None` when it
+    /// would have to. For callers on a thread that must not block.
+    fn try_send(&self, payload: Payload) -> Option<Result<(), &'static str>> {
+        Some(self.send(payload))
+    }
     /// Answer a peer's `request`.
     fn admit(&self, pubkey: &str, accept: bool);
     /// End the session: tell the peers, drop the connections.
@@ -304,15 +340,6 @@ impl Webrtc {
         Some(window)
     }
 
-    fn existing_window(&self, session: &Session) -> Option<Arc<Window>> {
-        let id = session.work().session().id()?;
-        self.windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id)
-            .cloned()
-    }
-
     /// Close every session of `window` now, telling each peer. A host calls
     /// this when it closes the window.
     pub fn end_window(&self, window: u64) {
@@ -331,6 +358,35 @@ impl Webrtc {
             for (_, live) in sessions {
                 live.shut(None);
             }
+        }
+    }
+
+    /// Close the sessions of `window` that signal in a neighborhood: the
+    /// `neighbor` grant they rest on was taken back.
+    pub fn end_neighborhood_sessions(&self, window: u64) {
+        let Some(window) = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&window)
+            .cloned()
+        else {
+            return;
+        };
+        let gone: Vec<_> = {
+            let mut sessions = window
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, live)| live.in_neighborhood)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| sessions.remove(id)).collect()
+        };
+        for live in gone {
+            live.shut(None);
         }
     }
 
@@ -361,6 +417,10 @@ struct Window {
 struct Live {
     id: String,
     scope: Scope,
+    /// `admission: "napplet"`: only peers it admitted may join.
+    napplet_admits: bool,
+    /// Signals in a neighborhood (under the `neighbor` grant).
+    in_neighborhood: bool,
     push: Push,
     window: Weak<Window>,
     state: Mutex<LiveState>,
@@ -379,6 +439,8 @@ struct LiveState {
     peers: HashMap<String, Option<Instant>>,
     /// Peers waiting for the napplet to admit them.
     requests: HashSet<String>,
+    /// Peers the napplet admitted, until they leave.
+    admitted: HashSet<String>,
 }
 
 impl Live {
@@ -445,7 +507,14 @@ impl Live {
         let sid = self.id.as_str();
         match event {
             LinkEvent::Request { pubkey, identity } => {
-                if !self.scope.allows(&pubkey) || state.peers.contains_key(&pubkey) {
+                if !self.scope.allows(&pubkey)
+                    || state.peers.contains_key(&pubkey)
+                    || state.admitted.contains(&pubkey)
+                {
+                    return;
+                }
+                if state.requests.len() >= MAX_PENDING_REQUESTS {
+                    // Not asked about; the transport stops at its own cap.
                     return;
                 }
                 if !state.requests.insert(pubkey.clone()) {
@@ -462,7 +531,8 @@ impl Live {
                     return;
                 }
                 state.requests.remove(&pubkey);
-                if !self.scope.allows(&pubkey) || state.peers.len() >= MAX_PEERS {
+                let unadmitted = self.napplet_admits && !state.admitted.contains(&pubkey);
+                if unadmitted || !self.scope.allows(&pubkey) || state.peers.len() >= MAX_PEERS {
                     // Not one this session may have: turned away, unseen.
                     if let Some(link) = state.link.clone() {
                         drop(state);
@@ -487,6 +557,7 @@ impl Live {
                 }
             }
             LinkEvent::Left { pubkey } => {
+                state.admitted.remove(&pubkey);
                 if state.peers.remove(&pubkey).is_some() {
                     self.emit(
                         &mut state,
@@ -499,6 +570,7 @@ impl Live {
                     return;
                 }
                 state.requests.remove(&pubkey);
+                state.admitted.remove(&pubkey);
                 state.peers.remove(&pubkey);
                 self.emit(
                     &mut state,
@@ -570,6 +642,7 @@ impl Live {
                 state.link = None;
                 state.peers.clear();
                 state.requests.clear();
+                state.admitted.clear();
                 self.emit(
                     &mut state,
                     json!({ "type": "state", "sessionId": sid, "state": "closed" }),
@@ -710,7 +783,12 @@ fn signaling_of(value: Option<&Value>, session: &Session) -> Result<Signaling, &
     })
 }
 
-fn spec_of(session: &Session, window: u64, request: &Value) -> Result<OpenSpec, &'static str> {
+fn spec_of(
+    ctx: &NapContext,
+    session: &Session,
+    window: u64,
+    request: &Value,
+) -> Result<OpenSpec, &'static str> {
     let request = request.as_object().ok_or(INVALID_REQUEST)?;
     let scope = scope_of(request.get("scope"))?;
     let channel = label(request.get("channel"))?.unwrap_or_else(|| "default".to_string());
@@ -742,6 +820,7 @@ fn spec_of(session: &Session, window: u64, request: &Value) -> Result<OpenSpec, 
     };
     Ok(OpenSpec {
         napplet: session.identity().clone(),
+        signer: ctx.signer.clone(),
         window,
         scope,
         channel,
@@ -762,6 +841,7 @@ async fn open(ctx: &NapContext, session: &Session, message: &Envelope) -> Outcom
         return refuse(UNSUPPORTED);
     };
     let spec = match spec_of(
+        ctx,
         session,
         window.id,
         message.field("request").unwrap_or(&Value::Null),
@@ -773,6 +853,8 @@ async fn open(ctx: &NapContext, session: &Session, message: &Envelope) -> Outcom
     let live = Arc::new(Live {
         id: id.clone(),
         scope: spec.scope.clone(),
+        napplet_admits: spec.napplet_admits,
+        in_neighborhood: spec.signaling.neighborhood.is_some(),
         push: window.push.clone(),
         window: Arc::downgrade(&window),
         state: Mutex::new(LiveState::default()),
@@ -866,47 +948,119 @@ fn new_session_id() -> String {
     )
 }
 
+/// How a call takes this module's locks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// Waits for them, as every call off the window's main thread does.
+    Block,
+    /// Only tries them: the caller must never block.
+    Never,
+}
+
+/// `mutex`, locked, or `None` when `wait` is [`Wait::Never`] and it is held.
+fn lock<T>(mutex: &Mutex<T>, wait: Wait) -> Option<std::sync::MutexGuard<'_, T>> {
+    match wait {
+        Wait::Block => Some(
+            mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+        Wait::Never => match mutex.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        },
+    }
+}
+
+/// Why a call could not finish.
+enum Busy {
+    /// A lock was held and the caller would not wait.
+    Wait,
+    /// The spec's error.
+    Error(&'static str),
+}
+
+impl From<&'static str> for Busy {
+    fn from(e: &'static str) -> Self {
+        Busy::Error(e)
+    }
+}
+
 /// The window's session named in `message`, or the spec's error.
 fn find(
     ctx: &NapContext,
     session: &Session,
     message: &Envelope,
-) -> Result<Arc<Live>, &'static str> {
+    wait: Wait,
+) -> Result<Arc<Live>, Busy> {
     let id = message
         .field("sessionId")
         .and_then(Value::as_str)
         .ok_or(INVALID_REQUEST)?;
-    let window = ctx
-        .webrtc
-        .existing_window(session)
+    let window_id = session.work().session().id().ok_or(SESSION_NOT_FOUND)?;
+    let window = lock(&ctx.webrtc.windows, wait)
+        .ok_or(Busy::Wait)?
+        .get(&window_id)
+        .cloned()
         .ok_or(SESSION_NOT_FOUND)?;
-    let live = window
-        .sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    let live = lock(&window.sessions, wait)
+        .ok_or(Busy::Wait)?
         .get(id)
         .cloned()
         .ok_or(SESSION_NOT_FOUND)?;
     Ok(live)
 }
 
-fn send(ctx: &NapContext, session: &Session, message: &Envelope, bytes: bool) -> Envelope {
-    let live = match find(ctx, session, message) {
-        Ok(live) => live,
-        Err(e) => return message.to_error(e),
+/// Answer `webrtc.send` / `webrtc.sendBytes` without blocking, for a caller
+/// on a thread that must not wait (a window's main thread): `None` when the
+/// message is not a send, or answering it would mean waiting for a lock.
+/// The same checks as [`crate::dispatch`] runs, then the same send.
+pub fn send_now(ctx: &NapContext, session: &Session, message: &Envelope) -> Option<Envelope> {
+    if message.is_result() || message.domain() != "webrtc" {
+        return None;
+    }
+    let bytes = match message.action() {
+        "send" => false,
+        "sendBytes" => true,
+        _ => return None,
     };
+    // Anything the full path would refuse or log goes that way.
+    if !session.implements("webrtc") || !session.is_established() || !session.is_granted("webrtc") {
+        return None;
+    }
+    match send_with(ctx, session, message, bytes, Wait::Never) {
+        Ok(reply) => Some(reply),
+        Err(Busy::Wait) => None,
+        Err(Busy::Error(e)) => Some(message.to_error(e)),
+    }
+}
+
+fn send(ctx: &NapContext, session: &Session, message: &Envelope, bytes: bool) -> Envelope {
+    match send_with(ctx, session, message, bytes, Wait::Block) {
+        Ok(reply) => reply,
+        Err(Busy::Error(e)) => message.to_error(e),
+        // Blocking calls always get their locks.
+        Err(Busy::Wait) => message.to_error(PEER_UNAVAILABLE),
+    }
+}
+
+fn send_with(
+    ctx: &NapContext,
+    session: &Session,
+    message: &Envelope,
+    bytes: bool,
+    wait: Wait,
+) -> Result<Envelope, Busy> {
+    let live = find(ctx, session, message, wait)?;
     let payload = if bytes {
-        let Some(text) = message.field("bytes").and_then(Value::as_str) else {
-            return message.to_error(INVALID_REQUEST);
-        };
-        match canonical_base64(text) {
-            Some(raw) => Payload::Bytes(raw),
-            None => return message.to_error(INVALID_REQUEST),
-        }
+        let text = message
+            .field("bytes")
+            .and_then(Value::as_str)
+            .ok_or(INVALID_REQUEST)?;
+        Payload::Bytes(canonical_base64(text).ok_or(INVALID_REQUEST)?)
     } else {
-        let Some(value) = message.field("payload") else {
-            return message.to_error(INVALID_REQUEST);
-        };
+        let value = message.field("payload").ok_or(INVALID_REQUEST)?;
         Payload::Text(value.to_string())
     };
     let size = match &payload {
@@ -914,27 +1068,26 @@ fn send(ctx: &NapContext, session: &Session, message: &Envelope, bytes: bool) ->
         Payload::Bytes(b) => b.len(),
     };
     if size > MAX_PAYLOAD_BYTES {
-        return message.to_error(PAYLOAD_TOO_LARGE);
+        return Err(PAYLOAD_TOO_LARGE.into());
     }
     let link = {
-        let state = live
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = lock(&live.state, wait).ok_or(Busy::Wait)?;
         if state.closed {
-            return message.to_error(SESSION_CLOSED);
+            return Err(SESSION_CLOSED.into());
         }
         if state.peers.is_empty() {
-            return message.to_error(PEER_UNAVAILABLE);
+            return Err(PEER_UNAVAILABLE.into());
         }
         state.link.clone()
     };
-    let Some(link) = link else {
-        return message.to_error(PEER_UNAVAILABLE);
+    let link = link.ok_or(PEER_UNAVAILABLE)?;
+    let sent = match wait {
+        Wait::Block => link.send(payload),
+        Wait::Never => link.try_send(payload).ok_or(Busy::Wait)?,
     };
-    match link.send(payload) {
-        Ok(()) => message.to_result(),
-        Err(e) => message.to_error(e),
+    match sent {
+        Ok(()) => Ok(message.to_result()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -946,8 +1099,22 @@ fn canonical_base64(text: &str) -> Option<Vec<u8>> {
     (engine.encode(&raw) == text).then_some(raw)
 }
 
+/// The session `message` names, waiting for locks: for calls off the
+/// window's main thread.
+fn find_blocking(
+    ctx: &NapContext,
+    session: &Session,
+    message: &Envelope,
+) -> Result<Arc<Live>, &'static str> {
+    match find(ctx, session, message, Wait::Block) {
+        Ok(live) => Ok(live),
+        Err(Busy::Error(e)) => Err(e),
+        Err(Busy::Wait) => Err(SESSION_NOT_FOUND),
+    }
+}
+
 fn close(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
-    let live = match find(ctx, session, message) {
+    let live = match find_blocking(ctx, session, message) {
         Ok(live) => live,
         Err(e) => return message.to_error(e),
     };
@@ -958,7 +1125,7 @@ fn close(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
 }
 
 fn admit(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
-    let live = match find(ctx, session, message) {
+    let live = match find_blocking(ctx, session, message) {
         Ok(live) => live,
         Err(e) => return message.to_error(e),
     };
@@ -976,7 +1143,14 @@ fn admit(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
         if state.closed {
             return message.to_error(SESSION_CLOSED);
         }
-        if !state.requests.remove(pubkey) {
+        if state.requests.remove(pubkey) {
+            if accept {
+                state.admitted.insert(pubkey.to_string());
+            }
+        } else if !accept && state.peers.contains_key(pubkey) {
+            // Turning away a joined peer removes it; its `left` follows.
+            state.admitted.remove(pubkey);
+        } else {
             return message.to_error(PEER_UNAVAILABLE);
         }
         state.link.clone()

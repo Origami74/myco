@@ -891,7 +891,15 @@ var MycoPrelude = (function () {
           if (msg.error !== undefined) reject(new Error(msg.error));
           else if (!msg.session) reject(new Error("webrtc open failed"));
           else resolve({ session: msg.session });
-        }, SIGNING_TIMEOUT_MS);
+        }, SIGNING_TIMEOUT_MS, function (msg) {
+          // The napplet stopped waiting, so it never learns this session:
+          // close it rather than leave it holding a slot and peers.
+          if (msg.session && typeof msg.session.id === "string") {
+            request({ type: "webrtc.close", sessionId: msg.session.id }, function (_m, resolve) {
+              resolve();
+            }).catch(function () {});
+          }
+        });
       },
       send: function (sessionId, payload) {
         return request({ type: "webrtc.send", sessionId: sessionId, payload: payload }, done);
@@ -922,22 +930,38 @@ var MycoPrelude = (function () {
   //
   // One request/response pair per call, correlated by `id`; `routeTypes` are
   // the result (and error) types this installer answers.
+  // `onLate(msg)`, when given, sees an answer that arrives after the call
+  // timed out: something the runtime did anyway (an `open` that went
+  // through) can then be undone. A few are remembered, never more.
   function requester(routers, routeTypes) {
     var pending = new Map();
+    var late = new Map();
     routers.push(function (msg) {
       if (routeTypes.indexOf(msg.type) === -1 || typeof msg.id !== "string") return;
+      var undo = late.get(msg.id);
+      if (undo) {
+        late.delete(msg.id);
+        try { undo(msg); } catch (e) { console.error("late answer handler threw", e); }
+        return;
+      }
       var p = pending.get(msg.id);
       if (!p) return;
       pending.delete(msg.id);
       clearTimeout(p.timeout);
       p.settle(msg);
     });
-    return function request(message, settle, timeoutMs) {
+    return function request(message, settle, timeoutMs, onLate) {
       var id = crypto.randomUUID();
       message.id = id;
       return new Promise(function (resolve, reject) {
         var timeout = setTimeout(function () {
-          if (pending.delete(id)) reject(new Error(message.type + " timed out"));
+          if (pending.delete(id)) {
+            if (onLate) {
+              if (late.size >= 16) late.delete(late.keys().next().value);
+              late.set(id, onLate);
+            }
+            reject(new Error(message.type + " timed out"));
+          }
         }, timeoutMs || REQUEST_TIMEOUT_MS);
         pending.set(id, {
           timeout: timeout,

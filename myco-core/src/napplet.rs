@@ -816,6 +816,15 @@ impl NappletHost {
                         self.ctx.cvm.end_window(window);
                     }
                 }
+                // NAP-WEBRTC sessions too: their peers keep sending. One
+                // signaling in a neighborhood does so under `neighbor`.
+                if let Some(window) = s.work().id() {
+                    if !s.is_granted("webrtc") {
+                        self.ctx.webrtc.end_window(window);
+                    } else if !s.is_granted("neighbor") {
+                        self.ctx.webrtc.end_neighborhood_sessions(window);
+                    }
+                }
                 if gamepad_was_active && !s.is_granted("gamepad") {
                     let _ = outbox.send(ToShell::Gamepad { enabled: false });
                     let _ = outbox.send(ToShell::to_napplet(
@@ -842,7 +851,6 @@ impl NappletHost {
     /// between a napplet sending and the message leaving the phone.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn frame_now(&self, session_id: &str, frame_json: &str) -> Option<Vec<ToShell>> {
-        use futures_util::FutureExt;
         let ToRuntime::Napplet { message } = serde_json::from_str::<ToRuntime>(frame_json).ok()?
         else {
             return None;
@@ -857,17 +865,11 @@ impl NappletHost {
             let sessions = self.sessions.try_lock().ok()?;
             sessions.get(session_id)?.session.clone()
         };
-        let mut snapshot = session.try_lock().ok()?.clone();
-        // A send either finishes here or has not sent anything: its handler
-        // hands the payload over without awaiting.
-        let out = dispatch(&self.ctx, &mut snapshot, &message).now_or_never()?;
-        Some(
-            out.envelopes()
-                .iter()
-                .cloned()
-                .map(ToShell::to_napplet)
-                .collect(),
-        )
+        let snapshot = session.try_lock().ok()?.clone();
+        // Only tries locks, all the way down; `None` sends the frame the
+        // usual way.
+        let reply = myco_napplet_runtime::nap::webrtc::send_now(&self.ctx, &snapshot, &message)?;
+        Some(vec![ToShell::to_napplet(reply)])
     }
 
     pub async fn frame(&self, session_id: &str, frame_json: &str) -> Vec<ToShell> {
@@ -1292,6 +1294,9 @@ impl NappletHost {
             // work now.
             if let Some(window) = gone.cvm_window {
                 self.ctx.cvm.end_window(window);
+                // Its WebRTC sessions too: a call still waiting (an `open`
+                // on a signer) would otherwise keep them, and their peers.
+                self.ctx.webrtc.end_window(window);
             }
             // Its live subscriptions end with it.
             let session = gone.session.clone();
