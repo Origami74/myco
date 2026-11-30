@@ -195,6 +195,9 @@ pub(crate) struct LiveNapplet {
     /// The NAP-FS pick this window's host was asked to show, until it
     /// answers. See [`crate::fs_pick`].
     pub(crate) pick: crate::fs_pick::PickSlot,
+    /// Whether this window was told the mesh is off ([`ToShell::MeshOff`]):
+    /// once per window.
+    mesh_off_told: std::sync::atomic::AtomicBool,
 }
 
 /// A fresh blob-URL secret: 128 bits from the OS. Also a NAP-FS pick token.
@@ -455,6 +458,17 @@ pub struct NappletHost {
     /// NAP-INTENT: payloads on their way to handlers, open choosers. See
     /// [`crate::intent`].
     pub(crate) intents: crate::intent::IntentDesk,
+    /// What tells a window the mesh is off when its napplet reaches for
+    /// Nearby. `None` outside the app.
+    mesh_watch: Option<MeshWatch>,
+}
+
+/// The mesh's state, and the neighborhoods to tell Nearby apart: for
+/// [`NappletHost::tell_if_mesh_off`].
+pub(crate) struct MeshWatch {
+    pub(crate) neighbors: Arc<crate::neighbor::Neighbors>,
+    /// Whether the node runs (the runtime's `node_live`).
+    pub(crate) node_live: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl NappletHost {
@@ -471,6 +485,63 @@ impl NappletHost {
             links: LinkGate::default(),
             ledgers: Mutex::new(HashMap::new()),
             intents: crate::intent::IntentDesk::default(),
+            mesh_watch: None,
+        }
+    }
+
+    /// Tell a window when its napplet reaches for Nearby while the mesh is
+    /// off: nothing there can reach anyone until it is on.
+    pub(crate) fn with_mesh_watch(mut self, watch: MeshWatch) -> Self {
+        self.mesh_watch = Some(watch);
+        self
+    }
+
+    /// If `frame_json` names one of the napplet's `neighborhood://`
+    /// addresses that is Nearby, and the mesh is off, ask the window to
+    /// offer turning it on ([`ToShell::MeshOff`]), once per window. A cheap
+    /// substring check first: most frames name no neighborhood.
+    async fn tell_if_mesh_off(&self, session_id: &str, frame_json: &str) {
+        use std::sync::atomic::Ordering;
+        const SCHEME: &str = "neighborhood://";
+        let Some(watch) = &self.mesh_watch else {
+            return;
+        };
+        if !frame_json.contains(SCHEME) || watch.node_live.load(Ordering::SeqCst) {
+            return;
+        }
+        let (session, outbox) = {
+            let sessions = self.sessions.lock().unwrap();
+            match sessions.get(session_id) {
+                Some(live) if !live.mesh_off_told.load(Ordering::SeqCst) => {
+                    (live.session.clone(), live.outbox.clone())
+                }
+                _ => return,
+            }
+        };
+        let napplet = session.lock().await.identity().clone();
+        let nearby = crate::neighbor::nearby::id();
+        // Each address runs from the scheme to the end of its JSON string.
+        let names_nearby = frame_json
+            .match_indices(SCHEME)
+            .take(8)
+            .filter_map(|(at, _)| frame_json[at..].split('"').next())
+            .filter_map(|addr| watch.neighbors.resolve(&napplet, addr))
+            .any(|target| target.neighborhood == nearby);
+        if !names_nearby {
+            return;
+        }
+        let first = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|live| !live.mesh_off_told.swap(true, Ordering::SeqCst));
+        if first {
+            tracing::info!(
+                session = session_id,
+                "napplet reached for Nearby with the mesh off"
+            );
+            let _ = outbox.send(ToShell::MeshOff);
         }
     }
 
@@ -751,6 +822,7 @@ impl NappletHost {
                 },
                 blob_token: new_blob_token(),
                 pick: Default::default(),
+                mesh_off_told: Default::default(),
             },
         );
         // What `intent.changed` diffs against, taken once a window is open to
@@ -898,6 +970,10 @@ impl NappletHost {
         let ToRuntime::Napplet { message } = frame else {
             return Vec::new();
         };
+
+        // Nearby with the mesh off reaches no one: the window offers to turn
+        // the mesh on.
+        self.tell_if_mesh_off(session_id, frame_json).await;
 
         // The session handle is cloned out and the map's lock released before
         // awaiting, so a slow capability call never blocks another window.

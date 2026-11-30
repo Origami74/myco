@@ -2752,7 +2752,13 @@ impl AppRuntime {
                 // review would look for them.
                 .with_hint_resolver(Arc::new(HintSources {
                     content: content.clone(),
-                })),
+                }))
+                // A napplet reaching for Nearby with the mesh off: its window
+                // offers to turn the mesh on.
+                .with_mesh_watch(crate::napplet::MeshWatch {
+                    neighbors: neighbors.clone(),
+                    node_live: self.node_live.clone(),
+                }),
             );
 
             // Feed every accepted event to open napplets' subscriptions — this

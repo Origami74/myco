@@ -66,6 +66,21 @@ object MeshStart {
         // gate their radios.
         if (prefs.getBoolean(MainActivity.PREF_MESH, true)) core.dispatch(NativeActions.startNode())
     }
+
+    /**
+     * Turn the mesh switch on and bring it up, from anywhere in the app (a
+     * napplet window's "the mesh is off" sheet). The same as flipping it in
+     * Settings, minus the setup popup: what the radios still lack is asked
+     * for there, next time the main screen opens.
+     */
+    fun turnOn(context: Context) {
+        val app = context.applicationContext
+        app.getSharedPreferences("myco_prefs", Context.MODE_PRIVATE).edit()
+            .putBoolean(MainActivity.PREF_MESH, true).apply()
+        ensure(app, introDone = true)
+        // The stopped node closed its USB link; the cable is still in.
+        app.myco.usb.UsbAccessoryActivity.reattachAttached(app)
+    }
 }
 
 /** Starts the mesh after a reboot (and after Myco is updated). */

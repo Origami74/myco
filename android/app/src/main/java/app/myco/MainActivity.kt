@@ -911,6 +911,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // The switch can be flipped elsewhere (a napplet window's "the mesh
+        // is off" sheet): show it as it stands.
+        meshEnabled.value = prefs.getBoolean(PREF_MESH, true)
         Thread { runCatching { refreshPinnedNappletIcons() } }.start()
         // A napplet or nsite opened from here finds the WebView renderer up.
         // Re-armed on every return: it is let go while Myco is out of sight.

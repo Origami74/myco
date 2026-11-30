@@ -300,6 +300,9 @@ class NappletActivity : ComponentActivity() {
     /** A NAP-FS pick waiting on the user's say-so, when no recent touch vouched for it. */
     private var pendingPick by mutableStateOf<FilePick?>(null)
 
+    /** The napplet reached for Nearby with the mesh off: offer to turn it on. */
+    private var meshOffAsk by mutableStateOf(false)
+
     /** The NAP-FS pick whose system picker is up. Main thread only. */
     private var activePick: FilePick? = null
 
@@ -455,6 +458,7 @@ class NappletActivity : ComponentActivity() {
             )
             "choose-intent-handler" -> chooser = IntentChooser.parse(obj)
             "pick-file" -> FilePick.parse(obj)?.let(::askToPick)
+            "mesh-off" -> meshOffAsk = true
         }
     }
 
@@ -774,6 +778,24 @@ class NappletActivity : ComponentActivity() {
                                 pendingPick = null
                                 answerPick(pick, IntArray(0), FilePicks.cancelled())
                             }) { Text("Cancel") }
+                        },
+                    )
+                }
+                if (meshOffAsk) {
+                    AlertDialog(
+                        onDismissRequest = { meshOffAsk = false },
+                        title = { Text("Turn on the mesh?") },
+                        text = {
+                            Text("This app wants to reach phones around you, but the mesh is off. Turn it on to reach them.")
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                meshOffAsk = false
+                                MeshStart.turnOn(this@NappletActivity)
+                            }) { Text("Turn on the mesh") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { meshOffAsk = false }) { Text("Not now") }
                         },
                     )
                 }
@@ -1368,7 +1390,7 @@ class NappletActivity : ComponentActivity() {
             return when (obj.optString("channel")) {
                 "relaunch" -> Outbound.Relaunch
                 "open-external", "review-napplet", "open-napplet", "open-nsite",
-                "choose-intent-handler", "pick-file" -> Outbound.Host(obj)
+                "choose-intent-handler", "pick-file", "mesh-off" -> Outbound.Host(obj)
                 "napplet" -> if (awaitingInit && relayedType(frame) == "shell.init") Outbound.Init else Outbound.Post
                 else -> Outbound.Post
             }
