@@ -432,6 +432,19 @@ async fn relay_session(
                             "CLOSED", sub, "restricted: no relay reads here"
                         ])]
                     }
+                    Some("REQ")
+                        if msg.get(1).and_then(|v| v.as_str()).is_some_and(|sub| {
+                            open.len() >= MAX_OPEN_REQS && !open.contains_key(sub)
+                        }) =>
+                    {
+                        // Refused out loud: a follower told `CLOSED` tries
+                        // again, one answered and silently dropped would wait
+                        // for events that never come.
+                        let sub = msg.get(1).cloned().unwrap_or_default();
+                        vec![serde_json::json!([
+                            "CLOSED", sub, "error: too many subscriptions on this socket"
+                        ])]
+                    }
                     Some("REQ") => {
                         let sub = msg.get(1).cloned().unwrap_or_default();
                         let filters: Vec<nostr::Filter> = msg
@@ -447,9 +460,7 @@ async fn relay_session(
                             .collect();
                         out.push(serde_json::json!(["EOSE", sub]));
                         if let Some(sub) = sub.as_str() {
-                            if open.len() < MAX_OPEN_REQS || open.contains_key(sub) {
-                                open.insert(sub.to_string(), filters);
-                            }
+                            open.insert(sub.to_string(), filters);
                         }
                         out
                     }
@@ -475,7 +486,18 @@ async fn relay_session(
                         .map(|(sub, _)| serde_json::json!(["EVENT", sub, kept.event]))
                         .collect()
                 }
-                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Ok(_) => continue,
+                // This socket fell behind the neighborhood's live feed and
+                // missed events. Not silently: every open `REQ` is closed, so
+                // its follower subscribes again and gets what is kept from
+                // the backlog. Signals missed meanwhile are gone.
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(link = %link.id, missed, "link relay socket fell behind; closing its subscriptions");
+                    std::mem::take(&mut open)
+                        .into_keys()
+                        .map(|sub| serde_json::json!(["CLOSED", sub, "error: fell behind; subscribe again"]))
+                        .collect()
+                }
                 Err(RecvError::Closed) => return,
             },
         };
