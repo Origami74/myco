@@ -61,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests, avoiding repeated path-map construction and aggregate computation.
   Manifest selection and all-blob readiness checks still run on every request;
   site updates, removals and missing blobs remain immediately visible.
+### Changed
+
+- Stream precompressed Blossom downloads in bounded chunks instead of retaining
+  the whole compressed APK in memory for a slow or disconnected peer.
 
 ### Added
 

@@ -178,16 +178,25 @@ async fn get_blob(
         .filter(|_| accepts_zstd(&headers) && is_hash(&hash))
         .map(|dir| dir.join(&hash))
     {
-        if let Ok(bytes) = tokio::fs::read(&variant).await {
-            return (
-                [
-                    (header::CONTENT_TYPE, "application/octet-stream"),
-                    (header::CONTENT_ENCODING, "zstd"),
-                    (header::VARY, "Accept-Encoding"),
-                ],
-                bytes,
-            )
-                .into_response();
+        if let Ok(file) = tokio::fs::File::open(&variant).await {
+            if let Ok(meta) = file.metadata().await {
+                if meta.is_file() {
+                    // APK variants can be tens of MiB. Read only as the response
+                    // is polled, so slow or disconnected peers do not retain a
+                    // whole-file heap buffer. No decoding or recompression here.
+                    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+                    return (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::CONTENT_ENCODING, "zstd"),
+                            (header::VARY, "Accept-Encoding"),
+                        ],
+                        [(header::CONTENT_LENGTH, meta.len().to_string())],
+                        axum::body::Body::from_stream(stream),
+                    )
+                        .into_response();
+                }
+            }
         }
     }
     match st.store.get(&hash).await {
@@ -263,6 +272,54 @@ mod tests {
     use super::*;
     use crate::FsBlobStore;
 
+    /// A slow client must not make the server buffer the complete APK variant.
+    /// Opaque bytes are intentional: serving a variant must not decode it.
+    #[tokio::test]
+    async fn compressed_download_body_is_bounded() {
+        use futures_util::StreamExt;
+
+        let dir = std::env::temp_dir().join(format!("myco-blossom-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(FsBlobStore::open(&dir).unwrap());
+        std::fs::create_dir_all(store.zstd_dir()).unwrap();
+        let hash = "ab".repeat(32);
+        let expected = vec![0x5a; 2 * 1024 * 1024 + 17];
+        std::fs::write(store.zstd_dir().join(&hash), &expected).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "zstd".parse().unwrap());
+        let response = get_blob(
+            Path(hash),
+            State(BlossomState {
+                store: store.clone(),
+                access: None,
+                precompressed: Some(store.zstd_dir()),
+            }),
+            ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+            headers,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "zstd");
+        assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+        let mut stream = response.into_body().into_data_stream();
+        let mut offset = 0;
+        let mut largest = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            largest = largest.max(chunk.len());
+            assert!(
+                chunk.len() <= 64 * 1024,
+                "variant response buffered a {}-byte chunk",
+                chunk.len()
+            );
+            assert_eq!(&chunk[..], &expected[offset..offset + chunk.len()]);
+            offset += chunk.len();
+        }
+        assert_eq!(offset, expected.len());
+        eprintln!("variant bytes={offset}, largest response chunk={largest}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn http_blossom_get_head_upload() {
         let dir = std::env::temp_dir().join(format!("myco-blossom-srv-{}", std::process::id()));
@@ -336,6 +393,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got.headers()["content-encoding"], "zstd");
+        assert_eq!(got.content_length(), Some(encoded));
         let bytes = got.bytes().await.unwrap();
         assert_eq!(bytes.len() as u64, encoded);
         assert_eq!(
