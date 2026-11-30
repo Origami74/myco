@@ -1954,3 +1954,36 @@ async fn a_refused_follow_is_tried_again() {
         "followed once reads were offered"
     );
 }
+
+/// A burst of signals, more than a link has sockets, all reach the peer and
+/// in the order they were sent: they share one socket, none is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_signals_arrives_whole_and_in_order() {
+    let (alice, bob, alice_addr, _) = linked_club().await;
+    let id = club_id(&alice);
+    // Bob follows nothing: only what Alice pushes reaches him.
+    let mut live = bob.neighbors.live_events();
+    let now = nostr::Timestamp::now();
+    let sent: Vec<String> = (0..40).map(|i| format!("candidate {i}")).collect();
+    for text in &sent {
+        alice
+            .neighbors
+            .publish(&app(), &alice_addr, signal(text, now))
+            .await
+            .unwrap();
+    }
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while got.len() < sent.len() {
+            match live.recv().await {
+                Ok(kept) if kept.n == id && kept.event.kind == Kind::Custom(25050) => {
+                    got.push(kept.event.content.clone())
+                }
+                Ok(_) => {}
+                Err(e) => panic!("live feed: {e}"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(got, sent, "every signal, in order");
+}

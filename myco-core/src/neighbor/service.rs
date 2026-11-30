@@ -519,8 +519,8 @@ pub const MAX_RELAY_MESSAGE: usize = 64 * 1024;
 pub const RELAY_IDLE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// Sustained frames per second a peer may send on one relay socket, and the
 /// burst it may spend at once. Past it the socket is closed.
-const FRAMES_PER_SEC: f64 = 20.0;
-const FRAME_BURST: f64 = 100.0;
+pub(super) const FRAMES_PER_SEC: f64 = 20.0;
+pub(super) const FRAME_BURST: f64 = 100.0;
 
 /// What keeps one link relay socket honest: it holds one of its link's
 /// sockets ([`super::link::RelaySlot`]), lives only while the link carries

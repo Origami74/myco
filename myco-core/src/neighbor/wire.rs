@@ -13,8 +13,9 @@
 //! client side is the same thing dialled: send one event, pull a backlog
 //! until `EOSE`, or follow a subscription for as long as it is wanted.
 //!
-//! One connection per exchange for now. Links carry little until they carry
-//! a lot; a pool per link can come when they do.
+//! Sends to one link go over one socket per neighborhood and hop count,
+//! in order ([`push`]); subscriptions following one link share one socket
+//! per neighborhood ([`follow`]). A one-off pull opens its own.
 
 use std::time::Duration;
 
@@ -167,6 +168,333 @@ pub async fn send(link: &Link, n: NeighborhoodId, ttl: u8, event: &Event) -> any
         }
     }
     Err(last)
+}
+
+/// Events waiting to be sent per link, neighborhood and hop count. Past it a
+/// push fails at once.
+pub const PUSH_QUEUE: usize = 256;
+/// Events sent on a push socket and not yet answered.
+const PUSH_WINDOW: usize = 32;
+/// How long a push socket with nothing to send stays open.
+const PUSH_IDLE: Duration = Duration::from_secs(10);
+
+/// What a push's caller hears: `Ok(true)` when the peer took the event.
+pub type Pushed = Box<dyn FnOnce(anyhow::Result<bool>) + Send>;
+
+/// Send `event` into `n` over `link`, with `ttl` hops left for the peer to
+/// pass it on, without waiting: `done` hears how it went.
+///
+/// Every push to one link in one neighborhood with the same `ttl` goes over
+/// one socket, in order, paced under the peer's frame limit, the next sent
+/// before the last is answered. A socket that fails or is refused (a `429`
+/// when the link's sockets are all in use) is opened again with a backoff,
+/// and what it had not had answered is sent again, until `within` has
+/// passed since the push. The socket closes after [`PUSH_IDLE`] with
+/// nothing to send. A peer takes the same event twice as once.
+pub fn push(
+    link: &Link,
+    n: NeighborhoodId,
+    ttl: u8,
+    event: Event,
+    within: Duration,
+    done: impl FnOnce(anyhow::Result<bool>) + Send + 'static,
+) {
+    pusher::push(
+        link,
+        n,
+        ttl,
+        pusher::Item {
+            event,
+            deadline: tokio::time::Instant::now() + within,
+            done: Some(Box::new(done)),
+        },
+    );
+}
+
+/// The sockets behind [`push`].
+mod pusher {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use nostr::Event;
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::super::id::NeighborhoodId;
+    use super::super::link::Link;
+    use super::super::service::{FRAMES_PER_SEC, FRAME_BURST};
+    use super::{open, relay_urls, scoped, Pushed, Socket, PUSH_IDLE, PUSH_QUEUE, PUSH_WINDOW};
+
+    pub(super) struct Item {
+        pub(super) event: Event,
+        pub(super) deadline: Instant,
+        pub(super) done: Option<Pushed>,
+    }
+
+    impl Item {
+        fn finish(mut self, result: anyhow::Result<bool>) {
+            if let Some(done) = self.done.take() {
+                done(result);
+            }
+        }
+    }
+
+    type Key = (String, NeighborhoodId, u8);
+
+    struct Pusher {
+        id: u64,
+        tx: mpsc::Sender<Item>,
+        /// The link as last pushed to: a changed offer or key is used on
+        /// the next socket.
+        link: Arc<Mutex<Link>>,
+    }
+
+    static PUSHERS: LazyLock<Mutex<HashMap<Key, Pusher>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    fn lock() -> std::sync::MutexGuard<'static, HashMap<Key, Pusher>> {
+        PUSHERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn push(link: &Link, n: NeighborhoodId, ttl: u8, item: Item) {
+        let key = (link.id.clone(), n, ttl);
+        let mut pushers = lock();
+        let item = match pushers.get(&key) {
+            Some(p) => {
+                *p.link.lock().unwrap_or_else(|e| e.into_inner()) = link.clone();
+                match p.tx.try_send(item) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Full(item)) => {
+                        drop(pushers);
+                        item.finish(Err(anyhow::anyhow!("too many events queued for the peer")));
+                        return;
+                    }
+                    // Ending: a new one takes over.
+                    Err(mpsc::error::TrySendError::Closed(item)) => item,
+                }
+            }
+            None => item,
+        };
+        let (tx, rx) = mpsc::channel(PUSH_QUEUE);
+        let _ = tx.try_send(item);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(Mutex::new(link.clone()));
+        pushers.insert(
+            key.clone(),
+            Pusher {
+                id,
+                tx,
+                link: shared.clone(),
+            },
+        );
+        tokio::spawn(run(key, id, shared, rx));
+    }
+
+    /// The peer's frame pace, kept with a margin: past it the peer closes
+    /// the socket.
+    struct Pace {
+        tokens: f64,
+        at: Instant,
+    }
+
+    const RATE: f64 = FRAMES_PER_SEC * 0.9;
+    const BURST: f64 = FRAME_BURST * 0.9;
+
+    impl Pace {
+        fn new() -> Self {
+            Self {
+                tokens: BURST,
+                at: Instant::now(),
+            }
+        }
+
+        fn refill(&mut self) {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+            self.tokens = (self.tokens + elapsed * RATE).min(BURST);
+            self.at = now;
+        }
+
+        /// When the next frame may go.
+        fn ready_at(&mut self) -> Instant {
+            self.refill();
+            if self.tokens >= 1.0 {
+                self.at
+            } else {
+                self.at + std::time::Duration::from_secs_f64((1.0 - self.tokens) / RATE)
+            }
+        }
+
+        fn take(&mut self) {
+            self.refill();
+            self.tokens -= 1.0;
+        }
+    }
+
+    fn backoff(failures: u32) -> std::time::Duration {
+        std::time::Duration::from_millis(100)
+            .saturating_mul(1u32 << failures.min(5))
+            .min(std::time::Duration::from_secs(2))
+    }
+
+    /// Fail what is past its deadline, keeping the rest in order.
+    fn expire(items: &mut VecDeque<Item>, now: Instant, last: &str) {
+        if !items.iter().any(|i| i.deadline <= now) {
+            return;
+        }
+        for item in std::mem::take(items) {
+            if item.deadline <= now {
+                item.finish(Err(anyhow::anyhow!("not sent in time: {last}")));
+            } else {
+                items.push_back(item);
+            }
+        }
+    }
+
+    async fn open_any(link: &Link, n: NeighborhoodId, ttl: u8) -> anyhow::Result<Socket> {
+        let mut last = anyhow::anyhow!("the peer offers no relay");
+        for url in relay_urls(link) {
+            match open(link, &scoped(&url, n, ttl)).await {
+                Ok(ws) => return Ok(ws),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    async fn next_frame(
+        ws: &mut Option<Socket>,
+    ) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+        match ws {
+            Some(ws) => ws.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The socket is gone: what it had not had answered goes first again.
+    fn lost(ws: &mut Option<Socket>, todo: &mut VecDeque<Item>, unacked: &mut VecDeque<Item>) {
+        *ws = None;
+        while let Some(item) = unacked.pop_back() {
+            todo.push_front(item);
+        }
+    }
+
+    /// Own one push socket: send what comes, in order, until nothing has
+    /// come for [`PUSH_IDLE`].
+    async fn run(key: Key, id: u64, link: Arc<Mutex<Link>>, mut rx: mpsc::Receiver<Item>) {
+        let (_, n, ttl) = key.clone();
+        let mut ws: Option<Socket> = None;
+        // Not yet sent, and sent but not answered: together in push order.
+        let mut todo: VecDeque<Item> = VecDeque::new();
+        let mut unacked: VecDeque<Item> = VecDeque::new();
+        let mut pace = Pace::new();
+        let mut failures = 0u32;
+        let mut retry_at = Instant::now();
+        let mut last = String::from("no answer");
+        let mut taking = true;
+        loop {
+            let now = Instant::now();
+            expire(&mut todo, now, &last);
+            expire(&mut unacked, now, &last);
+            let pending = !todo.is_empty() || !unacked.is_empty();
+            if !taking && !pending {
+                break;
+            }
+            if ws.is_none() && !todo.is_empty() && retry_at <= now {
+                let until = todo.iter().map(|i| i.deadline).min().unwrap_or(now);
+                let current = link.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                match tokio::time::timeout_at(until, open_any(&current, n, ttl)).await {
+                    Ok(Ok(socket)) => {
+                        ws = Some(socket);
+                        pace = Pace::new();
+                        failures = 0;
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!(link = %current.id, error = %e, "push socket not opened");
+                        last = e.to_string();
+                        failures = failures.saturating_add(1);
+                        retry_at = Instant::now() + backoff(failures);
+                    }
+                    Err(_) => last = "timed out opening a socket".into(),
+                }
+                continue;
+            }
+            let deadline = todo
+                .iter()
+                .chain(unacked.iter())
+                .map(|i| i.deadline)
+                .min()
+                .unwrap_or(now + PUSH_IDLE);
+            let wake = if ws.is_none() && !todo.is_empty() {
+                deadline.min(retry_at)
+            } else {
+                deadline
+            };
+            let send_at = pace.ready_at();
+            tokio::select! {
+                item = rx.recv(), if taking && todo.len() + unacked.len() < PUSH_WINDOW => match item {
+                    Some(item) => todo.push_back(item),
+                    None => taking = false,
+                },
+                frame = next_frame(&mut ws) => match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                        if v[0] != "OK" {
+                            continue;
+                        }
+                        let Some(at) = unacked.iter().position(|i| v[1] == i.event.id.to_hex()) else { continue };
+                        if let Some(item) = unacked.remove(at) {
+                            item.finish(Ok(v[2].as_bool().unwrap_or(false)));
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        last = "the peer closed the socket".into();
+                        lost(&mut ws, &mut todo, &mut unacked);
+                    }
+                    Some(Err(e)) => {
+                        last = e.to_string();
+                        lost(&mut ws, &mut todo, &mut unacked);
+                    }
+                    Some(Ok(_)) => {}
+                },
+                _ = tokio::time::sleep_until(send_at), if ws.is_some() && !todo.is_empty() => {
+                    let Some(item) = todo.pop_front() else { continue };
+                    let Some(socket) = ws.as_mut() else {
+                        todo.push_front(item);
+                        continue;
+                    };
+                    pace.take();
+                    let frame = Message::text(serde_json::json!(["EVENT", item.event]).to_string());
+                    match socket.send(frame).await {
+                        Ok(()) => unacked.push_back(item),
+                        Err(e) => {
+                            last = e.to_string();
+                            todo.push_front(item);
+                            lost(&mut ws, &mut todo, &mut unacked);
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(wake), if pending => {}
+                _ = tokio::time::sleep(PUSH_IDLE), if !pending && taking => {
+                    // Nothing to send a while: off the list, so the next push
+                    // starts afresh; what was queued meanwhile still goes.
+                    let mut pushers = lock();
+                    if pushers.get(&key).is_some_and(|p| p.id == id) {
+                        pushers.remove(&key);
+                    }
+                }
+            }
+        }
+        if let Some(mut socket) = ws {
+            let _ = socket.close(None).await;
+        }
+    }
 }
 
 /// Pull what the peer holds in `n` matching `filters`, until `EOSE`.

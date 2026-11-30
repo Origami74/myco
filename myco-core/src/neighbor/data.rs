@@ -562,6 +562,20 @@ const SIGNAL_MAX_AGE: u64 = 5 * 60;
 /// Signals remembered as seen, across neighborhoods.
 const SIGNALS_REMEMBERED: usize = 2048;
 
+/// How long a signal may wait to reach a peer: a call that has not heard
+/// within it has moved on (or given up).
+const SIGNAL_SEND_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a send of `event` to a peer is tried, a refused socket (`429`)
+/// included.
+fn send_within(event: &Event) -> std::time::Duration {
+    if is_signal(event) {
+        SIGNAL_SEND_WITHIN
+    } else {
+        super::wire::EXCHANGE_TIMEOUT
+    }
+}
+
 /// Whether `event` is one a neighborhood passes on without keeping.
 pub fn is_signal(event: &Event) -> bool {
     SIGNAL_KINDS.contains(&event.kind.as_u16())
@@ -1391,8 +1405,10 @@ impl Neighbors {
     }
 
     /// Send `event` into `n` on every link carrying it but `except`, each
-    /// peer allowed `ttl` more hops. Spawned: a slow peer holds up nobody.
-    /// Nothing of an extension this device does not share in `n`.
+    /// peer allowed `ttl` more hops. Queued per link ([`super::wire::push`]):
+    /// a slow peer holds up nobody, and each peer gets events in the order
+    /// they were sent. Nothing of an extension this device does not share
+    /// in `n`.
     pub(super) fn forward(&self, n: NeighborhoodId, event: Event, except: Option<&str>, ttl: u8) {
         let Some(links) = &self.links else {
             return;
@@ -1404,18 +1420,23 @@ impl Neighbors {
             if Some(link.id.as_str()) == except {
                 continue;
             }
-            let event = event.clone();
             let links = links.clone();
-            tokio::spawn(async move {
-                match super::wire::send(&link, n, ttl, &event).await {
-                    Ok(true) => links.mark_seen(&link.id),
+            let id = link.id.clone();
+            super::wire::push(
+                &link,
+                n,
+                ttl,
+                event.clone(),
+                send_within(&event),
+                move |sent| match sent {
+                    Ok(true) => links.mark_seen(&id),
                     Ok(false) => {
-                        links.mark_seen(&link.id);
-                        tracing::debug!(link = %link.id, "peer did not take the event")
+                        links.mark_seen(&id);
+                        tracing::debug!(link = %id, "peer did not take the event")
                     }
-                    Err(e) => tracing::debug!(link = %link.id, error = %e, "could not reach peer"),
-                }
-            });
+                    Err(e) => tracing::debug!(link = %id, error = %e, "could not reach peer"),
+                },
+            );
         }
     }
 
@@ -1708,9 +1729,9 @@ impl NeighborData for Neighbors {
                 if !added.taken() {
                     return Err(NeighborError::Denied);
                 }
-                let n = record.id;
-                tokio::spawn(async move {
-                    if let Err(e) = super::wire::send(&link, n, 0, &event).await {
+                let within = send_within(&event);
+                super::wire::push(&link, record.id, 0, event, within, |sent| {
+                    if let Err(e) = sent {
                         tracing::debug!(error = %e, "could not reach the peer");
                     }
                 });
