@@ -937,9 +937,13 @@ impl Links {
 
     /// The links carrying `id`.
     pub fn carrying(&self, id: NeighborhoodId) -> Vec<Link> {
-        self.all()
-            .into_iter()
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
             .filter(|l| l.neighborhoods.contains(&id))
+            .cloned()
             .collect()
     }
 

@@ -426,6 +426,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answered server request.** Each window/server session remembers the last
   1024 admitted inner event IDs, including messages rewrapped for encryption.
   This is a bounded replay window; older evicted events may be delivered again.
+- **Neighborhood link selection avoids unnecessary copies.** Selecting links
+  copies only those carrying the requested neighborhood, and checking whether
+  a linked peer may see a post no longer copies links or their signed offers.
+  Sharing policy and the order and contents of selected links are unchanged.
 - **Apps and files over a slow link arrive.** A blob fetched from a
   linked phone was cut off at 60 s, about 5 MB over Bluetooth, so larger
   apps and updates never came. A fetch now has no fixed limit; it gives up

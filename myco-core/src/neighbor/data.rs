@@ -1572,10 +1572,7 @@ impl Neighbors {
         if kept.n != n || !kept.provenance.passes_on() || kept.from.as_deref() == Some(link_id) {
             return false;
         }
-        let carried = self
-            .links
-            .as_ref()
-            .is_some_and(|l| l.carrying(n).iter().any(|l| l.id == link_id));
+        let carried = self.links.as_ref().is_some_and(|l| l.carries(link_id, n));
         carried
             && self
                 .record(n)
