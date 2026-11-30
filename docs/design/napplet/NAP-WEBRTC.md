@@ -35,11 +35,33 @@ API, schemas, wire and error strings: see the spec.
 - `open`, `send`, `sendBytes`, `close`, `onEvent`
 - Scopes: a peer, or a room (with an optional list of who may join)
 - From #149:
-  - `identity`: `account` (the user's key) or `ephemeral` (a fresh key per
-    session)
+  - `identity`: `account` or `ephemeral` (a fresh key per session)
   - `admission: "napplet"` and `admit`: a peer arrives as a `request` and
     joins only once the napplet says yes
   - `signaling`: the napplet names relays, or a neighborhood (Myco's)
+
+## Whose key
+
+- `account`, or no `identity`: the identity the user presents to this
+  napplet (NAP-IDENTITY). That is the user's account only if the user chose
+  it for this napplet.
+- `ephemeral`: a fresh key for the session. The signer is never asked
+  anything, not even its key.
+
+## Admission
+
+- A peer that asks to join is a `request`. At most 16 wait at once; more
+  are not asked about.
+- Its offer is held encrypted until the napplet answers: nothing is
+  decrypted, and no signer is asked, for a peer not let in.
+- A refused peer gets one `disconnect` with `reason: rejected` and nothing
+  else, and is not asked about again in that session. Its napplet sees
+  `failed: rejected`.
+- An admission lasts while the peer is joined. A peer that leaves and comes
+  back asks again.
+- `admit(pubkey, false)` on a joined peer removes it.
+- The runtime checks admission too: a peer the napplet did not let in never
+  joins, whatever the transport reports.
 
 Not built: media tracks. Data channels only.
 
@@ -54,6 +76,30 @@ phone and a browser running paja can reach each other:
   `{version, signalId, channel, protocol, description: {type, sdp}}`
 - The lower public key offers. No trickle: the description carries every
   candidate.
+
+Myco adds tags to `connect` and `disconnect`. Other runtimes ignore them,
+and a signal without them is read as before:
+
+- `c`: the channel and protocol, hashed. Presence for another channel
+  between the same keys is not for this session.
+- `n`: which session of ours this is. A joined peer that announces a new
+  one has come back (a reload), and its old connection is replaced.
+- `s` on `disconnect`: the signal ids of the connections it ends. Closing
+  one session never ends another between the same keys.
+- `reason: rejected` on the `disconnect` sent to a refused peer.
+
+## Liveness
+
+- An offer is sent again (2 s, 4 s, …) until it is answered. A repeated
+  offer is answered again, so a lost answer heals too.
+- A connection that has not joined after 30 s is given up:
+  `failed: timeout`. Its place in the session is free again.
+- A new offer from a peer we have replaces the old connection.
+- A joined peer that is lost re-announces at once, so the two meet again.
+- Offers, answers and disconnects older than the session are ignored: none
+  from an earlier session can be replayed into this one.
+- Strangers cost little: one `connect` reply per peer, at most 30 a minute;
+  at most 32 signals handled at once; each signal verified once.
 
 Myco adds `ordered` and `maxRetransmits` to an offer when the channel is
 not ordered and reliable. Other runtimes ignore them.
@@ -72,7 +118,8 @@ Each connection offers ICE every path it has:
 - the phone's own interfaces (Wi-Fi, mobile data)
 - **the FIPS mesh**: a UDP socket on Myco's own network stack, so no VPN.
   Its `fd…` address is one more host candidate.
-- an internet address from STUN, for games online
+- an internet address from STUN, for games online (never in a
+  neighborhood: no STUN server is asked there)
 
 **FIPS goes first.** The mesh candidate keeps the top host priority; every
 other host candidate goes out at half. ICE waits 500 ms before picking a
@@ -85,21 +132,42 @@ the mesh address is already the one to dial.
 What goes out is tidied: each candidate once, none on an unspecified
 address (`::`, `0.0.0.0`).
 
+### What the addresses tell a peer
+
+Candidates go only to admitted peers, but they are addresses:
+
+- The mesh address comes from the node's key, so it names this device for
+  good. It is offered in a neighborhood, and in a session signed with the
+  account (which names the user anyway). An ephemeral session never offers
+  it.
+- The phone's own interface addresses go to every admitted peer, as in any
+  WebRTC call. A napplet that meets strangers should use
+  `admission: "napplet"` or a `peers` list.
+- Room names are shared with every runtime (paja too): any napplet that
+  knows a room's name can join it. A napplet scopes its rooms with a
+  `channel`, a `peers` list or admission.
+
 ## Timing
 
 - A description goes out once gathering is done, or after **300 ms** in a
   neighborhood (its peers are on the mesh or the local network, so a STUN
   answer adds nothing) and **2 s** online.
 - A `send` is answered on the window's main thread, without queueing,
-  whenever Rust can take it at once. Otherwise it waits in the window's
-  queue like any other call. Sends never overtake each other.
-- While a WebRTC game is on screen, Myco asks Android for low-latency Wi-Fi.
+  whenever Rust can take it at once: only locks that are free are taken.
+  Otherwise it waits in the window's WebRTC lane, in order with `close` and
+  `admit`. Nothing overtakes a call already in the lane.
+- While a WebRTC session is open and its window is on screen, Myco asks
+  Android for low-latency Wi-Fi.
 
 ## Limits
 
 - 4 sessions per window, 8 peers per session
 - 64 KiB per message
-- Sessions end with the window
+- 1 MiB waiting for one peer: past that, `send` skips it (and says
+  `peer unavailable` when it reaches no one)
+- Sessions end with the window, when `webrtc` is taken back, and (for a
+  neighborhood session) when `neighbor` is
+- An `open` the napplet stopped waiting for is closed when it completes
 
 ## Grants
 
