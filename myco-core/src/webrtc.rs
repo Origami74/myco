@@ -4,8 +4,14 @@
 //! this is the carrying. One [`Session`] per `webrtc.open`, one webrtc-rs
 //! peer connection per peer in it.
 //!
-//! Signaling is kind 25050, in the shape Kehto's paja speaks (the only other
-//! implementation), so a napplet in Myco and one in a browser meet:
+//! Signaling is kind 25050 in two formats. A session over relays speaks both,
+//! and answers each peer in the one it used:
+//!
+//! - **NIP-100's shape**, as Kehto's paja speaks it by default (below).
+//! - **`soy-rtc/1`**, as napplet.soy and kernl speak it ([`soy`]): for a
+//!   reliable, ordered session of a napplet whose author is known.
+//!
+//! The NIP-100 shape:
 //!
 //! - `connect` / `disconnect`: plaintext presence, `p`-tagged to the peers
 //!   the scope names, `r`-tagged with `sha256(room)` for a room.
@@ -237,6 +243,7 @@ const MAX_RELAYS: usize = 12;
 pub(crate) const DEFAULT_STUN: &[&str] = &["stun:stun.cloudflare.com:3478"];
 
 mod fips_socket;
+mod soy;
 
 /// The mesh stack to put a FIPS socket on, when there is one.
 pub(crate) type MeshStack = Arc<dyn Fn() -> Option<fips_host::netstack::Netstack> + Send + Sync>;
@@ -256,6 +263,9 @@ pub(crate) struct CoreWebrtc {
     neighbors: Option<Arc<dyn NeighborHost>>,
     /// [`HANDSHAKE_TIMEOUT`], shorter in tests.
     handshake_timeout: Duration,
+    /// Whether sessions speak the NIP-100 shape. Off only in tests, to
+    /// check `soy-rtc/1` on its own.
+    nip100: bool,
 }
 
 impl CoreWebrtc {
@@ -274,6 +284,7 @@ impl CoreWebrtc {
             mesh: Arc::new(|| None),
             neighbors: None,
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            nip100: true,
         }
     }
 
@@ -297,6 +308,13 @@ impl CoreWebrtc {
     }
 
     /// Bind peer connections here instead of every interface.
+    /// Speak only `soy-rtc/1`, as napplet.soy and kernl do.
+    #[cfg(test)]
+    pub(crate) fn soy_only(mut self) -> Self {
+        self.nip100 = false;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn bound_to(mut self, addrs: &[&str]) -> Self {
         self.udp_addrs = addrs.iter().map(|a| a.to_string()).collect();
@@ -539,6 +557,18 @@ impl WebrtcTransport for CoreWebrtc {
         // a session that hides who signs it.
         let mesh_path = in_neighborhood || identity == IdentityMode::Account;
         let channel_tag = channel_tag(&spec.channel, spec.protocol.as_deref());
+        // `soy-rtc/1` too, so napplet.soy and kernl meet this session.
+        let soy_channel = soy::channel(&spec);
+        let soy_wire = match (&route, soy::namespace(&spec)) {
+            (Route::Relays(_), Some(ns)) if soy::carries(&spec) => Some(soy::wire(
+                &ns,
+                &me.to_hex(),
+                &spec.scope,
+                &soy_channel,
+                spec.protocol.as_deref(),
+            )),
+            _ => None,
+        };
         let session = Arc::new(Session {
             me,
             key,
@@ -553,7 +583,10 @@ impl WebrtcTransport for CoreWebrtc {
             mesh_path,
             channel_tag,
             nonce: uuid_like(),
+            soy_wire,
+            soy_channel,
             handshake_timeout: self.handshake_timeout,
+            nip100: self.nip100,
             events,
             closed: AtomicBool::new(false),
             state: Mutex::new(State::default()),
@@ -620,7 +653,16 @@ impl WebrtcTransport for CoreWebrtc {
                 });
             }
             None => {
-                let held = self.relays.listen(&listen, vec![filter], deliver).await;
+                let mut filters = vec![filter];
+                if let Some(wire) = &session.soy_wire {
+                    filters.push(
+                        Filter::new()
+                            .kind(Kind::Custom(KIND_SIGNAL))
+                            .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::D), wire)
+                            .since(Timestamp::now() - 10),
+                    );
+                }
+                let held = self.relays.listen(&listen, filters, deliver).await;
                 session
                     .state
                     .lock()
@@ -692,6 +734,11 @@ struct State {
     replies: (u64, u32),
     /// The session each peer last said it is (`n`), at most [`PEER_MEMORY`].
     nonces: HashMap<PublicKey, String>,
+    /// Peers heard in `soy-rtc/1`, with the run (nonce) they said `hello`
+    /// from, at most [`PEER_MEMORY`].
+    soy_peers: HashMap<PublicKey, String>,
+    /// `<key>:<nonce>` of runs replaced by a newer one: ignored.
+    soy_retired: Recent<String>,
     listen: Option<CvmListen>,
 }
 
@@ -709,6 +756,8 @@ impl Default for State {
             seen: Recent::new(SEEN_MEMORY),
             replies: (0, 0),
             nonces: HashMap::new(),
+            soy_peers: HashMap::new(),
+            soy_retired: Recent::new(PEER_MEMORY),
             listen: None,
         }
     }
@@ -730,9 +779,16 @@ struct Session {
     mesh_path: bool,
     /// This session's channel and protocol, as the `c` tag names them.
     channel_tag: String,
-    /// This session, as the `n` tag names it.
+    /// This session, as the `n` tag names it (and `soy-rtc/1`'s `nonce`).
     nonce: String,
+    /// This session's `soy-rtc/1` address, when it can be carried in that
+    /// format too (over relays, reliable and ordered, a known napplet).
+    soy_wire: Option<String>,
+    /// The channel label a `soy-rtc/1` peer uses.
+    soy_channel: String,
     handshake_timeout: Duration,
+    /// Whether this session speaks the NIP-100 shape (always, outside tests).
+    nip100: bool,
     events: LinkEvents,
     closed: AtomicBool,
     state: Mutex<State>,
@@ -813,7 +869,10 @@ impl Session {
                         // session whose peers all left announces again.
                         gap = ANNOUNCE_MAX;
                     } else {
-                        session.publish_presence("connect", None).await;
+                        if session.nip100 {
+                            session.publish_presence("connect", None).await;
+                        }
+                        session.soy_hello().await;
                     }
                 }
                 let Some(session) = weak.upgrade() else {
@@ -910,6 +969,19 @@ impl Session {
         {
             return;
         }
+        if let Some(wire) = &self.soy_wire {
+            let d = event
+                .tags
+                .iter()
+                .find(|t| t.kind().as_str() == "d")
+                .and_then(|t| t.content());
+            if d == Some(wire.as_str()) {
+                return self.on_soy(event).await;
+            }
+        }
+        if !self.nip100 {
+            return;
+        }
         let now = Timestamp::now().as_secs();
         if now.abs_diff(event.created_at.as_secs()) > SIGNAL_MAX_AGE {
             tracing::info!(
@@ -974,6 +1046,198 @@ impl Session {
             }
             _ => {}
         }
+    }
+
+    /// The nonce to answer `peer` at, if it speaks `soy-rtc/1`: heard saying
+    /// `hello`, and not a Myco (which says `connect` with its `n`).
+    fn soy_dialect(&self, peer: &PublicKey) -> Option<String> {
+        let state = self.lock();
+        if state.nonces.contains_key(peer) {
+            return None;
+        }
+        state.soy_peers.get(peer).cloned()
+    }
+
+    /// `soy-rtc/1` presence: plaintext, to the room.
+    async fn soy_hello(&self) {
+        if self.soy_wire.is_some() {
+            self.soy_send("hello", None, None).await;
+        }
+    }
+
+    /// One `soy-rtc/1` signal: `hello` to the room, or an offer or answer
+    /// encrypted to `to` (the peer, and the nonce it is addressed to).
+    async fn soy_send(&self, kind: &str, to: Option<(PublicKey, &str)>, sdp: Option<String>) {
+        let Some(wire) = &self.soy_wire else {
+            return;
+        };
+        let body = soy::Body {
+            v: soy::PROFILE.into(),
+            wire: wire.clone(),
+            nonce: self.nonce.clone(),
+            kind: kind.into(),
+            to: to.map(|(_, nonce)| nonce.to_string()),
+            sdp,
+            realtime: None,
+        };
+        let Ok(plain) = serde_json::to_string(&body) else {
+            return;
+        };
+        let expires = Timestamp::from(Timestamp::now().as_secs() + soy::SIGNAL_LIFETIME_S);
+        let mut tags = vec![
+            Tag::custom(nostr::TagKind::custom("d"), [wire.as_str()]),
+            Tag::expiration(expires),
+        ];
+        let content = match to {
+            Some((peer, _)) => {
+                tags.push(Tag::public_key(peer));
+                let Ok(cipher) = self.key.encrypt(&peer, &plain).await else {
+                    tracing::debug!("webrtc: soy-rtc signal not encrypted");
+                    return;
+                };
+                cipher
+            }
+            None => plain,
+        };
+        self.publish(tags, content).await;
+    }
+
+    /// One `soy-rtc/1` signal for this session (its `d` is ours).
+    async fn on_soy(self: Arc<Self>, event: Event) {
+        let Some(wire) = self.soy_wire.clone() else {
+            return;
+        };
+        let now = Timestamp::now().as_secs();
+        if now.abs_diff(event.created_at.as_secs()) > soy::SIGNAL_LIFETIME_S {
+            return;
+        }
+        let peer = event.pubkey;
+        if !self.allows(&peer) || !self.lock().seen.insert(event.id) {
+            return;
+        }
+        let recipient = event
+            .tags
+            .iter()
+            .find(|t| t.kind().as_str() == "p")
+            .and_then(|t| t.content())
+            .map(str::to_string);
+        if recipient.as_ref().is_some_and(|r| *r != self.me.to_hex()) {
+            return;
+        }
+        let plain = match &recipient {
+            Some(_) => match self.key.decrypt(&peer, &event.content).await {
+                Ok(plain) => plain,
+                Err(_) => return,
+            },
+            None => event.content.clone(),
+        };
+        let Ok(body) = serde_json::from_str::<soy::Body>(&plain) else {
+            return;
+        };
+        if !body.shaped(&wire)
+            || !body.reliable()
+            || self
+                .lock()
+                .soy_retired
+                .contains(&format!("{}:{}", peer.to_hex(), body.nonce))
+        {
+            return;
+        }
+        tracing::debug!(signal = %body.kind, "webrtc: soy-rtc signal received");
+        if recipient.is_none() {
+            if body.kind == "hello" {
+                self.soy_meet(peer, body.nonce).await;
+            }
+            return;
+        }
+        // Addressed: to this run of ours, from the run of theirs we met.
+        let known = self.lock().soy_peers.get(&peer).cloned();
+        let Some(sdp) = body.sdp.filter(|s| s.len() <= soy::MAX_SDP) else {
+            return;
+        };
+        if known.as_deref() != Some(body.nonce.as_str())
+            || body.to.as_deref() != Some(self.nonce.as_str())
+        {
+            return;
+        }
+        let at = event.created_at.as_secs();
+        let signal_id = format!("{}{}", soy::SIGNAL_ID_PREFIX, body.nonce);
+        let payload = SignalPayload {
+            version: 1,
+            signal_id,
+            channel: self.spec.channel.clone(),
+            protocol: self.spec.protocol.clone(),
+            description: Description {
+                kind: body.kind.clone(),
+                sdp,
+            },
+            ordered: None,
+            max_retransmits: None,
+        };
+        match body.kind.as_str() {
+            // The lower key offers; an offer the wrong way round is not ours.
+            "offer" if peer.to_hex() < self.me.to_hex() => {
+                // Not admitted yet: dropped, not held. It offers again every
+                // few seconds, and is answered once let in.
+                if self.spec.napplet_admits && !self.lock().admitted.contains(&peer) {
+                    return;
+                }
+                self.offered(peer, payload, at).await;
+            }
+            "answer" if self.me.to_hex() < peer.to_hex() => self.on_answer(peer, payload).await,
+            _ => {}
+        }
+    }
+
+    /// A `hello`: a peer in the room, or one that came back as a new run.
+    async fn soy_meet(self: Arc<Self>, peer: PublicKey, nonce: String) {
+        let stale = {
+            let mut state = self.lock();
+            match state.soy_peers.get(&peer).cloned() {
+                Some(known) if known == nonce => return,
+                Some(known) => {
+                    // It reloaded: its old run is gone, and anything that run
+                    // still sends is ignored.
+                    state
+                        .soy_retired
+                        .insert(format!("{}:{known}", peer.to_hex()));
+                    state.soy_peers.insert(peer, nonce);
+                    state.peers.get(&peer).map(|p| p.conn)
+                }
+                None => {
+                    if state.soy_peers.len() >= PEER_MEMORY {
+                        return;
+                    }
+                    state.soy_peers.insert(peer, nonce);
+                    None
+                }
+            }
+        };
+        if let Some(conn) = stale {
+            tracing::info!("webrtc: a soy-rtc peer came back: reconnecting");
+            self.drop_peer(&peer, Some(conn), None).await;
+        }
+        // Say we are here too, once per new run, within the reply budget.
+        let reply = {
+            let mut state = self.lock();
+            let minute = Timestamp::now().as_secs() / 60;
+            if state.replies.0 != minute {
+                state.replies = (minute, 0);
+            }
+            if state.replies.1 >= REPLIES_PER_MINUTE {
+                false
+            } else {
+                state.replies.1 += 1;
+                true
+            }
+        };
+        if reply {
+            self.soy_hello().await;
+        }
+        if self.lock().peers.contains_key(&peer) || self.hold_for_admission(&peer) {
+            return;
+        }
+        self.reach(peer).await;
     }
 
     /// The offer or answer in `event`, if it is one for this session.
@@ -1123,6 +1387,8 @@ impl Session {
     async fn reach(self: Arc<Self>, peer: PublicKey) {
         if self.me.to_hex() < peer.to_hex() {
             self.offer(peer).await;
+        } else if self.soy_dialect(&peer).is_some() || !self.nip100 {
+            // It offers; our `hello` already told it we are here.
         } else {
             let reply = {
                 let mut state = self.lock();
@@ -1143,7 +1409,14 @@ impl Session {
         }
     }
 
-    fn channel_init(&self) -> RTCDataChannelInit {
+    fn channel_init(&self, soy: bool) -> RTCDataChannelInit {
+        if soy {
+            // `soy-rtc/1`: reliable, ordered, and no protocol on the channel.
+            return RTCDataChannelInit {
+                ordered: true,
+                ..Default::default()
+            };
+        }
         RTCDataChannelInit {
             ordered: self.spec.ordered,
             max_retransmits: self
@@ -1338,6 +1611,11 @@ impl Session {
             candidates = %candidate_lines(&desc.sdp),
             "webrtc: description sent"
         );
+        if let Some(to) = signal_id.strip_prefix(soy::SIGNAL_ID_PREFIX) {
+            return self
+                .soy_send(&kind, Some((peer, to)), Some(shape_candidates(&desc.sdp)))
+                .await;
+        }
         let payload = SignalPayload {
             version: 1,
             signal_id: signal_id.to_string(),
@@ -1367,7 +1645,12 @@ impl Session {
             return;
         };
         let made = self.new_pc(peer, conn).await;
-        let signal_id = uuid_like();
+        // A `soy-rtc/1` peer's connection is named by its nonce.
+        let soy = self.soy_dialect(&peer);
+        let signal_id = match &soy {
+            Some(nonce) => format!("{}{nonce}", soy::SIGNAL_ID_PREFIX),
+            None => uuid_like(),
+        };
         let Some((pc, gathered)) = made else {
             self.settle(peer, conn, None);
             return;
@@ -1380,8 +1663,13 @@ impl Session {
                 .drop_peer(&peer, Some(conn), Some("ice failed"))
                 .await
         };
+        let label = if soy.is_some() {
+            &self.soy_channel
+        } else {
+            &self.spec.channel
+        };
         let Ok(dc) = pc
-            .create_data_channel(&self.spec.channel, Some(self.channel_init()))
+            .create_data_channel(label, Some(self.channel_init(soy.is_some())))
             .await
         else {
             return failed(self).await;
@@ -1722,6 +2010,7 @@ impl Session {
                 state.admitted.remove(peer);
                 state.acked.remove(peer);
                 state.nonces.remove(peer);
+                state.soy_peers.remove(peer);
             }
             gone
         };
@@ -1889,9 +2178,13 @@ impl PeerConnectionEventHandler for PeerHandler {
         // Only the channel this session is for; anything else is closed.
         let label = dc.label().await.unwrap_or_default();
         let protocol = dc.protocol().await.unwrap_or_default();
-        if label != session.spec.channel
-            || protocol != session.spec.protocol.clone().unwrap_or_default()
-        {
+        let ours = label == session.spec.channel
+            && protocol == session.spec.protocol.clone().unwrap_or_default();
+        // A `soy-rtc/1` peer's channel: its label, no protocol.
+        let soy = session.lock().soy_peers.contains_key(&self.peer)
+            && label == session.soy_channel
+            && protocol.is_empty();
+        if !ours && !soy {
             let _ = dc.close().await;
             return;
         }

@@ -793,3 +793,74 @@ fn candidates_go_out_once_without_unspecified_and_mesh_first() {
     );
     assert!(out.starts_with("v=0\r\n"));
 }
+
+/// A napplet with a known author: one `soy-rtc/1` can name.
+fn soy_spec(scope: Scope) -> OpenSpec {
+    let mut s = spec(scope);
+    s.napplet.author = "bbb5dda0e15567979f0543407bdc2033d6f0bbb30f72512a981cfdb2f09e2747".into();
+    s
+}
+
+/// Two sessions that speak only `soy-rtc/1` (as napplet.soy and kernl do)
+/// meet in a room and carry a message: hello, offer and answer addressed by
+/// nonce, the channel labelled with no protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_soy_rtc_sessions_meet() {
+    let relay = Arc::new(Relay::default());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let soy = |keys: &Keys| {
+        let d = device(&relay, keys);
+        Device {
+            core: d.core.soy_only(),
+            signer: d.signer,
+        }
+    };
+    let (da, db) = (soy(&ka), soy(&kb));
+    let mut a = open(&da, soy_spec(room("r1"))).await;
+    let mut b = open(&db, soy_spec(room("r1"))).await;
+    wait_for(&mut a, 20, joined).await;
+    wait_for(&mut b, 20, joined).await;
+
+    a.link.send(Payload::Text("\"hi\"".into())).unwrap();
+    let got = wait_for(&mut b, 5, |e| matches!(e, LinkEvent::Received { .. })).await;
+    assert_eq!(
+        got,
+        LinkEvent::Received {
+            from: ka.public_key().to_hex(),
+            payload: Payload::Text("\"hi\"".into())
+        }
+    );
+    // Only `soy-rtc/1` went out: nothing with a NIP-100 `type`.
+    for keys in [&ka, &kb] {
+        assert!(relay.sent_by(keys).iter().all(|(kind, _)| kind.is_empty()));
+    }
+}
+
+/// A Myco session (both formats) and one that speaks only `soy-rtc/1` meet:
+/// Myco answers the newcomer in its format.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn myco_meets_a_soy_rtc_only_shell() {
+    let relay = Arc::new(Relay::default());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let da = device(&relay, &ka);
+    let db = {
+        let d = device(&relay, &kb);
+        Device {
+            core: d.core.soy_only(),
+            signer: d.signer,
+        }
+    };
+    let mut a = open(&da, soy_spec(room("r1"))).await;
+    let mut b = open(&db, soy_spec(room("r1"))).await;
+    wait_for(&mut a, 20, joined).await;
+    wait_for(&mut b, 20, joined).await;
+    b.link.send(Payload::Text("1".into())).unwrap();
+    let got = wait_for(&mut a, 5, |e| matches!(e, LinkEvent::Received { .. })).await;
+    assert_eq!(
+        got,
+        LinkEvent::Received {
+            from: kb.public_key().to_hex(),
+            payload: Payload::Text("1".into())
+        }
+    );
+}

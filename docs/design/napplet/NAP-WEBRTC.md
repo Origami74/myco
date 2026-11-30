@@ -67,8 +67,14 @@ Not built: media tracks. Data channels only.
 
 ## Signaling
 
-Signals are NIP-100 kind 25050, in the shape paja (Kehto) uses, so a Myco
-phone and a browser running paja can reach each other:
+Two formats are in use on kind 25050, and a session over relays speaks
+both, answering each peer in the one it used:
+
+- **NIP-100's shape**, as paja (Kehto) speaks it by default.
+- **`soy-rtc/1`**, as napplet.soy and kernl speak it (and paja's
+  "multiplayer" profile). See below.
+
+The NIP-100 shape:
 
 - `connect` and `disconnect`: plain, with `p` tags and `r` = sha256 of the
   room
@@ -103,6 +109,23 @@ and a signal without them is read as before:
 
 Myco adds `ordered` and `maxRetransmits` to an offer when the channel is
 not ordered and reliable. Other runtimes ignore them.
+
+`soy-rtc/1` (from kernl's implementation, `kernlize/web`):
+
+- The session's address is SHA-256 of JSON `["soy-rtc/1", namespace,
+  ["room", room] or ["direct", <both keys, sorted>], channel, protocol]`.
+  The namespace is the napplet's `<author>:<kind>:<d>`, so the same napplet
+  meets itself in any shell. Events carry it as `d`, with a 60 s
+  `expiration`.
+- A plaintext `hello` with a nonce for this run of the session. A new
+  nonce from a known key is that peer coming back.
+- Offers and answers are NIP-44 to the peer and addressed to its nonce.
+  The lower key offers, again until answered.
+- Reliable, ordered delivery only: the channel has no protocol, and
+  carries JSON text. A session that asks for anything else, or a
+  neighborhood session, speaks only the NIP-100 shape.
+- Where the napplet names no channel, the label is `napplet`, theirs, not
+  Myco's `default`.
 
 Where signals go:
 
