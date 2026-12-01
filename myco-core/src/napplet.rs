@@ -185,6 +185,9 @@ pub(crate) struct LiveNapplet {
     /// The draining end. Behind a lock because one window has one drainer, and
     /// two would split its frames between them.
     drain: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<ToShell>>>,
+    /// Peer payloads waiting in [`Self::outbox`]: what other devices send is
+    /// not theirs to queue without end.
+    peer_bytes: Arc<PeerBytes>,
     /// The version this window opened. See [`NappletHost::newer_version`].
     opened: OpenedVersion,
     /// The secret in this window's blob URLs (`/_blob/<token>/<sha256>`).
@@ -198,6 +201,77 @@ pub(crate) struct LiveNapplet {
     /// Whether this window was told the mesh is off ([`ToShell::MeshOff`]):
     /// once per window.
     mesh_off_told: std::sync::atomic::AtomicBool,
+}
+
+/// The most NAP-WEBRTC payload bytes (`message` and `bytes` events) one
+/// window may have waiting to be drained. Past it, what peers send is dropped
+/// until the window catches up; every other frame (`joined`, `left`,
+/// `closed`, …) is always queued.
+const MAX_QUEUED_PEER_BYTES: usize = 4 * 1024 * 1024;
+
+/// The peer payload bytes queued for one window. See
+/// [`MAX_QUEUED_PEER_BYTES`].
+#[derive(Default)]
+pub(crate) struct PeerBytes(std::sync::atomic::AtomicUsize);
+
+impl PeerBytes {
+    /// How much of the budget `frame` takes: its payload's size, for a
+    /// NAP-WEBRTC `message` or `bytes` event; `None` for anything else.
+    fn weight(frame: &myco_napplet_runtime::seams::Envelope) -> Option<usize> {
+        if frame.msg_type != "webrtc.event" {
+            return None;
+        }
+        let event = frame.field("event")?;
+        match event.get("type")?.as_str()? {
+            "bytes" => Some(event.get("bytes")?.as_str()?.len()),
+            "message" => {
+                struct Count(usize);
+                impl std::io::Write for Count {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        self.0 += buf.len();
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let mut count = Count(0);
+                serde_json::to_writer(&mut count, event.get("payload")?).ok()?;
+                Some(count.0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `frame` may be queued, counting it if so.
+    fn admit(&self, frame: &myco_napplet_runtime::seams::Envelope) -> bool {
+        use std::sync::atomic::Ordering;
+        let Some(weight) = Self::weight(frame) else {
+            return true;
+        };
+        let queued = self.0.fetch_add(weight, Ordering::SeqCst);
+        if queued.saturating_add(weight) > MAX_QUEUED_PEER_BYTES {
+            self.0.fetch_sub(weight, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// `frames` left the queue: their payloads no longer count.
+    fn drained(&self, frames: &[ToShell]) {
+        use std::sync::atomic::Ordering;
+        let weight: usize = frames
+            .iter()
+            .filter_map(|f| match f {
+                ToShell::Napplet { message } => Self::weight(message),
+                _ => None,
+            })
+            .sum();
+        // Every frame weighed here was counted by `admit` on its way in.
+        if weight > 0 {
+            self.0.fetch_sub(weight, Ordering::SeqCst);
+        }
+    }
 }
 
 /// A fresh blob-URL secret: 128 bits from the OS. Also a NAP-FS pick token.
@@ -812,6 +886,8 @@ impl NappletHost {
         // rather than answering it in the subscribe call's reply.
         let (outbox, drain) = mpsc::unbounded_channel();
         let push_to = outbox.clone();
+        let peer_bytes = Arc::new(PeerBytes::default());
+        let budget = peer_bytes.clone();
         let rt = tokio::runtime::Handle::current();
         let session = Session::new(
             NappletIdentity::from(&resolved),
@@ -820,6 +896,10 @@ impl NappletHost {
         .with_ledger(self.ledger_for(addr))
         .with_streamer(myco_napplet_runtime::Streamer {
             push: Arc::new(move |frame| {
+                if !budget.admit(&frame) {
+                    tracing::debug!("napplet window behind on peer payloads; one dropped");
+                    return;
+                }
                 // A closed window's receiver is gone; what it was owed goes
                 // nowhere, which is what closing means.
                 let _ = push_to.send(ToShell::to_napplet(frame));
@@ -855,6 +935,7 @@ impl NappletHost {
                 artifact,
                 outbox,
                 drain: Arc::new(tokio::sync::Mutex::new(drain)),
+                peer_bytes,
                 opened: OpenedVersion {
                     addr: addr.clone(),
                     created_at: event.created_at,
@@ -1322,10 +1403,10 @@ impl NappletHost {
         // Every window polls here, so a payload nobody claimed is answered
         // for within one poll of expiring.
         self.sweep_intents(std::time::Instant::now());
-        let drain = {
+        let (drain, peer_bytes) = {
             let sessions = self.sessions.lock().unwrap();
             match sessions.get(session_id) {
-                Some(live) => live.drain.clone(),
+                Some(live) => (live.drain.clone(), live.peer_bytes.clone()),
                 None => return Vec::new(),
             }
         };
@@ -1341,6 +1422,7 @@ impl NappletHost {
             }
         }
         drop(drain);
+        peer_bytes.drained(&out);
         self.reveal(out).await
     }
 
@@ -5530,5 +5612,43 @@ mod mesh_off {
         let relay = Envelope::new("relay.publish")
             .with_field("event", json!({ "kind": 1, "content": ADDR, "tags": [] }));
         assert!(names(relay).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod peer_bytes {
+    use super::*;
+    use myco_napplet_runtime::seams::Envelope;
+    use serde_json::json;
+
+    fn event(event: serde_json::Value) -> Envelope {
+        Envelope::new("webrtc.event").with_field("event", event)
+    }
+
+    #[test]
+    fn peer_payloads_stop_at_the_cap_and_resume_once_drained() {
+        let budget = PeerBytes::default();
+        let chunk = "A".repeat(64 * 1024);
+        let bytes =
+            || event(json!({ "type": "bytes", "sessionId": "s", "from": "p", "bytes": chunk }));
+        let fits = MAX_QUEUED_PEER_BYTES / chunk.len();
+        for _ in 0..fits {
+            assert!(budget.admit(&bytes()));
+        }
+        assert!(!budget.admit(&bytes()), "past the cap");
+        let message =
+            event(json!({ "type": "message", "sessionId": "s", "from": "p", "payload": [1] }));
+        assert!(!budget.admit(&message));
+        // What a peer's presence says is never dropped.
+        for state in ["joined", "left"] {
+            let e =
+                event(json!({ "type": "peer", "sessionId": "s", "pubkey": "p", "state": state }));
+            assert!(budget.admit(&e));
+        }
+        assert!(budget.admit(&event(json!({ "type": "closed", "sessionId": "s" }))));
+        // Drained, there is room again.
+        budget.drained(&[ToShell::to_napplet(bytes())]);
+        assert!(budget.admit(&bytes()));
+        assert!(!budget.admit(&message));
     }
 }

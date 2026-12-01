@@ -188,6 +188,10 @@ Candidates go only to admitted peers, but they are addresses:
 - 64 KiB per message
 - 1 MiB waiting for one peer: past that, `send` skips it (and says
   `peer unavailable` when it reaches no one)
+- 4 MiB of received payloads waiting for one window: past that, `message`
+  and `bytes` are dropped until it catches up. Peer and session events
+  never are.
+- A `request` waits at most 5 minutes, and ends when its peer leaves
 - Sessions end with the window, when `webrtc` is taken back, and (for a
   neighborhood session) when `neighbor` is
 - An `open` the napplet stopped waiting for is closed when it completes
