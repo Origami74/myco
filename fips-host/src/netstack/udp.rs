@@ -217,6 +217,10 @@ impl Shared {
 
 /// A UDP socket on the stack's mesh address. Reaches mesh addresses only.
 /// The port is freed when it is dropped.
+///
+/// One reader at a time: the inbox keeps a single waker, so of two tasks
+/// waiting in [`poll_recv_from`](Self::poll_recv_from) at once only the last
+/// to register is woken.
 pub struct UdpSocket {
     shared: Arc<Shared>,
     port: u16,
