@@ -424,6 +424,68 @@ impl<T: Hash + Eq + Clone> Recent<T> {
     }
 }
 
+/// What a session remembers of the peers it heard, at most `cap` of them.
+/// When full, the one heard from least recently goes, unless it is in
+/// `keep` (connected, being connected, asked about or admitted): throwaway
+/// keys that said hello once cannot lock real peers out.
+struct Heard<V> {
+    map: HashMap<PublicKey, (V, u64)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl<V> Heard<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            tick: 0,
+            cap,
+        }
+    }
+
+    fn get(&self, peer: &PublicKey) -> Option<&V> {
+        self.map.get(peer).map(|(v, _)| v)
+    }
+
+    fn contains_key(&self, peer: &PublicKey) -> bool {
+        self.map.contains_key(peer)
+    }
+
+    fn remove(&mut self, peer: &PublicKey) {
+        self.map.remove(peer);
+    }
+
+    /// `peer` was heard from again.
+    fn touch(&mut self, peer: &PublicKey) {
+        self.tick += 1;
+        if let Some((_, heard)) = self.map.get_mut(peer) {
+            *heard = self.tick;
+        }
+    }
+
+    /// Remember `value` for `peer`, heard now. False if every place is held
+    /// by a peer in `keep`.
+    fn insert(&mut self, peer: PublicKey, value: V, keep: &HashSet<PublicKey>) -> bool {
+        if !self.map.contains_key(&peer) && self.map.len() >= self.cap {
+            let oldest = self
+                .map
+                .iter()
+                .filter(|(k, _)| !keep.contains(*k))
+                .min_by_key(|(_, (_, heard))| *heard)
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => {
+                    self.map.remove(&k);
+                }
+                None => return false,
+            }
+        }
+        self.tick += 1;
+        self.map.insert(peer, (value, self.tick));
+        true
+    }
+}
+
 /// Who signs this session's signaling.
 enum SigKey {
     User(Arc<dyn Signer>),
@@ -758,13 +820,27 @@ struct State {
     /// `connect` replies this minute: (minute, count).
     replies: (u64, u32),
     /// The session each peer last said it is (`n`), at most [`PEER_MEMORY`].
-    nonces: HashMap<PublicKey, String>,
+    nonces: Heard<String>,
     /// Peers heard in `soy-rtc/1`, with the run (nonce) they said `hello`
     /// from, at most [`PEER_MEMORY`].
-    soy_peers: HashMap<PublicKey, String>,
+    soy_peers: Heard<String>,
     /// `<key>:<nonce>` of runs replaced by a newer one: ignored.
     soy_retired: Recent<String>,
     listen: Option<CvmListen>,
+}
+
+impl State {
+    /// Peers whose memory must not be evicted: connected, being connected,
+    /// asked about, or admitted.
+    fn in_use(&self) -> HashSet<PublicKey> {
+        self.peers
+            .keys()
+            .chain(&self.connecting)
+            .chain(&self.requested)
+            .chain(&self.admitted)
+            .copied()
+            .collect()
+    }
 }
 
 impl Default for State {
@@ -780,8 +856,8 @@ impl Default for State {
             acked: Recent::new(PEER_MEMORY),
             seen: Recent::new(SEEN_MEMORY),
             replies: (0, 0),
-            nonces: HashMap::new(),
-            soy_peers: HashMap::new(),
+            nonces: Heard::new(PEER_MEMORY),
+            soy_peers: Heard::new(PEER_MEMORY),
             soy_retired: Recent::new(PEER_MEMORY),
             listen: None,
         }
@@ -1231,22 +1307,25 @@ impl Session {
     async fn soy_meet(self: Arc<Self>, peer: PublicKey, nonce: String) {
         let stale = {
             let mut state = self.lock();
+            let keep = state.in_use();
             match state.soy_peers.get(&peer).cloned() {
-                Some(known) if known == nonce => return,
+                Some(known) if known == nonce => {
+                    state.soy_peers.touch(&peer);
+                    return;
+                }
                 Some(known) => {
                     // It reloaded: its old run is gone, and anything that run
                     // still sends is ignored.
                     state
                         .soy_retired
                         .insert(format!("{}:{known}", peer.to_hex()));
-                    state.soy_peers.insert(peer, nonce);
+                    state.soy_peers.insert(peer, nonce, &keep);
                     state.peers.get(&peer).map(|p| p.conn)
                 }
                 None => {
-                    if state.soy_peers.len() >= PEER_MEMORY {
+                    if !state.soy_peers.insert(peer, nonce, &keep) {
                         return;
                     }
-                    state.soy_peers.insert(peer, nonce);
                     None
                 }
             }
@@ -1393,9 +1472,8 @@ impl Session {
                 _ => state.peers.get(&peer).is_some_and(|p| at > p.since),
             };
             if let Some(n) = nonce {
-                if state.nonces.len() < PEER_MEMORY || state.nonces.contains_key(&peer) {
-                    state.nonces.insert(peer, n);
-                }
+                let keep = state.in_use();
+                state.nonces.insert(peer, n, &keep);
             }
             match state.peers.get(&peer) {
                 // Joined, and it says it is here again: it lost us (reloaded,

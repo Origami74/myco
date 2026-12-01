@@ -1142,3 +1142,26 @@ async fn an_answer_to_no_offer_of_ours_is_not_decrypted() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(signer.decrypts(), 0, "decrypted an answer to nothing");
 }
+
+/// A full memory of peers forgets the one heard from least recently, never
+/// one in use: throwaway hellos cannot lock a real peer out.
+#[test]
+fn heard_forgets_the_least_recent_peer_not_in_use() {
+    let [a, b, c, d] = [(); 4].map(|_| Keys::generate().public_key());
+    let mut heard = Heard::new(2);
+    let none = HashSet::new();
+    assert!(heard.insert(a, "1", &none));
+    assert!(heard.insert(b, "1", &none));
+    heard.touch(&a);
+    // `b` was heard least recently.
+    assert!(heard.insert(c, "1", &none));
+    assert!(heard.contains_key(&a) && !heard.contains_key(&b) && heard.contains_key(&c));
+    // `a` is the oldest now, but in use: `c` goes.
+    let keep: HashSet<_> = [a].into();
+    assert!(heard.insert(d, "1", &keep));
+    assert!(heard.contains_key(&a) && !heard.contains_key(&c) && heard.contains_key(&d));
+    // Everyone in use: nothing new is remembered.
+    let keep: HashSet<_> = [a, d].into();
+    assert!(!heard.insert(b, "1", &keep));
+    assert_eq!(heard.get(&a), Some(&"1"));
+}
