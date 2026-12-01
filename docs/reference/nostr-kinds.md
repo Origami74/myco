@@ -37,6 +37,7 @@ cited inline.
 | `10063` | BUD-03 user Blossom servers | Replaceable | discovery hint | **Read** — an app author's list rides along with its manifest lookup, a `blossom:` URL's `as=` author's is fetched when missing; kept in the local relay, tried after a manifest's `server` tags and before the defaults. The user's own drives NAP-UPLOAD |
 | `37516` | neighborhood link offer (Myco's, placeholder number) | Param-replaceable (`d` = `offer`) | neighborhoods (layer 2) | **Published and read** — signed by a link key, exchanged with one linked peer over the link service `:4873`, never stored in the relay |
 | `27235` | NIP-98 HTTP auth | Regular | neighborhoods (layer 2) | **Published and read** — signed by a link key on every link service request after setup; never stored |
+| `25050` | WebRTC signaling (NIP-100 shape and `soy-rtc/1`) | Ephemeral | napplet (NAP-WEBRTC) | **Published and read** — offers, answers and presence for a napplet's direct connections, on the relays it names or live through a neighborhood (one hop to a linked phone, never stored) |
 | `24242` | Blossom auth | Regular | blob store | **Published** — authorises uploads to a custom Blossom server |
 | `37195` | FIPS overlay advert | Param-replaceable (`d`) | FIPS discovery | Future public peering |
 | `21059` | FIPS traversal signaling | Ephemeral | FIPS discovery | Future public peering |

@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that. A connection signs with the identity you give the app, and an app
   that asks for a throwaway identity never reveals this phone's mesh
   address.
+- **Turn the mesh on from an app.** When an app sends into Nearby while
+  the mesh is off, its window offers to turn the mesh on, once.
 
 - **Share files with someone near you.** Share a photo or any file from
   another app and pick Myco. It's encrypted and kept for the phones in
