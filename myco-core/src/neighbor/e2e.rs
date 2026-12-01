@@ -2048,3 +2048,45 @@ async fn a_burst_of_signals_arrives_whole_and_in_order() {
     .await;
     assert_eq!(got, sent, "every signal, in order");
 }
+
+/// Pushes to one link in one neighborhood use one socket whatever their hop
+/// count: with all but one of the link's sockets taken, events at mixed
+/// hop counts all reach the peer, in the order they were pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_at_any_hop_count_share_one_socket() {
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.all().remove(0);
+    let url = super::wire::scoped(&super::wire::relay_urls(&link)[0], id, 0);
+    let mut held = Vec::new();
+    for _ in 1..super::link::MAX_RELAY_SOCKETS {
+        held.push(super::wire::open(&link, &url).await.unwrap());
+    }
+    let mut live = alice.neighbors.live_events();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sent: Vec<String> = (0..6).map(|i| format!("post {i}")).collect();
+    for (i, text) in sent.iter().enumerate() {
+        let tx = tx.clone();
+        super::wire::push(
+            &link,
+            id,
+            [0, 2, 1][i % 3],
+            note(text),
+            Duration::from_secs(20),
+            move |took| {
+                let _ = tx.send(took.unwrap_or(false));
+            },
+        );
+    }
+    for _ in &sent {
+        let took = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(matches!(took, Ok(Some(true))), "taken: {took:?}");
+    }
+    let mut got = Vec::new();
+    while let Ok(kept) = live.try_recv() {
+        if kept.n == id {
+            got.push(kept.event.content.clone());
+        }
+    }
+    assert_eq!(got, sent, "every post, in order");
+}

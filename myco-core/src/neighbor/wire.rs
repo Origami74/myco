@@ -170,13 +170,16 @@ pub async fn send(link: &Link, n: NeighborhoodId, ttl: u8, event: &Event) -> any
     Err(last)
 }
 
-/// Events waiting to be sent per link, neighborhood and hop count. Past it a
-/// push fails at once.
+/// Events waiting to be sent per link and neighborhood. Past it a push fails
+/// at once.
 pub const PUSH_QUEUE: usize = 256;
 /// Events sent on a push socket and not yet answered.
 const PUSH_WINDOW: usize = 32;
-/// How long a push socket with nothing to send stays open.
-const PUSH_IDLE: Duration = Duration::from_secs(10);
+/// How long a push socket with nothing to send stays open: short, so it
+/// gives its slot of the link's [`MAX_RELAY_SOCKETS`] back soon.
+///
+/// [`MAX_RELAY_SOCKETS`]: super::link::MAX_RELAY_SOCKETS
+const PUSH_IDLE: Duration = Duration::from_secs(2);
 
 /// What a push's caller hears: `Ok(true)` when the peer took the event.
 pub type Pushed = Box<dyn FnOnce(anyhow::Result<bool>) + Send>;
@@ -184,12 +187,14 @@ pub type Pushed = Box<dyn FnOnce(anyhow::Result<bool>) + Send>;
 /// Send `event` into `n` over `link`, with `ttl` hops left for the peer to
 /// pass it on, without waiting: `done` hears how it went.
 ///
-/// Every push to one link in one neighborhood with the same `ttl` goes over
-/// one socket, in order, paced under the peer's frame limit, the next sent
-/// before the last is answered. A socket that fails or is refused (a `429`
-/// when the link's sockets are all in use) is opened again with a backoff,
-/// and what it had not had answered is sent again, until `within` has
-/// passed since the push. The socket closes after [`PUSH_IDLE`] with
+/// Every push to one link in one neighborhood goes over one socket, in
+/// order, paced under the peer's frame limit, the next sent before the last
+/// is answered. The hop count is the socket's (`ttl` in its URL): a push
+/// with another `ttl` waits for what was sent to be answered, then the
+/// socket is opened again with it. A socket that fails or is refused (a
+/// `429` when the link's sockets are all in use) is opened again with a
+/// backoff, and what it had not had answered is sent again, until `within`
+/// has passed since the push. The socket closes after [`PUSH_IDLE`] with
 /// nothing to send. A peer takes the same event twice as once.
 pub fn push(
     link: &Link,
@@ -202,9 +207,9 @@ pub fn push(
     pusher::push(
         link,
         n,
-        ttl,
         pusher::Item {
             event,
+            ttl,
             deadline: tokio::time::Instant::now() + within,
             done: Some(Box::new(done)),
         },
@@ -230,6 +235,8 @@ mod pusher {
 
     pub(super) struct Item {
         pub(super) event: Event,
+        /// Hops left for the peer to pass it on.
+        pub(super) ttl: u8,
         pub(super) deadline: Instant,
         pub(super) done: Option<Pushed>,
     }
@@ -242,7 +249,9 @@ mod pusher {
         }
     }
 
-    type Key = (String, NeighborhoodId, u8);
+    /// One socket per link and neighborhood, whatever the hop count: a
+    /// link's sockets are few, and one socket keeps its pushes in order.
+    type Key = (String, NeighborhoodId);
 
     struct Pusher {
         id: u64,
@@ -262,8 +271,8 @@ mod pusher {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn push(link: &Link, n: NeighborhoodId, ttl: u8, item: Item) {
-        let key = (link.id.clone(), n, ttl);
+    pub(super) fn push(link: &Link, n: NeighborhoodId, item: Item) {
+        let key = (link.id.clone(), n);
         let mut pushers = lock();
         let item = match pushers.get(&key) {
             Some(p) => {
@@ -388,8 +397,10 @@ mod pusher {
     /// Own one push socket: send what comes, in order, until nothing has
     /// come for [`PUSH_IDLE`].
     async fn run(key: Key, id: u64, link: Arc<Mutex<Link>>, mut rx: mpsc::Receiver<Item>) {
-        let (_, n, ttl) = key.clone();
+        let (_, n) = key.clone();
         let mut ws: Option<Socket> = None;
+        // The hop count `ws` was opened with.
+        let mut ttl = 0u8;
         // Not yet sent, and sent but not answered: together in push order.
         let mut todo: VecDeque<Item> = VecDeque::new();
         let mut unacked: VecDeque<Item> = VecDeque::new();
@@ -406,8 +417,16 @@ mod pusher {
             if !taking && !pending {
                 break;
             }
+            // The next has another hop count: once all sent is answered,
+            // the socket gives way to one opened with it.
+            if unacked.is_empty() && todo.front().is_some_and(|i| i.ttl != ttl) {
+                if let Some(mut socket) = ws.take() {
+                    let _ = socket.close(None).await;
+                }
+            }
             if ws.is_none() && !todo.is_empty() && retry_at <= now {
                 let until = todo.iter().map(|i| i.deadline).min().unwrap_or(now);
+                ttl = todo.front().map_or(0, |i| i.ttl);
                 let current = link.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 match tokio::time::timeout_at(until, open_any(&current, n, ttl)).await {
                     Ok(Ok(socket)) => {
@@ -463,7 +482,7 @@ mod pusher {
                     }
                     Some(Ok(_)) => {}
                 },
-                _ = tokio::time::sleep_until(send_at), if ws.is_some() && !todo.is_empty() => {
+                _ = tokio::time::sleep_until(send_at), if ws.is_some() && todo.front().is_some_and(|i| i.ttl == ttl) => {
                     let Some(item) = todo.pop_front() else { continue };
                     let Some(socket) = ws.as_mut() else {
                         todo.push_front(item);

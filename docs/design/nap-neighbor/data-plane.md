@@ -54,9 +54,11 @@ ws://<npub>.fips:4873/nh/{pk}/relay?n=<neighborhood id>&ttl=<hops>
 - `EVENT` is kept once and passed on to the other links carrying `n` while
   `ttl > 0` and policy allows. With relay writes off, it gets `OK false`
   `"restricted: …"`.
-- Sends to one link share one connection per neighborhood and hop count:
-  sent in order, paced under the peer's frame limit, and closed after 10 s
-  with nothing to send. A refused (`429`) or dropped connection is opened
+- Sends to one link share one connection per neighborhood: sent in order,
+  paced under the peer's frame limit, and closed after 2 s with nothing to
+  send. The hop count is the connection's (`ttl` in its URL): a send with
+  another one waits for what was sent to be answered, then the connection
+  is opened again with it. A refused (`429`) or dropped connection is opened
   again with a backoff and what was not answered is sent again, for up to
   20 s per event (10 s for a signal). At most 256 wait per link.
 - A one-off pull uses its own connection, with a 20 s cap. It reads at most
