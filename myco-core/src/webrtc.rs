@@ -2138,29 +2138,53 @@ impl Session {
             }
             _ => None,
         });
-        let candidate = |id: &str| {
+        // Candidate entries are named `RTC…IceCandidate_<id>`; the pair
+        // names the bare `<id>`.
+        let find = |id: &str| {
             report.iter().find_map(|e| match e {
                 RTCStatsReportEntry::LocalCandidate(c)
                 | RTCStatsReportEntry::RemoteCandidate(c)
-                    // Candidate entries are named `RTC…IceCandidate_<id>`;
-                    // the pair names the bare `<id>`.
                     if c.stats.id == id || c.stats.id.ends_with(&format!("_{id}")) =>
                 {
-                    Some(format!(
-                        "{:?} {}:{}",
-                        c.candidate_type,
-                        c.address.clone().unwrap_or_default(),
-                        c.port
-                    ))
+                    Some(c)
                 }
                 _ => None,
             })
+        };
+        // With its address: for the debug log only.
+        let candidate = |id: &str| {
+            find(id).map(|c| {
+                format!(
+                    "{:?} {}:{}",
+                    c.candidate_type,
+                    c.address.clone().unwrap_or_default(),
+                    c.port
+                )
+            })
+        };
+        // Only what kind of path: `mesh`, or the candidate type.
+        let kind = |id: &str| {
+            find(id).map_or_else(
+                || "?".to_string(),
+                |c| {
+                    let mesh = c
+                        .address
+                        .as_deref()
+                        .and_then(|a| a.parse::<std::net::Ipv6Addr>().ok())
+                        .is_some_and(|ip| fips_host::netstack::is_mesh(&ip));
+                    if mesh {
+                        "mesh".to_string()
+                    } else {
+                        format!("{:?}", c.candidate_type).to_lowercase()
+                    }
+                },
+            )
         };
         for p in report.iter().filter_map(|e| match e {
             RTCStatsReportEntry::IceCandidatePair(p) if p.current_round_trip_time > 0.0 => Some(p),
             _ => None,
         }) {
-            tracing::info!(
+            tracing::debug!(
                 rtt_ms = (p.current_round_trip_time * 1000.0).round() as u64,
                 local = candidate(&p.local_candidate_id)
                     .unwrap_or_else(|| p.local_candidate_id.clone()),
@@ -2179,11 +2203,16 @@ impl Session {
         tracing::info!(
             joined_ms = self.opened.elapsed().as_millis() as u64,
             rtt_ms = (pair.current_round_trip_time * 1000.0).round() as u64,
+            local = %kind(&pair.local_candidate_id),
+            remote = %kind(&pair.remote_candidate_id),
+            "webrtc: connected"
+        );
+        tracing::debug!(
             local = candidate(&pair.local_candidate_id)
                 .unwrap_or_else(|| pair.local_candidate_id.clone()),
             remote = candidate(&pair.remote_candidate_id)
                 .unwrap_or_else(|| pair.remote_candidate_id.clone()),
-            "webrtc: connected"
+            "webrtc: connected over"
         );
     }
 
