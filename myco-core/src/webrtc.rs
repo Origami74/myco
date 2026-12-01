@@ -2386,6 +2386,13 @@ impl WebrtcLink for SessionLink {
         let Ok(peer) = PublicKey::from_hex(pubkey) else {
             return;
         };
+        if !accept {
+            // Removed now: a `send` right after this call must not reach it,
+            // while the rest (closing, telling it) runs later.
+            if let Some(p) = self.0.lock().peers.get_mut(&peer) {
+                p.tx = None;
+            }
+        }
         let session = self.0.clone();
         self.0
             .rt

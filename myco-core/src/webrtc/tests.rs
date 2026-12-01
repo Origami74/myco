@@ -1384,3 +1384,22 @@ async fn an_offer_for_one_session_is_answered_by_that_one_only() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(answers(), 1, "both sessions answered");
 }
+
+/// A joined peer the napplet turns away gets nothing sent after that
+/// call, though its connection closes later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_peer_is_sent_nothing_after_the_call() {
+    let relay = Arc::new(Relay::default());
+    let (ka, kb) = (Keys::generate(), Keys::generate());
+    let (da, db) = (device(&relay, &ka), device(&relay, &kb));
+    let mut a = open(&da, spec(room("r1"))).await;
+    let mut b = open(&db, spec(room("r1"))).await;
+    wait_for(&mut a, 20, joined).await;
+    wait_for(&mut b, 20, joined).await;
+    a.link.admit(&kb.public_key().to_hex(), false);
+    assert_eq!(
+        a.link.send(Payload::Text("1".into())),
+        Err(PEER_UNAVAILABLE)
+    );
+    quiet(&mut b, 500, |e| matches!(e, LinkEvent::Received { .. })).await;
+}
