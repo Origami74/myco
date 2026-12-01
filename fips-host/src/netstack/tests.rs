@@ -526,14 +526,20 @@ async fn udp_datagrams_cross_between_two_stacks() {
     assert_eq!(got, b"ping");
     assert_eq!(from, sa.local_addr());
 
-    // A datagram a few times the MTU travels whole: FIPS fragments, not us.
-    let big = vec![7u8; 4000];
+    // The largest datagram that fits one minimum-MTU packet travels whole.
+    let big = vec![7u8; UDP_MAX_PAYLOAD];
     sb.send_to(&big, from).unwrap();
     let (got, _) = tokio::time::timeout(WAIT, sa.recv_from())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(got, big);
+    // One byte more is refused: FIPS would answer it with a Packet Too Big
+    // this stack never reads, and nothing here fragments.
+    let err = sb
+        .send_to(&vec![7u8; UDP_MAX_PAYLOAD + 1], from)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
 
 #[tokio::test]

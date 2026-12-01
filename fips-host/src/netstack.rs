@@ -47,9 +47,11 @@
 //! for its own dials, which ends the dial at once
 //! ([`io::ErrorKind::HostUnreachable`]). No path-MTU discovery: the stack sends
 //! at most [`IPV6_MIN_MTU`]-byte packets, which FIPS carries over any path
-//! (fragmenting where a path is narrower). TIME-WAIT is not kept: a closed
-//! socket is freed as soon as its close completes, as the ephemeral ports
-//! rotate through a range of several thousand before one is reused.
+//! (fragmenting where a path is narrower). A UDP datagram must fit one such
+//! packet ([`UDP_MAX_PAYLOAD`]): the stack neither fragments nor reassembles.
+//! TIME-WAIT is not kept: a closed socket is freed as soon as its close
+//! completes, as the ephemeral ports rotate through a range of several
+//! thousand before one is reused.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
@@ -1080,7 +1082,7 @@ impl TxToken for Tx<'_> {
 }
 
 mod udp;
-pub use udp::{is_mesh, UdpSocket, UDP_QUEUE};
+pub use udp::{is_mesh, UdpSocket, UDP_MAX_PAYLOAD, UDP_QUEUE};
 
 #[cfg(test)]
 mod tests;

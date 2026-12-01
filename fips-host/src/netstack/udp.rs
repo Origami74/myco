@@ -6,6 +6,12 @@
 //! datagram for it straight in, and a reader is woken. Sending writes the
 //! IPv6 and UDP headers and hands the packet to the stack's egress.
 //!
+//! A datagram goes out whole in one packet of at most [`IPV6_MIN_MTU`]
+//! bytes, or not at all ([`UDP_MAX_PAYLOAD`]). FIPS answers a bigger packet
+//! with a Packet Too Big this stack never reads, and a packet FIPS split into
+//! fragments on a narrow path arrives as next header 44, which is not taken
+//! here: a datagram that needs reassembly is lost.
+//!
 //! What a peer can do to it: fill one socket's inbox, after which that
 //! socket's next datagrams are dropped (UDP's own contract). A datagram with
 //! a bad length or checksum is dropped too.
@@ -17,10 +23,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use super::Shared;
+use super::{Shared, IPV6_MIN_MTU};
 
 /// Datagrams one socket holds before it drops new ones.
 pub const UDP_QUEUE: usize = 256;
+/// The largest payload [`UdpSocket::send_to`] takes: what fits one
+/// [`IPV6_MIN_MTU`] packet after the IPv6 and UDP headers.
+pub const UDP_MAX_PAYLOAD: usize = IPV6_MIN_MTU - 40 - 8;
 /// IPv6 next-header value for UDP.
 const UDP: u8 = 17;
 /// The hop limit on what the stack sends.
@@ -253,12 +262,19 @@ impl UdpSocket {
     }
 
     /// Send one datagram. Only mesh addresses (`fd00::/8`) are reachable:
-    /// anything else is `NetworkUnreachable`.
+    /// anything else is `NetworkUnreachable`. A payload over
+    /// [`UDP_MAX_PAYLOAD`] is `InvalidInput`: the mesh would not carry it.
     pub fn send_to(&self, payload: &[u8], to: SocketAddrV6) -> io::Result<usize> {
         if !is_mesh(to.ip()) {
             return Err(io::Error::new(
                 io::ErrorKind::NetworkUnreachable,
                 "not a mesh address",
+            ));
+        }
+        if payload.len() > UDP_MAX_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "datagram larger than the mesh carries",
             ));
         }
         if self.shared.stopped() {
