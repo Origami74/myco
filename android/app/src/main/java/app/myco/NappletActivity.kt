@@ -786,7 +786,7 @@ class NappletActivity : ComponentActivity() {
                     MeshOffSheet(
                         onTurnOn = {
                             meshOffAsk = false
-                            MeshStart.turnOn(this@NappletActivity)
+                            MeshStart.turnOn(this@NappletActivity, lifecycleScope)
                         },
                         onDismiss = { meshOffAsk = false },
                     )
