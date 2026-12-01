@@ -131,6 +131,14 @@ internal class WebrtcOrder(private val capacity: Int) {
 internal class WebrtcSessions {
     private val open = HashSet<String>()
 
+    /**
+     * Sessions that closed, newest last, so a late event for one (a message
+     * already on its way when the napplet closed it) does not open it again.
+     * Only an open result opens a session after it closed; the runtime never
+     * reuses an id, so none does.
+     */
+    private val gone = LinkedHashSet<String>()
+
     /** Whether any session is open. */
     @Synchronized
     fun any(): Boolean = open.isNotEmpty()
@@ -145,10 +153,13 @@ internal class WebrtcSessions {
         val result = frame.contains("\"webrtc.open.result\"")
         val event = !result && frame.contains("\"webrtc.event\"")
         if (!result && !event) return false
-        // Every event but a closing one names a session that is open. Parsing
-        // each message a game sends would be most of its cost, so an event
-        // is read whole only when it may close, or its session is new to us.
-        if (event && !frame.contains("closed") && open.any { frame.contains("\"$it\"") }) return false
+        // Every event but a closing one names a session that is open, or one
+        // already closed. Parsing each message a game sends would be most of
+        // its cost, so an event is read whole only when it may close, or its
+        // session is new to us.
+        if (event && !frame.contains("closed") &&
+            (open.any { frame.contains("\"$it\"") } || gone.any { frame.contains("\"$it\"") })
+        ) return false
         val message = runCatching {
             val obj = JSONObject(frame)
             if (obj.optString("channel") != "napplet") null else obj.optJSONObject("message")
@@ -156,17 +167,35 @@ internal class WebrtcSessions {
         if (result) {
             if (message.optString("type") != "webrtc.open.result" || message.has("error")) return false
             val id = message.optJSONObject("session")?.optString("id").orEmpty()
-            return id.isNotEmpty() && open.add(id)
+            if (id.isEmpty()) return false
+            gone.remove(id)
+            return open.add(id)
         }
         if (message.optString("type") != "webrtc.event") return false
         val e = message.optJSONObject("event") ?: return false
         val id = e.optString("sessionId").ifEmpty { return false }
         val closing = e.optString("type") == "closed" ||
             (e.optString("type") == "state" && e.optString("state") == "closed")
-        return if (closing) open.remove(id) else open.add(id)
+        return when {
+            closing -> close(id)
+            id in gone -> false
+            else -> open.add(id)
+        }
     }
 
     /** The napplet closed [id] itself; the runtime says nothing more about it. */
     @Synchronized
-    fun closed(id: String): Boolean = open.remove(id)
+    fun closed(id: String): Boolean = close(id)
+
+    private fun close(id: String): Boolean {
+        gone.remove(id)
+        gone.add(id)
+        while (gone.size > GONE_KEPT) gone.remove(gone.first())
+        return open.remove(id)
+    }
+
+    private companion object {
+        /** Closed sessions remembered: more than a window opens at once. */
+        const val GONE_KEPT = 64
+    }
 }

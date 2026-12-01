@@ -144,4 +144,23 @@ class WebrtcFramesTest {
         assertTrue(s.observe(event("""{"type":"closed","sessionId":"webrtc-1","reason":"bye"}""")))
         assertFalse(s.any())
     }
+
+    @Test
+    fun a_late_event_does_not_reopen_a_session_the_napplet_closed() {
+        val s = WebrtcSessions()
+        s.observe(push("""{"type":"webrtc.open.result","id":"1","session":{"id":"webrtc-1"}}"""))
+        assertTrue(s.closed("webrtc-1"))
+        // Already on its way when the napplet closed the session.
+        assertFalse(s.observe(event("""{"type":"message","sessionId":"webrtc-1","from":"ab","payload":1}""")))
+        assertFalse(s.observe(event("""{"type":"state","sessionId":"webrtc-1","state":"open"}""")))
+        assertFalse(s.any())
+        // The same after the runtime said it closed.
+        s.observe(push("""{"type":"webrtc.open.result","id":"2","session":{"id":"webrtc-2"}}"""))
+        assertTrue(s.observe(event("""{"type":"closed","sessionId":"webrtc-2"}""")))
+        assertFalse(s.observe(event("""{"type":"message","sessionId":"webrtc-2","payload":1}""")))
+        assertFalse(s.any())
+        // A new session still opens.
+        assertTrue(s.observe(push("""{"type":"webrtc.open.result","id":"3","session":{"id":"webrtc-3"}}""")))
+        assertTrue(s.any())
+    }
 }
