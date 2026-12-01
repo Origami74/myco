@@ -122,18 +122,18 @@ pub enum ToShell {
         action: String,
         candidates: Vec<ChooserCandidate>,
     },
-    /// Show the system file picker for a NAP-FS pick: `mode` is `open`,
-    /// `open-multiple` or `save` ([`crate::nap::fs::PickMode`]). Handled by
-    /// the window host, which answers through `nappletFsPicked` with `token`
-    /// and the files the platform opened — `read` / `write` say how to open
-    /// them — or a cancel. Everything else here is a cleaned hint for the
-    /// picker: the napplet chose it, and none of it is authority.
     /// The napplet reached for Nearby while the mesh is off: offer the
     /// user to turn the mesh on. Handled by the window host, which asks; the
     /// napplet is told nothing, and Nearby starts working once the mesh is
     /// up.
     #[serde(rename = "mesh-off")]
     MeshOff,
+    /// Show the system file picker for a NAP-FS pick: `mode` is `open`,
+    /// `open-multiple` or `save` ([`crate::nap::fs::PickMode`]). Handled by
+    /// the window host, which answers through `nappletFsPicked` with `token`
+    /// and the files the platform opened — `read` / `write` say how to open
+    /// them — or a cancel. Everything else here is a cleaned hint for the
+    /// picker: the napplet chose it, and none of it is authority.
     #[serde(rename = "pick-file", rename_all = "camelCase")]
     PickFile {
         token: String,
