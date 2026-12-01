@@ -138,7 +138,9 @@ fn client_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig 
 }
 
 /// Send one event into `n` over `link`, with `ttl` hops left for the peer to
-/// pass it on. `Ok(true)` when the peer took it.
+/// pass it on. `Ok(true)` when the peer took it. One socket per event:
+/// the tests' probe; the data plane sends through [`push`].
+#[cfg(test)]
 pub async fn send(link: &Link, n: NeighborhoodId, ttl: u8, event: &Event) -> anyhow::Result<bool> {
     let mut last = anyhow::anyhow!("the peer offers no relay");
     for url in relay_urls(link) {
