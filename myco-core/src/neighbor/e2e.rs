@@ -2090,3 +2090,53 @@ async fn pushes_at_any_hop_count_share_one_socket() {
     }
     assert_eq!(got, sent, "every post, in order");
 }
+
+/// A socket that sat with no subscription while more was kept than the live
+/// feed holds still follows its first `REQ`: it is not closed as fallen
+/// behind for events from before it was open.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_req_after_a_quiet_spell_follows() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.all().remove(0);
+    let url = super::wire::scoped(&super::wire::relay_urls(&link)[0], id, 0);
+    let mut ws = super::wire::open(&link, &url).await.unwrap();
+    for i in 0..600 {
+        alice
+            .neighbors
+            .scoped
+            .add_shared(id, note(&format!("before {i}")))
+            .await
+            .unwrap();
+    }
+    let req = serde_json::json!(["REQ", "s", Filter::new().kind(Kind::TextNote).limit(1)]);
+    ws.send(Message::text(req.to_string())).await.unwrap();
+    let mut eose = false;
+    let mut after = false;
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            match v[0].as_str() {
+                Some("EOSE") => {
+                    eose = true;
+                    alice
+                        .neighbors
+                        .scoped
+                        .add_shared(id, note("after"))
+                        .await
+                        .unwrap();
+                }
+                Some("EVENT") if v[2]["content"] == "after" => {
+                    after = true;
+                    return;
+                }
+                Some("CLOSED") => panic!("closed: {v}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(eose && after, "followed past the backlog");
+}

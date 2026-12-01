@@ -373,8 +373,14 @@ async fn relay_session(
     use tokio::sync::broadcast::error::RecvError;
     // Open subscriptions: new events in `n` matching one follow it.
     let mut open: BTreeMap<String, Vec<nostr::Filter>> = BTreeMap::new();
-    let mut live = neighbors.live_events();
+    // The live feed, held only while a subscription is open: one held and
+    // not read would pin the feed's events, and fall behind it so the next
+    // `REQ` closed at once.
+    let mut live: Option<tokio::sync::broadcast::Receiver<super::data::Kept>> = None;
     loop {
+        if open.is_empty() {
+            live = None;
+        }
         let idle_at = guard.idle_at();
         let replies: Vec<serde_json::Value> = tokio::select! {
             // The link ended or stopped carrying `n`: so does this socket.
@@ -446,6 +452,11 @@ async fn relay_session(
                         ])]
                     }
                     Some("REQ") => {
+                        // Before the backlog is read, so nothing kept
+                        // meanwhile is missed.
+                        if live.is_none() {
+                            live = Some(neighbors.live_events());
+                        }
                         let sub = msg.get(1).cloned().unwrap_or_default();
                         let filters: Vec<nostr::Filter> = msg
                             .iter()
@@ -473,7 +484,7 @@ async fn relay_session(
                     _ => Vec::new(),
                 }
             }
-            kept = live.recv(), if !open.is_empty() => match kept {
+            kept = next_kept(&mut live), if !open.is_empty() => match kept {
                 // Only what may be passed on: a push like a forward, which
                 // the peer keeps as pulled. And only while reads are offered.
                 Ok(kept)
@@ -506,6 +517,16 @@ async fn relay_session(
                 return;
             }
         }
+    }
+}
+
+/// The next on the live feed, or never without one.
+async fn next_kept(
+    live: &mut Option<tokio::sync::broadcast::Receiver<super::data::Kept>>,
+) -> Result<super::data::Kept, tokio::sync::broadcast::error::RecvError> {
+    match live {
+        Some(live) => live.recv().await,
+        None => std::future::pending().await,
     }
 }
 

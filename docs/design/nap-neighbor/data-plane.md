@@ -48,9 +48,10 @@ ws://<npub>.fips:4873/nh/{pk}/relay?n=<neighborhood id>&ttl=<hops>
   ends. Up to 16 open per connection; a 17th gets `CLOSED`
   `"error: too many subscriptions …"`. With relay reads off in this side's
   offer, `REQ` gets `CLOSED` `"restricted: …"`.
-- A connection that falls behind the neighborhood's live feed closes its
-  open `REQ`s (`CLOSED` `"error: fell behind …"`), so their followers
-  subscribe again and get what is kept from the backlog.
+- A connection follows the live feed only while it has a `REQ` open, from
+  just before that `REQ`'s backlog is read. One that falls behind the feed
+  closes its open `REQ`s (`CLOSED` `"error: fell behind …"`), so their
+  followers subscribe again and get what is kept from the backlog.
 - `EVENT` is kept once and passed on to the other links carrying `n` while
   `ttl > 0` and policy allows. With relay writes off, it gets `OK false`
   `"restricted: …"`.
