@@ -624,6 +624,7 @@ fn signal_payloads_are_paja_shaped() {
         },
         ordered: None,
         max_retransmits: None,
+        n: None,
     };
     assert_eq!(serde_json::to_string(&ours).unwrap(), paja);
 }
@@ -1292,4 +1293,94 @@ async fn a_new_soy_rtc_offer_from_the_same_run_is_answered_anew() {
         offer_identity(&got[0]),
         "a new offer got the old answer"
     );
+}
+
+/// Two sessions of one key on one device, the same channel, the same
+/// peer: an offer that names one of them is answered by that one only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_for_one_session_is_answered_by_that_one_only() {
+    let relay = Arc::new(Relay::default());
+    let kb = Keys::generate();
+    let db = device(&relay, &kb);
+    let ka = keys_below(&kb);
+    let direct = || {
+        spec(Scope::Direct {
+            pubkey: ka.public_key().to_hex(),
+        })
+    };
+    // Each session's `n`, from its `connect`.
+    let nonce_of = |relay: &Relay, not: Option<&String>| {
+        relay
+            .sent_with(&kb, "n")
+            .into_iter()
+            .filter(|(kind, _)| kind == "connect")
+            .filter_map(|(_, n)| n.into_iter().next())
+            .find(|n| Some(n) != not)
+    };
+    let _b1 = open(&db, direct()).await;
+    let mut n1 = None;
+    for _ in 0..100 {
+        n1 = nonce_of(&relay, None);
+        if n1.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let n1 = n1.expect("first session announced");
+    let _b2 = open(&db, direct()).await;
+    for _ in 0..100 {
+        if nonce_of(&relay, Some(&n1)).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        nonce_of(&relay, Some(&n1)).is_some(),
+        "second session announced"
+    );
+
+    let (sdp, _pc) = real_offer("game").await;
+    let payload = SignalPayload {
+        version: 1,
+        signal_id: "s1".into(),
+        channel: "game".into(),
+        protocol: Some("duo/1".into()),
+        description: Description {
+            kind: "offer".into(),
+            sdp,
+        },
+        ordered: None,
+        max_retransmits: None,
+        n: Some(n1),
+    };
+    let cipher = nip44::encrypt(
+        ka.secret_key(),
+        &kb.public_key(),
+        serde_json::to_string(&payload).unwrap(),
+        nip44::Version::V2,
+    )
+    .unwrap();
+    let offer = EventBuilder::new(Kind::Custom(KIND_SIGNAL), cipher)
+        .tags([
+            Tag::custom(nostr::TagKind::custom("type"), ["offer"]),
+            Tag::public_key(kb.public_key()),
+        ])
+        .sign_with_keys(&ka)
+        .unwrap();
+    relay.publish(&[], &offer, Duration::ZERO).await;
+    let answers = || {
+        relay
+            .sent_by(&kb)
+            .iter()
+            .filter(|(kind, _)| kind == "answer")
+            .count()
+    };
+    for _ in 0..100 {
+        if answers() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(answers(), 1, "both sessions answered");
 }

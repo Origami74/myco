@@ -535,6 +535,12 @@ struct SignalPayload {
     ordered: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_retransmits: Option<u32>,
+    /// Myco's, on an offer: the session (`n`) it is for, as the offerer last
+    /// heard the peer name it. Another session of the same key ignores it,
+    /// so two sessions on one device never both answer. Absent (paja), any
+    /// session takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    n: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1295,6 +1301,7 @@ impl Session {
             },
             ordered: None,
             max_retransmits: None,
+            n: None,
         };
         match body.kind.as_str() {
             // The lower key offers; an offer the wrong way round is not ours.
@@ -1424,13 +1431,15 @@ impl Session {
         self.lock().acked.remove(&peer);
     }
 
-    /// Same channel, protocol and delivery semantics, or not a peer of ours.
+    /// Same channel, protocol and delivery semantics, and (when it says) for
+    /// this session, or not a peer of ours.
     fn matches(&self, p: &SignalPayload) -> bool {
         p.version == 1
             && p.channel == self.spec.channel
             && p.protocol == self.spec.protocol
             && p.ordered.unwrap_or(true) == self.spec.ordered
             && p.max_retransmits == self.spec.max_retransmits
+            && p.n.as_ref().is_none_or(|n| *n == self.nonce)
     }
 
     /// Ask the napplet, once, before anything reaches `peer`. True when it
@@ -1739,11 +1748,13 @@ impl Session {
         let _ = tokio::time::timeout(cap, rx.wait_for(|done| *done)).await;
     }
 
+    /// `to`: the peer's session an offer is for (see [`SignalPayload::n`]).
     async fn send_description(
         &self,
         peer: PublicKey,
         signal_id: &str,
         desc: &RTCSessionDescription,
+        to: Option<&str>,
     ) {
         let kind = desc.sdp_type.to_string();
         // Only this connection's FIPS socket may offer a mesh address.
@@ -1768,6 +1779,7 @@ impl Session {
             },
             ordered: (!self.spec.ordered).then_some(false),
             max_retransmits: self.spec.max_retransmits,
+            n: to.map(str::to_string),
         };
         let Ok(plain) = serde_json::to_string(&payload) else {
             return;
@@ -1829,9 +1841,13 @@ impl Session {
         // Sent again, backing off, until it is answered: a lost offer or a
         // peer that was not listening yet must not strand the connection.
         // The handshake timeout ends this.
+        // For the session of theirs we heard: one offer, one answer, even
+        // with two sessions of that key on one device.
+        let to = self.lock().nonces.get(&peer).cloned();
         let mut gap = RESEND_FIRST;
         loop {
-            self.send_description(peer, &signal_id, &desc).await;
+            self.send_description(peer, &signal_id, &desc, to.as_deref())
+                .await;
             tokio::time::sleep(gap).await;
             gap *= 2;
             let unanswered = matches!(
@@ -1903,7 +1919,7 @@ impl Session {
             Next::Ignore => return,
             Next::Again(answer) => {
                 if let Some(answer) = answer {
-                    self.send_description(peer, &payload.signal_id, &answer)
+                    self.send_description(peer, &payload.signal_id, &answer, None)
                         .await;
                 }
                 return;
@@ -1963,7 +1979,8 @@ impl Session {
                     p.answer = Some(desc.clone());
                 }
             }
-            self.send_description(peer, &payload.signal_id, &desc).await;
+            self.send_description(peer, &payload.signal_id, &desc, None)
+                .await;
         }
     }
 

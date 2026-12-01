@@ -115,6 +115,10 @@ and a signal without them is read as before:
 Myco adds `ordered` and `maxRetransmits` to an offer when the channel is
 not ordered and reliable. Other runtimes ignore them.
 
+Myco also adds `n` to an offer: the peer's session (its `n` tag) the offer
+is for. Another session of the same key on that device ignores it, so one
+offer is answered once. An offer without `n` (paja) is taken as before.
+
 `soy-rtc/1` (from kernl's implementation, `kernlize/web`):
 
 - The session's address is SHA-256 of JSON `["soy-rtc/1", namespace,
