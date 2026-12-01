@@ -828,8 +828,9 @@ struct State {
     seen: Recent<EventId>,
     /// `connect` replies this minute: (minute, count).
     replies: (u64, u32),
-    /// The session each peer last said it is (`n`), at most [`PEER_MEMORY`].
-    nonces: Heard<String>,
+    /// The session each peer last said it is (`n`), and when it said so
+    /// (the `connect`'s `created_at`), at most [`PEER_MEMORY`].
+    nonces: Heard<(String, u64)>,
     /// Peers heard in `soy-rtc/1`, with the run (nonce) they said `hello`
     /// from, at most [`PEER_MEMORY`].
     soy_peers: Heard<String>,
@@ -1477,15 +1478,31 @@ impl Session {
                 return;
             }
             let known = state.nonces.get(&peer).cloned();
+            if let (Some(n), Some((k, k_at))) = (&nonce, &known) {
+                // Another session's `connect`, no newer than the one we
+                // know: an older session of theirs, arriving late.
+                if n != k && at <= *k_at {
+                    tracing::debug!("webrtc: connect from an older session ignored");
+                    return;
+                }
+            }
             let came_back = match (&nonce, &known) {
                 // Myco says which session it is: a new one came back.
-                (Some(n), Some(k)) => n != k,
+                (Some(n), Some((k, _))) => n != k,
                 // A runtime that does not: a `connect` after we joined.
                 _ => state.peers.get(&peer).is_some_and(|p| at > p.since),
             };
             if let Some(n) = nonce {
+                if known.as_ref().is_none_or(|(k, _)| *k != n) {
+                    // A new session of theirs has not heard our reply.
+                    state.acked.remove(&peer);
+                }
+                let at = known
+                    .as_ref()
+                    .filter(|(k, _)| *k == n)
+                    .map_or(at, |(_, k_at)| at.max(*k_at));
                 let keep = state.in_use();
-                state.nonces.insert(peer, n, &keep);
+                state.nonces.insert(peer, (n, at), &keep);
             }
             match state.peers.get(&peer) {
                 // Joined, and it says it is here again: it lost us (reloaded,
@@ -1843,7 +1860,7 @@ impl Session {
         // The handshake timeout ends this.
         // For the session of theirs we heard: one offer, one answer, even
         // with two sessions of that key on one device.
-        let to = self.lock().nonces.get(&peer).cloned();
+        let to = self.lock().nonces.get(&peer).map(|(n, _)| n.clone());
         let mut gap = RESEND_FIRST;
         loop {
             self.send_description(peer, &signal_id, &desc, to.as_deref())

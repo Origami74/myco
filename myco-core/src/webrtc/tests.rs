@@ -1403,3 +1403,77 @@ async fn a_removed_peer_is_sent_nothing_after_the_call() {
     );
     quiet(&mut b, 500, |e| matches!(e, LinkEvent::Received { .. })).await;
 }
+
+/// A `connect` from `from` to the room, naming its session `n`.
+fn connect_as(from: &Keys, room: &str, n: &str, at: Timestamp) -> Event {
+    let hash = hex::encode(Sha256::digest(room.as_bytes()));
+    EventBuilder::new(Kind::Custom(KIND_SIGNAL), "")
+        .tags([
+            Tag::custom(nostr::TagKind::custom("type"), ["connect"]),
+            Tag::custom(
+                nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::R)),
+                [hash.as_str()],
+            ),
+            Tag::custom(nostr::TagKind::custom("n"), [n]),
+        ])
+        .custom_created_at(at)
+        .sign_with_keys(from)
+        .unwrap()
+}
+
+/// A peer that offers (the lower key) and reloads is answered again at
+/// once; a `connect` from its older session, arriving late, changes
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reloaded_peer_is_answered_and_an_old_session_is_not() {
+    let relay = Arc::new(Relay::default());
+    let ka = Keys::generate();
+    let da = device(&relay, &ka);
+    let _a = open(&da, spec(room("r1"))).await;
+    let peer = keys_below(&ka);
+    let replies = || {
+        relay
+            .sent_by(&ka)
+            .iter()
+            .filter(|(kind, p)| kind == "connect" && p.contains(&peer.public_key().to_hex()))
+            .count()
+    };
+    let until = |n: usize| async move {
+        for _ in 0..100 {
+            if replies() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{n} replies expected, got {}", replies());
+    };
+    let now = Timestamp::now().as_secs();
+    let at = |s: u64| Timestamp::from(s);
+    relay
+        .publish(
+            &[],
+            &connect_as(&peer, "r1", "first", at(now)),
+            Duration::ZERO,
+        )
+        .await;
+    until(1).await;
+    // It reloads: a new session.
+    relay
+        .publish(
+            &[],
+            &connect_as(&peer, "r1", "second", at(now + 1)),
+            Duration::ZERO,
+        )
+        .await;
+    until(2).await;
+    // The first session's `connect`, late.
+    relay
+        .publish(
+            &[],
+            &connect_as(&peer, "r1", "first", at(now - 10)),
+            Duration::ZERO,
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(replies(), 2, "an older session was answered");
+}
