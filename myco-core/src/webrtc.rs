@@ -790,6 +790,9 @@ struct Peer {
     since: u64,
     /// The answer we sent, to send again when the peer repeats its offer.
     answer: Option<RTCSessionDescription>,
+    /// The offer that answer is for, as [`offer_identity`] names it: only a
+    /// repeat of that offer gets the same answer.
+    offer: Option<String>,
     /// Payloads to this peer, in order. `None` until its channel exists.
     tx: Option<mpsc::Sender<Payload>>,
     /// Bytes in `tx` and not yet written.
@@ -1598,6 +1601,7 @@ impl Session {
                 joined: false,
                 since: Timestamp::now().as_secs(),
                 answer: None,
+                offer: None,
                 tx: None,
                 queued: Arc::new(AtomicUsize::new(0)),
                 mesh,
@@ -1873,8 +1877,16 @@ impl Session {
             let state = self.lock();
             match state.peers.get(&peer) {
                 _ if state.connecting.contains(&peer) => Next::Ignore,
-                // The offer we answered, again: our answer was lost.
-                Some(p) if p.signal_id == payload.signal_id => {
+                // The offer we answered, again: our answer was lost. Only the
+                // same offer: a `soy-rtc/1` peer re-offers under the same id
+                // (its nonce) after a failure, with new ICE credentials, and
+                // the old answer does not fit it.
+                Some(p)
+                    if p.signal_id == payload.signal_id
+                        && p.offer
+                            .as_ref()
+                            .is_none_or(|o| *o == offer_identity(&payload.description.sdp)) =>
+                {
                     Next::Again(p.answer.clone().map(Box::new))
                 }
                 // A new offer from a peer we have: it started over.
@@ -1907,6 +1919,7 @@ impl Session {
     }
 
     async fn answer(self: Arc<Self>, peer: PublicKey, payload: SignalPayload) {
+        let identity = offer_identity(&payload.description.sdp);
         let Ok(offer) = RTCSessionDescription::offer(payload.description.sdp) else {
             return;
         };
@@ -1923,6 +1936,11 @@ impl Session {
             Some((pc.clone(), payload.signal_id.clone(), mesh)),
         ) {
             return;
+        }
+        if let Some(p) = self.lock().peers.get_mut(&peer) {
+            if p.conn == conn {
+                p.offer = Some(identity);
+            }
         }
         let failed = |session: Arc<Self>| async move {
             session
@@ -2372,6 +2390,16 @@ impl Drop for SessionLink {
             self.0.rt.spawn(async move { session.close().await });
         }
     }
+}
+
+/// What makes an offer that one: its ICE credentials and DTLS fingerprints.
+/// A peer that starts over offers new ones.
+fn offer_identity(sdp: &str) -> String {
+    sdp.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("a=ice-ufrag:") || l.starts_with("a=fingerprint:"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The `c` tag: channel and protocol, hashed and cut short.

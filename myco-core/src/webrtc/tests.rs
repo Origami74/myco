@@ -1165,3 +1165,131 @@ fn heard_forgets_the_least_recent_peer_not_in_use() {
     assert!(!heard.insert(b, "1", &keep));
     assert_eq!(heard.get(&a), Some(&"1"));
 }
+
+/// A real offer, as another runtime would make one: its own ICE
+/// credentials and fingerprint. The connection is kept alive with it.
+async fn real_offer(label: &str) -> (String, Arc<dyn PeerConnection>) {
+    struct Quiet;
+    impl PeerConnectionEventHandler for Quiet {}
+    let pc: Arc<dyn PeerConnection> = Arc::new(
+        PeerConnectionBuilder::new()
+            .with_configuration(RTCConfigurationBuilder::new().build())
+            .with_handler(Arc::new(Quiet))
+            .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+            .build()
+            .await
+            .unwrap(),
+    );
+    pc.create_data_channel(label, None).await.unwrap();
+    let offer = pc.create_offer(None).await.unwrap();
+    pc.set_local_description(offer).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    (pc.local_description().await.unwrap().sdp, pc)
+}
+
+/// The `soy-rtc/1` bodies `from` sent, opened: plaintext, or decrypted by
+/// `reader` when addressed.
+fn soy_sent(relay: &Relay, from: &Keys, reader: &Keys) -> Vec<soy::Body> {
+    relay
+        .published
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.pubkey == from.public_key())
+        .filter_map(|e| {
+            let addressed = e.tags.iter().any(|t| t.kind().as_str() == "p");
+            let plain = if addressed {
+                nip44::decrypt(reader.secret_key(), &from.public_key(), &e.content).ok()?
+            } else {
+                e.content.clone()
+            };
+            serde_json::from_str(&plain).ok()
+        })
+        .collect()
+}
+
+/// A `soy-rtc/1` peer that offers again from the same run: the same offer
+/// gets the same answer (it was lost), a new one (it started over, new ICE
+/// credentials) a new answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_soy_rtc_offer_from_the_same_run_is_answered_anew() {
+    let relay = Arc::new(Relay::default());
+    let kb = Keys::generate();
+    let db = Device {
+        core: device(&relay, &kb).core.soy_only(),
+        signer: Arc::new(TestSigner::with_keys(kb.clone())),
+    };
+    let s = soy_spec(room("r1"));
+    let wire = soy::wire(
+        &soy::namespace(&s).unwrap(),
+        &kb.public_key().to_hex(),
+        &s.scope,
+        &soy::channel(&s),
+        s.protocol.as_deref(),
+    );
+    let label = soy::channel(&s);
+    let _b = open(&db, s).await;
+    let ka = keys_below(&kb);
+    // B's run, from its hello.
+    let mut theirs = None;
+    for _ in 0..100 {
+        theirs = soy_sent(&relay, &kb, &ka)
+            .into_iter()
+            .find(|b| b.kind == "hello")
+            .map(|b| b.nonce);
+        if theirs.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let theirs = theirs.expect("hello");
+    let hello = soy_event(
+        &ka,
+        &wire,
+        &soy_body(&wire, "n1", "hello", None, None),
+        None,
+    );
+    relay.publish(&[], &hello, Duration::ZERO).await;
+    let offer = |sdp: &str| {
+        soy_event(
+            &ka,
+            &wire,
+            &soy_body(&wire, "n1", "offer", Some(&theirs), Some(sdp)),
+            Some(kb.public_key()),
+        )
+    };
+    let answers = |n: usize| {
+        let relay = relay.clone();
+        let (ka, kb) = (ka.clone(), kb.clone());
+        async move {
+            for _ in 0..200 {
+                let got: Vec<String> = soy_sent(&relay, &kb, &ka)
+                    .into_iter()
+                    .filter(|b| b.kind == "answer")
+                    .filter_map(|b| b.sdp)
+                    .collect();
+                if got.len() >= n {
+                    return got;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("fewer than {n} answers");
+        }
+    };
+    let (first, _pc1) = real_offer(&label).await;
+    relay.publish(&[], &offer(&first), Duration::ZERO).await;
+    let got = answers(1).await;
+    // The same offer again: the same answer.
+    relay.publish(&[], &offer(&first), Duration::ZERO).await;
+    let got2 = answers(2).await;
+    assert_eq!(got2[1], got[0], "a repeated offer gets the answer again");
+    // A new offer from the same run: a new answer.
+    let (second, _pc2) = real_offer(&label).await;
+    relay.publish(&[], &offer(&second), Duration::ZERO).await;
+    let got3 = answers(3).await;
+    assert_ne!(
+        offer_identity(&got3[2]),
+        offer_identity(&got[0]),
+        "a new offer got the old answer"
+    );
+}
