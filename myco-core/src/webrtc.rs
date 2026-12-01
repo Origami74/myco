@@ -2292,6 +2292,10 @@ impl Session {
             }
             return;
         }
+        // An offer held too long is stale: its offerer has given up on it.
+        // Answered with our presence instead, so it offers anew.
+        let now = Timestamp::now().as_secs();
+        let held = held.filter(|e| now.abs_diff(e.created_at.as_secs()) <= SIGNAL_MAX_AGE);
         match held {
             Some(event) => {
                 let at = event.created_at.as_secs();
