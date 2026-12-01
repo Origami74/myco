@@ -158,7 +158,9 @@ The mesh socket gives a host candidate only. It never asks a STUN server:
 the mesh address is already the one to dial.
 
 What goes out is tidied: each candidate once, none on an unspecified
-address (`::`, `0.0.0.0`).
+address (`::`, `0.0.0.0`), and no `fd…` address but the mesh socket's (with
+the VPN on, the phone's own sockets find the node's `fd…` address on the
+TUN too: it is left out).
 
 ### What the addresses tell a peer
 

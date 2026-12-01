@@ -695,23 +695,106 @@ fn mesh_only(relay: &Arc<Relay>, keys: &Keys, stack: fips_host::netstack::Netsta
     }
 }
 
+/// The offer `from` sent to `to`, decrypted, once it is out.
+async fn offer_to(relay: &Relay, from: PublicKey, to: &Keys) -> SignalPayload {
+    for _ in 0..200 {
+        let sent = relay.published.lock().unwrap().iter().find_map(|e| {
+            let addressed = e.tags.iter().any(|t| {
+                t.kind().as_str() == "p" && t.content() == Some(&to.public_key().to_hex())
+            });
+            (e.pubkey == from && signal_type(e) == "offer" && addressed).then(|| e.content.clone())
+        });
+        if let Some(cipher) = sent {
+            let plain = nip44::decrypt(to.secret_key(), &from, &cipher).unwrap();
+            return serde_json::from_str(&plain).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no offer sent");
+}
+
+/// The candidates' addresses in `sdp`, as `address port`.
+fn candidate_addresses(sdp: &str) -> Vec<String> {
+    sdp.lines()
+        .filter_map(|l| l.strip_prefix("a=candidate:"))
+        .map(|c| {
+            let f: Vec<&str> = c.split(' ').collect();
+            format!("{} {}", f[4], f[5])
+        })
+        .collect()
+}
+
 /// The mesh address names a device for good: an ephemeral session never
-/// offers it, so two mesh-only devices find no path.
+/// offers it, while an account session offers its FIPS socket's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ephemeral_session_offers_no_mesh_address() {
     let relay = Arc::new(Relay::default());
-    let (ka, kb) = (Keys::generate(), Keys::generate());
-    let (ma, mb) = mesh_pair();
-    let (da, db) = (mesh_only(&relay, &ka, ma), mesh_only(&relay, &kb, mb));
-    let ephemeral = || {
-        let mut s = spec(room("r1"));
-        s.identity = Some(IdentityMode::Ephemeral);
-        s
+    let ka = Keys::generate();
+    let (ma, _mb) = mesh_pair();
+    // The local network and the mesh, as a phone with both has.
+    let da = {
+        let d = device(&relay, &ka);
+        Device {
+            core: d.core.with_mesh(Arc::new(move || Some(ma.clone()))),
+            signer: d.signer,
+        }
     };
-    let mut a = open(&da, ephemeral()).await;
-    let mut b = open(&db, ephemeral()).await;
-    quiet(&mut a, 4000, joined).await;
-    quiet(&mut b, 100, joined).await;
+    let is_mesh = |a: &String| a.starts_with("fd");
+
+    let mut s = spec(room("r1"));
+    s.identity = Some(IdentityMode::Ephemeral);
+    let a = open(&da, s).await;
+    // Its own key, from what it announced.
+    let mut me = None;
+    for _ in 0..100 {
+        me = relay.published.lock().unwrap().first().map(|e| e.pubkey);
+        if me.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let me = me.expect("announced");
+    let peer = loop {
+        let k = Keys::generate();
+        if k.public_key().to_hex() > me.to_hex() {
+            break k;
+        }
+    };
+    relay
+        .publish(
+            &[],
+            &presence(&peer, "connect", "r1", Timestamp::now()),
+            Duration::ZERO,
+        )
+        .await;
+    let sent = candidate_addresses(&offer_to(&relay, me, &peer).await.description.sdp);
+    assert!(
+        sent.iter().any(|a| a.starts_with("127.0.0.1 ")),
+        "offered {sent:?}"
+    );
+    assert!(!sent.iter().any(is_mesh), "ephemeral offered {sent:?}");
+    a.link.close(None);
+
+    // The same device, signing with the account: the mesh, once.
+    let a = open(&da, spec(room("r1"))).await;
+    let peer = keys_above(&ka);
+    relay
+        .publish(
+            &[],
+            &presence(&peer, "connect", "r1", Timestamp::now()),
+            Duration::ZERO,
+        )
+        .await;
+    let sent = candidate_addresses(
+        &offer_to(&relay, ka.public_key(), &peer)
+            .await
+            .description
+            .sdp,
+    );
+    // One socket: the FIPS one (each component names it).
+    let mesh: HashSet<&String> = sent.iter().filter(|a| is_mesh(a)).collect();
+    assert_eq!(mesh.len(), 1, "offered {sent:?}");
+    a.link.close(None);
 }
 
 #[test]
@@ -770,7 +853,8 @@ fn candidates_go_out_once_without_unspecified_and_mesh_first() {
         a=candidate:4 1 udp 2130706431 :: 53879 typ host\r\n\
         a=candidate:5 1 udp 2130706431 0.0.0.0 53880 typ host\r\n\
         a=candidate:3 1 udp 1694498815 203.0.113.9 50001 typ srflx raddr 0.0.0.0 rport 0\r\n";
-    let out = super::shape_candidates(sdp);
+    let fips = "[fd12:3456::1]:61001".parse().ok();
+    let out = super::shape_candidates(sdp, fips);
     let lines: Vec<&str> = out
         .lines()
         .filter(|l| l.starts_with("a=candidate:"))
@@ -792,6 +876,37 @@ fn candidates_go_out_once_without_unspecified_and_mesh_first() {
         "rest of the line kept"
     );
     assert!(out.starts_with("v=0\r\n"));
+}
+
+/// An OS socket on the TUN finds the node's `fd…` address too: it never
+/// goes out, with the mesh path or without it. Only the FIPS socket's does.
+#[test]
+fn a_mesh_address_goes_out_only_from_the_fips_socket() {
+    let sdp = "v=0\r\n\
+        a=candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host\r\n\
+        a=candidate:2 1 udp 2130706431 fd12:3456::1 61001 typ host\r\n\
+        a=candidate:6 1 udp 2130706431 fd12:3456::1 40000 typ host\r\n\
+        a=candidate:7 1 udp 1694498815 203.0.113.9 50002 typ srflx raddr fd12:3456::1 rport 40000\r\n";
+    let addresses = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter_map(|l| l.strip_prefix("a=candidate:"))
+            .map(|c| {
+                let f: Vec<&str> = c.split(' ').collect();
+                format!("{} {}", f[4], f[5])
+            })
+            .collect()
+    };
+    // No mesh path (an ephemeral session): no `fd…` address at all.
+    assert_eq!(
+        addresses(&super::shape_candidates(sdp, None)),
+        vec!["192.168.1.5 50000"]
+    );
+    // The mesh path: the FIPS socket's candidate, not the TUN's.
+    let fips = "[fd12:3456::1]:61001".parse().ok();
+    assert_eq!(
+        addresses(&super::shape_candidates(sdp, fips)),
+        vec!["192.168.1.5 50000", "fd12:3456::1 61001"]
+    );
 }
 
 /// A napplet with a known author: one `soy-rtc/1` can name.

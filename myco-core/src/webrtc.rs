@@ -147,16 +147,23 @@ fn other_host_priority(component: u32) -> u32 {
 }
 
 /// `sdp` as it goes to the peer: each candidate once, none on an
-/// unspecified address, and the mesh first.
+/// unspecified address, the mesh only from our FIPS socket, and the mesh
+/// first.
 ///
 /// - A socket bound to `[::]:0` is offered as `:: <port>`, an address
 ///   nobody can send to; it is left out.
 /// - The same candidate can appear twice; the second is left out.
+/// - A mesh (`fd…`) address is kept only as `mesh`, the FIPS socket's own
+///   address, and nowhere without it. The OS sockets bind every interface,
+///   and with the VPN on one of them is the TUN with this node's `fd…`
+///   address: that one goes too, so a session that must not offer the mesh
+///   address (`mesh` is `None`) never does, whichever socket found it. A
+///   candidate whose related address (`raddr`) is a mesh one goes as well.
 /// - Every non-mesh host candidate goes out with [`other_host_priority`],
-///   while a mesh (`fd…`) candidate keeps the top one. The far side ranks
-///   pairs by the priorities we send, so between two paths that both work it
-///   picks the mesh: FIPS carries the connection whenever it can.
-pub(crate) fn shape_candidates(sdp: &str) -> String {
+///   while the mesh candidate keeps the top one. The far side ranks pairs by
+///   the priorities we send, so between two paths that both work it picks
+///   the mesh: FIPS carries the connection whenever it can.
+pub(crate) fn shape_candidates(sdp: &str, mesh: Option<std::net::SocketAddr>) -> String {
     let mut out = String::with_capacity(sdp.len());
     let mut seen = std::collections::HashSet::new();
     for line in sdp.split_inclusive('\n') {
@@ -181,6 +188,23 @@ pub(crate) fn shape_candidates(sdp: &str) -> String {
         if ip.is_some_and(|ip| ip.is_unspecified()) {
             continue;
         }
+        let is_mesh = |ip: Option<std::net::IpAddr>| matches!(ip, Some(std::net::IpAddr::V6(v6)) if fips_host::netstack::is_mesh(&v6));
+        let mesh_candidate = is_mesh(ip);
+        if mesh_candidate {
+            let ours = *kind == "host"
+                && mesh.is_some_and(|m| Some(m.ip()) == ip && port.parse() == Ok(m.port()));
+            if !ours {
+                continue;
+            }
+        }
+        let related = fields
+            .iter()
+            .position(|f| *f == "raddr")
+            .and_then(|i| fields.get(i + 1))
+            .and_then(|a| a.parse::<std::net::IpAddr>().ok());
+        if is_mesh(related) {
+            continue;
+        }
         let key = format!(
             "{component} {} {address} {port} {kind}",
             transport.to_ascii_lowercase()
@@ -188,11 +212,9 @@ pub(crate) fn shape_candidates(sdp: &str) -> String {
         if !seen.insert(key) {
             continue;
         }
-        let mesh =
-            matches!(ip, Some(std::net::IpAddr::V6(v6)) if fips_host::netstack::is_mesh(&v6));
         let component: u32 = component.parse().unwrap_or(1);
         out.push_str("a=candidate:");
-        if *kind == "host" && !mesh {
+        if *kind == "host" && !mesh_candidate {
             let priority = other_host_priority(component).to_string();
             let mut fixed = fields.clone();
             fixed[3] = &priority;
@@ -710,6 +732,9 @@ struct Peer {
     tx: Option<mpsc::Sender<Payload>>,
     /// Bytes in `tx` and not yet written.
     queued: Arc<AtomicUsize>,
+    /// The FIPS socket's address, if this connection has one: the only
+    /// mesh candidate it offers ([`shape_candidates`]).
+    mesh: Option<std::net::SocketAddr>,
 }
 
 struct State {
@@ -1454,14 +1479,18 @@ impl Session {
         self: &Arc<Self>,
         peer: PublicKey,
         conn: u64,
-        made: Option<(Arc<dyn PeerConnection>, String)>,
+        made: Option<(
+            Arc<dyn PeerConnection>,
+            String,
+            Option<std::net::SocketAddr>,
+        )>,
     ) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.connecting.remove(&peer);
-        let Some((pc, signal_id)) = made else {
+        let Some((pc, signal_id, mesh)) = made else {
             return false;
         };
         if self.closed.load(Ordering::SeqCst) {
@@ -1482,6 +1511,7 @@ impl Session {
                 answer: None,
                 tx: None,
                 queued: Arc::new(AtomicUsize::new(0)),
+                mesh,
             },
         );
         drop(state);
@@ -1514,7 +1544,11 @@ impl Session {
         self: &Arc<Self>,
         peer: PublicKey,
         conn: u64,
-    ) -> Option<(Arc<dyn PeerConnection>, watch::Receiver<bool>)> {
+    ) -> Option<(
+        Arc<dyn PeerConnection>,
+        watch::Receiver<bool>,
+        Option<std::net::SocketAddr>,
+    )> {
         let (gathered_tx, gathered_rx) = watch::channel(false);
         let handler = Arc::new(PeerHandler {
             session: Arc::downgrade(self),
@@ -1542,16 +1576,18 @@ impl Session {
                     settings.with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled);
             }
             let settings = settings.build();
-            PeerConnectionBuilder::new()
+            let (fips, mesh) = self.fips_socket();
+            let built = PeerConnectionBuilder::new()
                 .with_configuration(config)
                 .with_setting_engine(settings)
                 .with_handler(handler.clone())
                 .with_udp_addrs(self.udp_addrs.clone())
-                .with_udp_sockets(self.fips_socket())
+                .with_udp_sockets(fips)
                 .with_data_channel_send_buffer_limit(SEND_BUFFER_LIMIT)
-                .build()
+                .build();
+            async move { built.await.map(|pc| (pc, mesh)) }
         };
-        let pc = match build(true).await {
+        let (pc, mesh) = match build(true).await {
             Ok(pc) => pc,
             // webrtc-rs opens a multicast socket for mDNS on every build, and
             // its failure fails the build. A phone with no usable network
@@ -1570,23 +1606,32 @@ impl Session {
                 }
             }
         };
-        Some((Arc::new(pc), gathered_rx))
+        Some((Arc::new(pc), gathered_rx, mesh))
     }
 
-    /// A FIPS socket for one peer connection, if this process runs the mesh
-    /// stack. Freed with the connection.
-    fn fips_socket(&self) -> Vec<Arc<dyn webrtc::runtime::AsyncUdpSocket>> {
+    /// A FIPS socket for one peer connection, and its address, if this
+    /// process runs the mesh stack and the session offers it. Freed with the
+    /// connection.
+    fn fips_socket(
+        &self,
+    ) -> (
+        Vec<Arc<dyn webrtc::runtime::AsyncUdpSocket>>,
+        Option<std::net::SocketAddr>,
+    ) {
         if !self.mesh_path {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let Some(stack) = (self.mesh)() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         match stack.bind_udp(0) {
-            Ok(socket) => vec![Arc::new(fips_socket::FipsUdp(socket))],
+            Ok(socket) => {
+                let addr = std::net::SocketAddr::V6(socket.local_addr());
+                (vec![Arc::new(fips_socket::FipsUdp(socket))], Some(addr))
+            }
             Err(e) => {
                 tracing::debug!("webrtc: no mesh socket: {e}");
-                Vec::new()
+                (Vec::new(), None)
             }
         }
     }
@@ -1608,15 +1653,16 @@ impl Session {
         desc: &RTCSessionDescription,
     ) {
         let kind = desc.sdp_type.to_string();
+        // Only this connection's FIPS socket may offer a mesh address.
+        let mesh = self.lock().peers.get(&peer).and_then(|p| p.mesh);
+        let sdp = shape_candidates(&desc.sdp, mesh);
         tracing::debug!(
             signal = %kind,
-            candidates = %candidate_lines(&desc.sdp),
+            candidates = %candidate_lines(&sdp),
             "webrtc: description sent"
         );
         if let Some(to) = signal_id.strip_prefix(soy::SIGNAL_ID_PREFIX) {
-            return self
-                .soy_send(&kind, Some((peer, to)), Some(shape_candidates(&desc.sdp)))
-                .await;
+            return self.soy_send(&kind, Some((peer, to)), Some(sdp)).await;
         }
         let payload = SignalPayload {
             version: 1,
@@ -1625,7 +1671,7 @@ impl Session {
             protocol: self.spec.protocol.clone(),
             description: Description {
                 kind: kind.clone(),
-                sdp: shape_candidates(&desc.sdp),
+                sdp,
             },
             ordered: (!self.spec.ordered).then_some(false),
             max_retransmits: self.spec.max_retransmits,
@@ -1653,11 +1699,11 @@ impl Session {
             Some(nonce) => format!("{}{nonce}", soy::SIGNAL_ID_PREFIX),
             None => uuid_like(),
         };
-        let Some((pc, gathered)) = made else {
+        let Some((pc, gathered, mesh)) = made else {
             self.settle(peer, conn, None);
             return;
         };
-        if !self.settle(peer, conn, Some((pc.clone(), signal_id.clone()))) {
+        if !self.settle(peer, conn, Some((pc.clone(), signal_id.clone(), mesh))) {
             return;
         }
         let failed = |session: Arc<Self>| async move {
@@ -1778,11 +1824,15 @@ impl Session {
         let Some(conn) = self.reserve(peer) else {
             return;
         };
-        let Some((pc, gathered)) = self.new_pc(peer, conn).await else {
+        let Some((pc, gathered, mesh)) = self.new_pc(peer, conn).await else {
             self.settle(peer, conn, None);
             return;
         };
-        if !self.settle(peer, conn, Some((pc.clone(), payload.signal_id.clone()))) {
+        if !self.settle(
+            peer,
+            conn,
+            Some((pc.clone(), payload.signal_id.clone(), mesh)),
+        ) {
             return;
         }
         let failed = |session: Arc<Self>| async move {
