@@ -64,6 +64,10 @@ const MAX_SCOPE_PEERS: usize = 64;
 /// Peers waiting for the napplet's answer, per session. More are not asked
 /// about: a flood of fresh keys must not become a flood of prompts.
 pub const MAX_PENDING_REQUESTS: usize = 16;
+/// How long a request waits for the napplet's answer before it is forgotten,
+/// so peers that knock and go cannot hold the [`MAX_PENDING_REQUESTS`] places.
+/// As long as a signal stays fresh on the transport's side.
+pub const REQUEST_TTL: Duration = Duration::from_secs(5 * 60);
 /// Signaling relays a napplet may name.
 const MAX_SIGNALING_RELAYS: usize = 8;
 /// Longest `room`. #149 asks for at least 64 hex characters (derived rooms).
@@ -439,10 +443,13 @@ struct LiveState {
     link: Option<Arc<dyn WebrtcLink>>,
     /// Joined peers, with when each was last reported in `stats`.
     peers: HashMap<String, Option<Instant>>,
-    /// Peers waiting for the napplet to admit them.
-    requests: HashSet<String>,
+    /// Peers waiting for the napplet to admit them, with when each asked.
+    requests: HashMap<String, Instant>,
     /// Peers the napplet admitted, until they leave.
     admitted: HashSet<String>,
+    /// Joined peers the napplet removed, until the transport says they left:
+    /// already `left` to the napplet, so nothing of theirs is reported.
+    removed: HashSet<String>,
 }
 
 impl Live {
@@ -512,16 +519,22 @@ impl Live {
                 if !self.scope.allows(&pubkey)
                     || state.peers.contains_key(&pubkey)
                     || state.admitted.contains(&pubkey)
+                    || state.removed.contains(&pubkey)
                 {
+                    return;
+                }
+                let now = Instant::now();
+                state
+                    .requests
+                    .retain(|_, asked| now.duration_since(*asked) < REQUEST_TTL);
+                if state.requests.contains_key(&pubkey) {
                     return;
                 }
                 if state.requests.len() >= MAX_PENDING_REQUESTS {
                     // Not asked about; the transport stops at its own cap.
                     return;
                 }
-                if !state.requests.insert(pubkey.clone()) {
-                    return;
-                }
+                state.requests.insert(pubkey.clone(), now);
                 let mut e = json!({ "type": "request", "sessionId": sid, "pubkey": pubkey });
                 if let Some(identity) = identity {
                     e["identity"] = json!(identity.as_str());
@@ -534,7 +547,11 @@ impl Live {
                 }
                 state.requests.remove(&pubkey);
                 let unadmitted = self.napplet_admits && !state.admitted.contains(&pubkey);
-                if unadmitted || !self.scope.allows(&pubkey) || state.peers.len() >= MAX_PEERS {
+                if unadmitted
+                    || state.removed.contains(&pubkey)
+                    || !self.scope.allows(&pubkey)
+                    || state.peers.len() >= MAX_PEERS
+                {
                     // Not one this session may have: turned away, unseen.
                     if let Some(link) = state.link.clone() {
                         drop(state);
@@ -559,7 +576,10 @@ impl Live {
                 }
             }
             LinkEvent::Left { pubkey } => {
+                // A peer that asked and went is no longer waiting.
+                state.requests.remove(&pubkey);
                 state.admitted.remove(&pubkey);
+                state.removed.remove(&pubkey);
                 if state.peers.remove(&pubkey).is_some() {
                     self.emit(
                         &mut state,
@@ -569,6 +589,10 @@ impl Live {
             }
             LinkEvent::Failed { pubkey, reason } => {
                 if !self.scope.allows(&pubkey) {
+                    return;
+                }
+                if state.removed.remove(&pubkey) {
+                    // Already `left` to the napplet.
                     return;
                 }
                 state.requests.remove(&pubkey);
@@ -645,6 +669,7 @@ impl Live {
                 state.peers.clear();
                 state.requests.clear();
                 state.admitted.clear();
+                state.removed.clear();
                 self.emit(
                     &mut state,
                     json!({ "type": "state", "sessionId": sid, "state": "closed" }),
@@ -1182,13 +1207,21 @@ fn admit(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
         if state.closed {
             return message.to_error(SESSION_CLOSED);
         }
-        if state.requests.remove(pubkey) {
+        let asked = state.requests.remove(pubkey);
+        if asked.is_some_and(|at| at.elapsed() < REQUEST_TTL) {
             if accept {
                 state.admitted.insert(pubkey.to_string());
             }
-        } else if !accept && state.peers.contains_key(pubkey) {
-            // Turning away a joined peer removes it; its `left` follows.
+        } else if !accept && state.peers.remove(pubkey).is_some() {
+            // Turning away a joined peer removes it now: nothing more is sent
+            // to it or delivered from it, whenever the transport lets go.
             state.admitted.remove(pubkey);
+            state.removed.insert(pubkey.to_string());
+            let sid = live.id.as_str();
+            live.emit(
+                &mut state,
+                json!({ "type": "peer", "sessionId": sid, "pubkey": pubkey, "state": "left" }),
+            );
         } else {
             return message.to_error(PEER_UNAVAILABLE);
         }

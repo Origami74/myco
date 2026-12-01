@@ -63,7 +63,8 @@ API, schemas, wire and error strings: see the spec.
   `failed: rejected`.
 - An admission lasts while the peer is joined. A peer that leaves and comes
   back asks again.
-- `admit(pubkey, false)` on a joined peer removes it.
+- `admit(pubkey, false)` on a joined peer removes it at once: `left` now,
+  and nothing more to or from it.
 - The runtime checks admission too: a peer the napplet did not let in never
   joins, whatever the transport reports.
 

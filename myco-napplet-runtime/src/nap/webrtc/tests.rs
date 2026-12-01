@@ -738,6 +738,24 @@ async fn the_napplet_can_remove_a_joined_peer() {
     let r = call(&ctx, &mut s, &p, admit(&id, BOB, false)).await;
     assert!(r.get("error").is_none(), "{r}");
     assert_eq!(*t.admitted.lock().unwrap(), vec![(BOB.to_string(), false)]);
+    // Gone at once, whenever the transport lets go: `left` now, nothing more
+    // delivered, nobody left to send to.
+    let states: Vec<_> = events_of(&p, "peer")
+        .iter()
+        .map(|e| e["state"].clone())
+        .collect();
+    assert_eq!(states, vec![json!("joined"), json!("left")]);
+    t.emit(LinkEvent::Received {
+        from: BOB.into(),
+        payload: Payload::Text("1".into()),
+    });
+    assert!(events_of(&p, "message").is_empty());
+    let r = call(&ctx, &mut s, &p, send(&id, json!(1))).await;
+    assert_eq!(r["error"], PEER_UNAVAILABLE);
+    // Not joined again before the transport says it left; then `left` once.
+    t.emit(joined(BOB));
+    t.emit(LinkEvent::Left { pubkey: BOB.into() });
+    assert_eq!(events_of(&p, "peer").len(), 2);
     // Not a peer, not asked about: nothing to answer.
     let r = call(&ctx, &mut s, &p, admit(&id, CAROL, false)).await;
     assert_eq!(r["error"], PEER_UNAVAILABLE);
@@ -790,6 +808,46 @@ async fn the_account_signs_only_for_a_napplet_that_may_know_it() {
         t.identities.lock().unwrap().last(),
         Some(&Some(IdentityMode::Account))
     );
+}
+
+/// Make every request `sid` holds older than [`REQUEST_TTL`].
+fn age_requests(ctx: &NapContext, s: &Session, sid: &str) {
+    let window = s.work().session().id().unwrap();
+    let windows = ctx.webrtc.windows.lock().unwrap();
+    let sessions = windows[&window].sessions.lock().unwrap();
+    let mut state = sessions[sid].state.lock().unwrap();
+    let old = Instant::now().checked_sub(REQUEST_TTL).unwrap();
+    for asked in state.requests.values_mut() {
+        *asked = old;
+    }
+}
+
+#[tokio::test]
+async fn a_request_ends_when_its_peer_leaves_or_waits_too_long() {
+    let (t, ctx, mut s, p, id) = scripted(admitting()).await;
+    for i in 0..MAX_PENDING_REQUESTS {
+        t.emit(request(&format!("{i:064x}")));
+    }
+    // Knocked and went: its place is free.
+    t.emit(LinkEvent::Left {
+        pubkey: format!("{:064x}", 0),
+    });
+    t.emit(request(BOB));
+    assert_eq!(events_of(&p, "request").len(), MAX_PENDING_REQUESTS + 1);
+    let r = call(&ctx, &mut s, &p, admit(&id, &format!("{:064x}", 0), true)).await;
+    assert_eq!(r["error"], PEER_UNAVAILABLE, "nobody waiting");
+
+    // The cap is reached again; once they have waited too long, a newcomer
+    // is asked about, and an old one is no longer there to answer.
+    t.emit(request(CAROL));
+    assert_eq!(events_of(&p, "request").len(), MAX_PENDING_REQUESTS + 1);
+    age_requests(&ctx, &s, &id);
+    t.emit(request(CAROL));
+    assert_eq!(events_of(&p, "request").len(), MAX_PENDING_REQUESTS + 2);
+    let r = call(&ctx, &mut s, &p, admit(&id, BOB, true)).await;
+    assert_eq!(r["error"], PEER_UNAVAILABLE, "expired");
+    let r = call(&ctx, &mut s, &p, admit(&id, CAROL, true)).await;
+    assert!(r.get("error").is_none(), "{r}");
 }
 
 #[tokio::test]
