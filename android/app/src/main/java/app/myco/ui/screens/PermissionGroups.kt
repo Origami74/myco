@@ -123,7 +123,8 @@ private val GROUPS = listOf(
     PermissionGroup(
         "Direct connections", Icons.Filled.Share,
         "Connect straight to other people's devices to play or share live.",
-        note = "The people it connects to can see your network address.",
+        note = "The people it connects to can see your network address, " +
+            "and who you are only if it may see your profile.",
         domains = listOf("webrtc"),
     ),
     PermissionGroup(

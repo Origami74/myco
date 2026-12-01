@@ -29,9 +29,10 @@
 //!   An admission lasts while the peer is joined: one that leaves asks again.
 //!   `admit(pubkey, false)` on a joined peer removes it.
 //! - **Whose key.** Signaling is signed with the identity the user presents
-//!   to this napplet ([`NapContext::signer`]), or a fresh key per session
-//!   when the napplet asks for `ephemeral`. Never the account behind the
-//!   user's back.
+//!   to this napplet ([`NapContext::signer`]) only when the napplet holds the
+//!   `identity` grant; otherwise, and whenever it asks for `ephemeral`, with
+//!   a fresh key per session. `account` without the grant is `policy
+//!   denied`. Never the account behind the user's back.
 //! - **One window, one set of sessions.** Sessions belong to the window that
 //!   opened them and end when it closes.
 
@@ -166,8 +167,9 @@ pub struct OpenSpec {
     /// The napplet asking, for policy and for resolving its addresses.
     pub napplet: NappletIdentity,
     /// The identity the user presents to this napplet: what `identity:
-    /// "account"` (or no `identity`) signs with. Never the account signer
-    /// unless that is the user's choice for this napplet.
+    /// "account"` (or no `identity`) signs with. Only ever used for a
+    /// napplet holding the `identity` grant: without it, `identity` is
+    /// always [`IdentityMode::Ephemeral`] here.
     pub signer: Arc<dyn Signer>,
     /// The window it asked from ([`crate::seams::WorkScope::id`]).
     pub window: u64,
@@ -806,9 +808,15 @@ fn spec_of(
                 .ok_or(INVALID_REQUEST)?,
         ),
     };
+    // The user's key signs only for a napplet that may know it: the
+    // `identity` grant. Without it, no `identity` is a fresh key and
+    // `account` is refused.
+    let may_know = session.is_granted("identity");
     let identity = match request.get("identity").map(Value::as_str) {
-        None => None,
-        Some(Some("account")) => Some(IdentityMode::Account),
+        None if may_know => None,
+        None => Some(IdentityMode::Ephemeral),
+        Some(Some("account")) if may_know => Some(IdentityMode::Account),
+        Some(Some("account")) => return Err(POLICY_DENIED),
         Some(Some("ephemeral")) => Some(IdentityMode::Ephemeral),
         Some(_) => return Err(INVALID_REQUEST),
     };

@@ -224,7 +224,7 @@ async fn different_channels_or_semantics_do_not_meet() {
 async fn admission_holds_a_peer_until_the_napplet_says_yes() {
     let (ca, cb) = two();
     let (mut host, ph) = window();
-    let (mut guest, pg) = window();
+    let (mut guest, pg) = window_with(&["identity"]);
     let mut req = room("game-1");
     req["admission"] = json!("napplet");
     let hid = open_ok(&ca, &mut host, &ph, req).await;
@@ -509,6 +509,8 @@ struct Scripted {
     admitted: Arc<Mutex<Vec<(String, bool)>>>,
     /// The key of the signer each `open` was handed.
     signers: Mutex<Vec<Option<nostr::PublicKey>>>,
+    /// The `identity` each `open` asked the transport for.
+    identities: Mutex<Vec<Option<IdentityMode>>>,
 }
 
 struct ScriptedLink(Arc<Mutex<Vec<(String, bool)>>>);
@@ -528,6 +530,7 @@ impl WebrtcTransport for Scripted {
     async fn open(&self, spec: OpenSpec, events: LinkEvents) -> Result<Opened, &'static str> {
         let key = spec.signer.public_key().await.ok();
         self.signers.lock().unwrap().push(key);
+        self.identities.lock().unwrap().push(spec.identity);
         *self.events.lock().unwrap() = Some(events);
         Ok(Opened {
             link: Box::new(ScriptedLink(self.admitted.clone())),
@@ -724,9 +727,39 @@ async fn the_transport_signs_with_the_napplets_presented_identity() {
     let t = Arc::new(Scripted::default());
     let (mut ctx, signer) = test_context();
     ctx.webrtc = Arc::new(Webrtc::new(t.clone()));
-    let (mut s, p) = window();
+    let (mut s, p) = window_with(&["identity"]);
     open_ok(&ctx, &mut s, &p, room("r")).await;
     assert_eq!(*t.signers.lock().unwrap(), vec![Some(signer.public_key())]);
+    // No `identity`: the runtime's choice, which may be the account.
+    assert_eq!(*t.identities.lock().unwrap(), vec![None]);
+}
+
+#[tokio::test]
+async fn the_account_signs_only_for_a_napplet_that_may_know_it() {
+    let t = Arc::new(Scripted::default());
+    let ctx = ctx_with(t.clone());
+    let with_identity =
+        |identity: &str| json!({ "scope": { "type": "room", "room": "r" }, "identity": identity });
+
+    // Without the `identity` grant: no `identity` is a fresh key…
+    let (mut s, p) = window();
+    open_ok(&ctx, &mut s, &p, room("r")).await;
+    // …and `account` is refused, before the transport is asked.
+    let r = call(&ctx, &mut s, &p, open_req("o", with_identity("account"))).await;
+    assert_eq!(r["error"], POLICY_DENIED);
+    open_ok(&ctx, &mut s, &p, with_identity("ephemeral")).await;
+    assert_eq!(
+        *t.identities.lock().unwrap(),
+        vec![Some(IdentityMode::Ephemeral), Some(IdentityMode::Ephemeral)]
+    );
+
+    // With it, `account` is the account.
+    let (mut s, p) = window_with(&["identity"]);
+    open_ok(&ctx, &mut s, &p, with_identity("account")).await;
+    assert_eq!(
+        t.identities.lock().unwrap().last(),
+        Some(&Some(IdentityMode::Account))
+    );
 }
 
 #[tokio::test]

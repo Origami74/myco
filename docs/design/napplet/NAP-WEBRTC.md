@@ -42,9 +42,13 @@ API, schemas, wire and error strings: see the spec.
 
 ## Whose key
 
-- `account`, or no `identity`: the identity the user presents to this
-  napplet (NAP-IDENTITY). That is the user's account only if the user chose
-  it for this napplet.
+- The user's key signs only for a napplet with the `identity` grant
+  (Profile): one that may already know who the user is.
+- No `identity`: with that grant, the identity the user presents to this
+  napplet (NAP-IDENTITY), or a fresh key when there is none. Without it,
+  always a fresh key.
+- `account`: that identity, and `identity unavailable` without one. Without
+  the grant, `policy denied`.
 - `ephemeral`: a fresh key for the session. The signer is never asked
   anything, not even its key.
 
