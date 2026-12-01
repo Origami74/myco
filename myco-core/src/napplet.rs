@@ -465,13 +465,42 @@ pub struct NappletHost {
 
 /// The calls that send into a neighborhood: publishing, uploading, and a
 /// WebRTC session signalled through it (joining a game publishes nothing).
-const SENDS: &[&str] = &[
-    "relay.publish",
-    "relay.publishEncrypted",
-    "outbox.publish",
-    "upload.upload",
-    "webrtc.open",
-];
+/// `relay.publish` is not one: it goes to the pool, never a neighborhood.
+const SENDS: &[&str] = &["outbox.publish", "upload.upload", "webrtc.open"];
+
+/// The `neighborhood:` addresses a send (see [`SENDS`]) names as where it
+/// goes: `outbox.publish`'s `options.relays`, `upload.upload`'s
+/// `request.destination`, `webrtc.open`'s `request.signaling.neighborhood`.
+/// Only those fields: an address quoted anywhere else (an event's content)
+/// sends nothing there.
+fn addresses_named(message: &myco_napplet_runtime::seams::Envelope) -> Vec<&str> {
+    use myco_napplet_runtime::nap::neighbor::address::is_address;
+    let request = || message.field("request");
+    let named: Vec<&serde_json::Value> = match message.msg_type.as_str() {
+        "outbox.publish" => message
+            .field("options")
+            .and_then(|o| o.get("relays"))
+            .and_then(serde_json::Value::as_array)
+            .map(|relays| relays.iter().collect())
+            .unwrap_or_default(),
+        "upload.upload" => request()
+            .and_then(|r| r.get("destination"))
+            .into_iter()
+            .collect(),
+        "webrtc.open" => request()
+            .and_then(|r| r.get("signaling"))
+            .and_then(|s| s.get("neighborhood"))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    named
+        .into_iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|addr| is_address(addr))
+        .take(8)
+        .collect()
+}
 
 /// The mesh's state, and the neighborhoods to tell Nearby apart: for
 /// [`NappletHost::tell_if_mesh_off`].
@@ -506,18 +535,21 @@ impl NappletHost {
         self
     }
 
-    /// If `frame_json` (a send: see [`SENDS`]) names one of the napplet's
-    /// `neighborhood://` addresses that is Nearby, and the mesh is off, ask
+    /// If `message` (a send: see [`SENDS`]) goes to one of the napplet's
+    /// `neighborhood:` addresses that is Nearby, and the mesh is off, ask
     /// the window to offer turning it on ([`ToShell::MeshOff`]), once per
-    /// window: dismissed, it stays dismissed until the app is opened again. A cheap
-    /// substring check first: most frames name no neighborhood.
-    async fn tell_if_mesh_off(&self, session_id: &str, frame_json: &str) {
+    /// window: dismissed, it stays dismissed until the app is opened again.
+    async fn tell_if_mesh_off(
+        &self,
+        session_id: &str,
+        message: &myco_napplet_runtime::seams::Envelope,
+    ) {
         use std::sync::atomic::Ordering;
-        const SCHEME: &str = "neighborhood://";
         let Some(watch) = &self.mesh_watch else {
             return;
         };
-        if !frame_json.contains(SCHEME) || watch.node_live.load(Ordering::SeqCst) {
+        let addresses = addresses_named(message);
+        if addresses.is_empty() || watch.node_live.load(Ordering::SeqCst) {
             return;
         }
         let (session, outbox) = {
@@ -531,11 +563,8 @@ impl NappletHost {
         };
         let napplet = session.lock().await.identity().clone();
         let nearby = crate::neighbor::nearby::id();
-        // Each address runs from the scheme to the end of its JSON string.
-        let names_nearby = frame_json
-            .match_indices(SCHEME)
-            .take(8)
-            .filter_map(|(at, _)| frame_json[at..].split('"').next())
+        let names_nearby = addresses
+            .into_iter()
             .filter_map(|addr| watch.neighbors.resolve(&napplet, addr))
             .any(|target| target.neighborhood == nearby);
         if !names_nearby {
@@ -987,7 +1016,7 @@ impl NappletHost {
         // lobby watching every place) is no sign the user wants to reach
         // anyone, and asking then would nag.
         if SENDS.contains(&message.msg_type.as_str()) {
-            self.tell_if_mesh_off(session_id, frame_json).await;
+            self.tell_if_mesh_off(session_id, &message).await;
         }
 
         // The session handle is cloned out and the map's lock released before
@@ -5451,5 +5480,55 @@ mod grants {
     #[test]
     fn the_handshake_is_not_offered_as_a_permission() {
         assert!(!effective_grants(&["shell".to_string()]).contains(&"shell".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod mesh_off {
+    use super::*;
+    use myco_napplet_runtime::seams::Envelope;
+    use serde_json::json;
+
+    const ADDR: &str = "neighborhood://n1";
+
+    fn names(message: Envelope) -> Vec<String> {
+        addresses_named(&message)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn only_the_fields_that_say_where_a_send_goes_count() {
+        let publish = |relays: serde_json::Value| {
+            Envelope::new("outbox.publish")
+                .with_field("event", json!({ "kind": 1, "content": ADDR, "tags": [] }))
+                .with_field("options", json!({ "relays": relays }))
+        };
+        assert_eq!(names(publish(json!([ADDR]))), vec![ADDR]);
+        // Any case of the scheme is an address.
+        assert_eq!(
+            names(publish(json!(["Neighborhood://n1"]))),
+            vec!["Neighborhood://n1"]
+        );
+        // A public publish whose content quotes an address goes nowhere near it.
+        assert!(names(publish(json!(["wss://relay.example.com"]))).is_empty());
+        let upload = Envelope::new("upload.upload")
+            .with_field("request", json!({ "destination": ADDR, "caption": ADDR }));
+        assert_eq!(names(upload), vec![ADDR]);
+        let open = Envelope::new("webrtc.open").with_field(
+            "request",
+            json!({ "scope": { "type": "room", "room": ADDR }, "signaling": { "neighborhood": ADDR } }),
+        );
+        assert_eq!(names(open), vec![ADDR]);
+        let open = Envelope::new("webrtc.open").with_field(
+            "request",
+            json!({ "scope": { "type": "room", "room": ADDR } }),
+        );
+        assert!(names(open).is_empty());
+        // `relay.publish` goes to the pool, whatever it quotes.
+        let relay = Envelope::new("relay.publish")
+            .with_field("event", json!({ "kind": 1, "content": ADDR, "tags": [] }));
+        assert!(names(relay).is_empty());
     }
 }
