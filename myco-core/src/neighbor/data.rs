@@ -554,7 +554,7 @@ pub struct Scoped {
 
 /// Events the live feed holds for a receiver that is behind; one further
 /// behind misses some (a link relay socket then closes its subscriptions).
-const LIVE_FEED: usize = 1024;
+const LIVE_FEED: usize = 256;
 
 /// Kinds a neighborhood carries live and never keeps: NIP-100's WebRTC
 /// signaling. Ephemeral kinds are otherwise refused (the store keeps none,
@@ -563,14 +563,19 @@ const LIVE_FEED: usize = 1024;
 pub const SIGNAL_KINDS: &[u16] = &[25050];
 /// A signal older or newer than this is not passed on.
 const SIGNAL_MAX_AGE: u64 = 5 * 60;
-/// How long a signal is remembered as seen: as long as it could still be
-/// taken (one up to [`SIGNAL_MAX_AGE`] ahead stays fresh twice that), so a
-/// replay is always caught, never forgotten.
-const SIGNAL_REMEMBERED_FOR: std::time::Duration =
-    std::time::Duration::from_secs(2 * SIGNAL_MAX_AGE);
-/// Signals remembered per neighborhood. When full, new ones are refused
-/// rather than older ones forgotten: forgetting would let them be replayed.
+/// Signals from links remembered per neighborhood. When full, new ones are
+/// refused rather than older ones forgotten: forgetting would let them be
+/// replayed. A signal is remembered until its `created_at` is
+/// [`SIGNAL_MAX_AGE`] past, when a replay fails the age check anyway.
 const SIGNALS_REMEMBERED: usize = 16 * 1024;
+/// Signals one source (a link, or this device) may have remembered per
+/// neighborhood: far more than calls need, so no one link fills
+/// [`SIGNALS_REMEMBERED`] for the others. This device's own are counted
+/// apart, so links filling it never stop a publish here.
+const SIGNALS_PER_SOURCE: usize = SIGNALS_REMEMBERED / 16;
+/// The largest signal passed on, serialized. An SDP offer with its
+/// candidates, NIP-44 encrypted, is a few KiB.
+const MAX_SIGNAL_BYTES: usize = 16 * 1024;
 /// Signals one link may pass this device per second, and in one burst.
 /// Room for a call's candidates, not for a flood.
 const SIGNALS_PER_SEC: f64 = 20.0;
@@ -583,22 +588,39 @@ struct Signals {
     budget: HashMap<String, Budget>,
 }
 
-/// Signal ids seen in one neighborhood, oldest first.
+/// Signal ids seen in one neighborhood, with who passed each (`None`:
+/// published here).
 #[derive(Default)]
 struct Seen {
-    ids: HashSet<nostr::EventId>,
-    order: std::collections::VecDeque<(std::time::Instant, nostr::EventId)>,
+    ids: HashMap<nostr::EventId, Option<String>>,
+    /// Each id by when it may be forgotten (unix seconds), soonest first.
+    order: BTreeSet<(u64, nostr::EventId)>,
+    /// How many each source has remembered.
+    per: HashMap<Option<String>, usize>,
 }
 
 impl Seen {
-    fn forget_before(&mut self, until: std::time::Instant) {
-        while let Some((at, id)) = self.order.front().copied() {
-            if at > until {
+    /// Forget what is too old to be taken again at `now` (unix seconds).
+    fn forget_before(&mut self, now: u64) {
+        while let Some(&(at, id)) = self.order.first() {
+            if at >= now {
                 break;
             }
-            self.order.pop_front();
-            self.ids.remove(&id);
+            self.order.pop_first();
+            if let Some(from) = self.ids.remove(&id) {
+                if let Some(count) = self.per.get_mut(&from) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.per.remove(&from);
+                    }
+                }
+            }
         }
+    }
+
+    /// Remembered from links, not published here.
+    fn links_count(&self) -> usize {
+        self.ids.len() - self.per.get(&None).copied().unwrap_or(0)
     }
 }
 
@@ -609,26 +631,34 @@ struct Budget {
 }
 
 impl Signals {
-    /// Whether signal `id` may pass in `n`, sent by link `from` (`None`:
-    /// published here), and remember it if so.
+    /// Whether `signal` may pass in `n`, sent by link `from` (`None`:
+    /// published here), and remember it if so. `unix` is the time now.
     fn admit(
         &mut self,
         n: NeighborhoodId,
-        id: nostr::EventId,
+        signal: &Event,
         from: Option<&str>,
         now: std::time::Instant,
+        unix: u64,
     ) -> Added {
-        if let Some(until) = now.checked_sub(SIGNAL_REMEMBERED_FOR) {
-            self.seen.retain(|_, seen| {
-                seen.forget_before(until);
-                !seen.ids.is_empty()
-            });
-        }
+        let id = signal.id;
+        self.seen.retain(|_, seen| {
+            seen.forget_before(unix);
+            !seen.ids.is_empty()
+        });
         let seen = self.seen.entry(n).or_default();
-        if seen.ids.contains(&id) {
+        if seen.ids.contains_key(&id) {
             return Added::Already;
         }
-        if seen.ids.len() >= SIGNALS_REMEMBERED {
+        let source = from.map(str::to_string);
+        if seen.per.get(&source).copied().unwrap_or(0) >= SIGNALS_PER_SOURCE {
+            tracing::debug!(
+                link = from,
+                "source has too many signals remembered; dropped"
+            );
+            return Added::Refused;
+        }
+        if from.is_some() && seen.links_count() >= SIGNALS_REMEMBERED {
             tracing::warn!("too many signals in a neighborhood; refusing more for now");
             return Added::Refused;
         }
@@ -652,8 +682,10 @@ impl Signals {
             budget.tokens -= 1.0;
         }
         let seen = self.seen.entry(n).or_default();
-        seen.ids.insert(id);
-        seen.order.push_back((now, id));
+        let forget_at = signal.created_at.as_secs().saturating_add(SIGNAL_MAX_AGE);
+        seen.ids.insert(id, source.clone());
+        seen.order.insert((forget_at, id));
+        *seen.per.entry(source).or_default() += 1;
         Added::New
     }
 }
@@ -840,7 +872,8 @@ impl Scoped {
     /// A signal (see [`is_signal`]) into `n`: on to this device's subscribers
     /// and, as `provenance` allows, to the links, but never kept. Each id
     /// once per neighborhood; refused when too old or too far ahead, past
-    /// its NIP-40 `expiration`, or past the sending link's budget.
+    /// its NIP-40 `expiration`, over [`MAX_SIGNAL_BYTES`], or past the
+    /// sending link's budget or share of what is remembered.
     fn pass(
         &self,
         n: NeighborhoodId,
@@ -855,11 +888,15 @@ impl Scoped {
         if now.abs_diff(event.created_at.as_secs()) > SIGNAL_MAX_AGE || event.is_expired() {
             return Added::Refused;
         }
+        if serde_json::to_vec(&event).map_or(true, |json| json.len() > MAX_SIGNAL_BYTES) {
+            tracing::debug!(link = from, "signal too large; dropped");
+            return Added::Refused;
+        }
         let admitted =
             self.signals
                 .lock()
                 .unwrap()
-                .admit(n, event.id, from, std::time::Instant::now());
+                .admit(n, &event, from, std::time::Instant::now(), now);
         if admitted != Added::New {
             return admitted;
         }
@@ -2592,6 +2629,76 @@ mod tests {
         assert_eq!(
             scoped.add(n, ahead, pushed(), Some("l1")).await.unwrap(),
             Added::Refused
+        );
+    }
+
+    /// One link holds at most its share of the signals remembered: past it
+    /// its own are refused, and another link's and this device's still pass.
+    #[test]
+    fn a_link_cannot_fill_the_signals_remembered() {
+        let mut signals = Signals::default();
+        let n = NeighborhoodId::from_name("a");
+        let start = std::time::Instant::now();
+        let unix = nostr::Timestamp::now().as_secs();
+        // A second apart, so the link's budget never runs out first.
+        let at = |i: usize| start + std::time::Duration::from_secs(i as u64);
+        for i in 0..SIGNALS_PER_SOURCE {
+            assert_eq!(
+                signals.admit(n, &signal(&format!("{i}")), Some("flood"), at(i), unix),
+                Added::New
+            );
+        }
+        let later = at(SIGNALS_PER_SOURCE);
+        assert_eq!(
+            signals.admit(n, &signal("more"), Some("flood"), later, unix),
+            Added::Refused,
+            "past its share"
+        );
+        assert_eq!(
+            signals.admit(n, &signal("calm"), Some("calm"), later, unix),
+            Added::New
+        );
+        assert_eq!(
+            signals.admit(n, &signal("mine"), None, later, unix),
+            Added::New
+        );
+    }
+
+    /// A signal is forgotten once a replay would be too old to take anyway,
+    /// giving its source's share back.
+    #[test]
+    fn a_signal_too_old_to_replay_is_forgotten() {
+        let mut signals = Signals::default();
+        let n = NeighborhoodId::from_name("a");
+        let now = std::time::Instant::now();
+        let unix = nostr::Timestamp::now().as_secs();
+        let old = signal_at("old", nostr::Timestamp::from_secs(unix - SIGNAL_MAX_AGE));
+        assert_eq!(signals.admit(n, &old, Some("l1"), now, unix), Added::New);
+        assert_eq!(
+            signals.admit(n, &old, Some("l1"), now, unix),
+            Added::Already
+        );
+        signals.admit(n, &signal("next"), Some("l1"), now, unix + 1);
+        let seen = &signals.seen[&n];
+        assert!(!seen.ids.contains_key(&old.id), "forgotten");
+        assert_eq!(seen.per[&Some("l1".to_string())], 1);
+    }
+
+    /// A signal over the size cap is refused; one the size of an SDP offer
+    /// passes.
+    #[tokio::test]
+    async fn an_oversized_signal_is_refused() {
+        let scoped = open().scoped.clone();
+        let n = NeighborhoodId::from_name("a");
+        let big = signal(&"x".repeat(MAX_SIGNAL_BYTES));
+        assert_eq!(
+            scoped.add(n, big, pushed(), Some("l1")).await.unwrap(),
+            Added::Refused
+        );
+        let offer = signal(&"x".repeat(6 * 1024));
+        assert_eq!(
+            scoped.add(n, offer, pushed(), Some("l1")).await.unwrap(),
+            Added::New
         );
     }
 

@@ -133,12 +133,16 @@ relay (`signaling.neighborhood`).
   following an open `REQ`, whatever hops the neighborhood gives. A call is
   between two linked phones: passing signals on would only let one link
   spend this device's signal budget on the next.
-- **Once.** Each id is passed on once per neighborhood. Ids are remembered
-  for 10 minutes, as long as a signal can be fresh, so a replay is always
-  caught; past 16 384 in a neighborhood, new signals are refused rather
-  than fresh ids forgotten.
+- **Once.** Each id is passed on once per neighborhood. An id is
+  remembered until its `created_at` is 5 minutes past, when a replay is
+  too old to take anyway. Each link may have 1024 remembered per
+  neighborhood, and links 16 384 together; past that their new signals
+  are refused rather than fresh ids forgotten. This device's own signals
+  have their own 1024, so links filling the rest never stop a publish here.
 - **Fresh only.** One more than 5 minutes old or ahead, or past its NIP-40
   `expiration`, is dropped.
+- **Small.** One over 16 KiB serialized is dropped. An SDP offer with its
+  candidates, encrypted, is a few KiB.
 - **Paced.** Each link may pass 20 signals a second, in bursts of 100;
   past that they are dropped.
 - Everything else about carriage is unchanged: mutes, publish hops (`0`
