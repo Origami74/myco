@@ -583,6 +583,61 @@ async fn a_full_udp_inbox_drops_rather_than_grows() {
 }
 
 #[tokio::test]
+async fn a_udp_inbox_is_capped_in_bytes_too() {
+    let (a, _rx) = stack(A);
+    let s = a.bind_udp(6050).unwrap();
+    let fits = UDP_QUEUE_BYTES / UDP_MAX_PAYLOAD;
+    assert!(fits < UDP_QUEUE, "the byte cap binds first");
+    for i in 0..fits + 3 {
+        let p = udp::tests_packet(at(B, 1), at(A, 6050), &vec![i as u8; UDP_MAX_PAYLOAD]);
+        assert!(a.offer(p).is_ok());
+    }
+    assert_eq!(a.dropped(), 3, "the newest past the cap are dropped");
+    for i in 0..fits {
+        let (got, _) = s.recv_from().await.unwrap();
+        assert_eq!(got[0], i as u8);
+    }
+    // Reading frees the room.
+    let p = udp::tests_packet(at(B, 1), at(A, 6050), &vec![9u8; UDP_MAX_PAYLOAD]);
+    assert!(a.offer(p).is_ok());
+    assert_eq!(a.dropped(), 3);
+    assert_eq!(s.recv_from().await.unwrap().0[0], 9);
+}
+
+#[tokio::test]
+async fn ephemeral_udp_ports_are_not_handed_out_in_order() {
+    let (a, _rx) = stack(A);
+    let sockets: Vec<_> = (0..16).map(|_| a.bind_udp(0).unwrap()).collect();
+    let ports: Vec<u16> = sockets.iter().map(|s| s.local_addr().port()).collect();
+    assert!(ports.iter().all(|p| a.shared.ephemeral.contains(p)));
+    let distinct: HashSet<u16> = ports.iter().copied().collect();
+    assert_eq!(distinct.len(), ports.len(), "no port handed out twice");
+    let sequential = ports.windows(2).all(|w| w[1] == w[0].wrapping_add(1));
+    assert!(!sequential, "ports {ports:?} follow one another");
+}
+
+#[tokio::test]
+async fn a_random_udp_port_skips_bound_ones_and_runs_out_cleanly() {
+    let (a, _rx) = stack_with(Config {
+        ephemeral: 62000..=62003,
+        ..config(A)
+    });
+    let held = a.bind_udp(62001).unwrap();
+    let picked: HashSet<u16> = (0..3)
+        .map(|_| a.bind_udp(0).unwrap())
+        .map(|s| {
+            let port = s.local_addr().port();
+            std::mem::forget(s);
+            port
+        })
+        .collect();
+    assert_eq!(picked, HashSet::from([62000, 62002, 62003]));
+    let err = a.bind_udp(0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    drop(held);
+}
+
+#[tokio::test]
 async fn a_udp_reader_learns_the_stack_stopped() {
     let (a, _rx) = stack(A);
     let s = a.bind_udp(6100).unwrap();

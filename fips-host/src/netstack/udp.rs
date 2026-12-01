@@ -12,8 +12,10 @@
 //! fragments on a narrow path arrives as next header 44, which is not taken
 //! here: a datagram that needs reassembly is lost.
 //!
-//! What a peer can do to it: fill one socket's inbox, after which that
-//! socket's next datagrams are dropped (UDP's own contract). A datagram with
+//! What a peer can do to it: fill one socket's inbox ([`UDP_QUEUE`]
+//! datagrams or [`UDP_QUEUE_BYTES`] bytes), after which that socket's next
+//! datagrams are dropped (UDP's own contract). Ephemeral ports are picked at
+//! random, so the socket to fill has to be found first. A datagram with
 //! a bad length or checksum is dropped too.
 
 use std::collections::VecDeque;
@@ -27,6 +29,8 @@ use super::{Shared, IPV6_MIN_MTU};
 
 /// Datagrams one socket holds before it drops new ones.
 pub const UDP_QUEUE: usize = 256;
+/// Payload bytes one socket holds before it drops new datagrams.
+pub const UDP_QUEUE_BYTES: usize = 256 * 1024;
 /// The largest payload [`UdpSocket::send_to`] takes: what fits one
 /// [`IPV6_MIN_MTU`] packet after the IPv6 and UDP headers.
 pub const UDP_MAX_PAYLOAD: usize = IPV6_MIN_MTU - 40 - 8;
@@ -39,6 +43,8 @@ const HOP_LIMIT: u8 = 64;
 #[derive(Default)]
 pub(super) struct Inbox {
     queue: VecDeque<(Vec<u8>, SocketAddrV6)>,
+    /// Payload bytes in `queue`.
+    bytes: usize,
     waker: Option<Waker>,
 }
 
@@ -46,7 +52,6 @@ pub(super) struct Inbox {
 #[derive(Default)]
 pub(super) struct Ports {
     pub(super) bound: std::collections::HashMap<u16, Arc<Mutex<Inbox>>>,
-    next: u16,
 }
 
 /// `(source, destination port, payload)` of a UDP datagram to `ours`, its
@@ -139,6 +144,21 @@ pub(super) fn tests_packet(src: SocketAddrV6, dst: SocketAddrV6, payload: &[u8])
     packet(src, dst, payload).unwrap()
 }
 
+/// A number a peer cannot predict: std's per-process random hash keys over
+/// the time and a counter. Not cryptographic; enough to scatter port picks.
+fn random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    h.write_u64(nanos);
+    h.finish()
+}
+
 /// Whether `addr` is on the mesh: FIPS routes `fd00::/8` and nothing else.
 pub fn is_mesh(addr: &Ipv6Addr) -> bool {
     addr.octets()[0] == 0xfd
@@ -156,10 +176,11 @@ impl Shared {
         };
         let waker = {
             let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
-            if inbox.queue.len() >= UDP_QUEUE {
+            if inbox.queue.len() >= UDP_QUEUE || inbox.bytes + payload.len() > UDP_QUEUE_BYTES {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
+            inbox.bytes += payload.len();
             inbox.queue.push_back((payload.to_vec(), from));
             inbox.waker.take()
         };
@@ -211,33 +232,22 @@ impl std::fmt::Debug for UdpSocket {
 }
 
 impl super::Netstack {
-    /// Bind a UDP socket on `port`, or on a free one in the ephemeral range
-    /// for `0`.
+    /// Bind a UDP socket on `port`, or for `0` on a free one picked at random
+    /// from the ephemeral range, so a peer cannot guess the next socket's
+    /// port and fill its inbox before it is used.
     pub fn bind_udp(&self, port: u16) -> io::Result<UdpSocket> {
         if self.shared.stopped() {
             return Err(super::stopped());
         }
         let mut ports = self.shared.udp_ports();
         let port = if port == 0 {
-            let range = self.shared.ephemeral.clone();
-            let span = (*range.end() - *range.start()) as usize + 1;
-            if ports.next < *range.start() || ports.next > *range.end() {
-                ports.next = *range.start();
-            }
-            let mut found = None;
-            for _ in 0..span {
-                let candidate = ports.next;
-                ports.next = if candidate >= *range.end() {
-                    *range.start()
-                } else {
-                    candidate + 1
-                };
-                if !ports.bound.contains_key(&candidate) {
-                    found = Some(candidate);
-                    break;
-                }
-            }
-            found.ok_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "no free UDP port"))?
+            let (start, end) = (*self.shared.ephemeral.start(), *self.shared.ephemeral.end());
+            let span = u32::from(end - start) + 1;
+            let first = (random() % u64::from(span)) as u32;
+            (0..span)
+                .map(|i| start + ((first + i) % span) as u16)
+                .find(|candidate| !ports.bound.contains_key(candidate))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "no free UDP port"))?
         } else if ports.bound.contains_key(&port) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
@@ -292,7 +302,10 @@ impl UdpSocket {
     ) -> Poll<io::Result<(Vec<u8>, SocketAddrV6)>> {
         let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
         match inbox.queue.pop_front() {
-            Some(datagram) => Poll::Ready(Ok(datagram)),
+            Some(datagram) => {
+                inbox.bytes -= datagram.0.len();
+                Poll::Ready(Ok(datagram))
+            }
             None if self.shared.stopped() => Poll::Ready(Err(super::stopped())),
             None => {
                 inbox.waker = Some(cx.waker().clone());

@@ -1082,7 +1082,7 @@ impl TxToken for Tx<'_> {
 }
 
 mod udp;
-pub use udp::{is_mesh, UdpSocket, UDP_MAX_PAYLOAD, UDP_QUEUE};
+pub use udp::{is_mesh, UdpSocket, UDP_MAX_PAYLOAD, UDP_QUEUE, UDP_QUEUE_BYTES};
 
 #[cfg(test)]
 mod tests;
