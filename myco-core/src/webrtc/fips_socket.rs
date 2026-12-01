@@ -7,8 +7,9 @@
 //!
 //! The socket gives a host candidate only (the fork's `with_udp_sockets`
 //! gathers nothing else on it), so nothing here talks to a STUN server.
-//! A send to anything off the mesh is dropped rather than failed anyway: a
-//! failure would make webrtc-rs give up on the socket.
+//! A send to anything off the mesh, or one too big for it, is dropped like a
+//! lost datagram rather than failed: the fork only logs a failed send and
+//! keeps the socket, and ICE retries what matters anyway.
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -57,13 +58,23 @@ impl AsyncUdpSocket for FipsUdp {
         if bufs.is_empty() || meta.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let (payload, from) = match self.0.poll_recv_from(cx) {
-            Poll::Ready(Ok(datagram)) => datagram,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
+        let (payload, from) = loop {
+            match self.0.poll_recv_from(cx) {
+                // Truncated, a datagram is garbage to STUN, DTLS and SCTP alike.
+                Poll::Ready(Ok((payload, from))) if payload.len() > bufs[0].len() => {
+                    tracing::debug!(
+                        "webrtc: dropped a {}-byte datagram from {from}, the buffer holds {}",
+                        payload.len(),
+                        bufs[0].len()
+                    );
+                }
+                Poll::Ready(Ok(datagram)) => break datagram,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
         };
-        let len = payload.len().min(bufs[0].len());
-        bufs[0][..len].copy_from_slice(&payload[..len]);
+        let len = payload.len();
+        bufs[0][..len].copy_from_slice(&payload);
         let mut m = RecvMeta::default();
         m.addr = SocketAddr::V6(from);
         m.len = len;
