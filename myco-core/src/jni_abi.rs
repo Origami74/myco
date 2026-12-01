@@ -659,7 +659,17 @@ pub extern "system" fn Java_app_myco_core_NativeCore_nappletFrameNow(
         host.frame_now(&session_id, &frame_json)
     });
     match out {
-        Some(out) => jstr_array(&mut env, crate::napplet::frames_as_json(&out)),
+        // Handled: the send already went out. Null would tell Kotlin to queue
+        // the frame and send it again, so a reply array the JVM refused is
+        // answered with no replies instead.
+        Some(out) => {
+            let array = jstr_array(&mut env, crate::napplet::frames_as_json(&out));
+            if !array.is_null() {
+                return array;
+            }
+            let _ = env.exception_clear();
+            jstr_array(&mut env, Vec::new())
+        }
         None => std::ptr::null_mut(),
     }
 }
