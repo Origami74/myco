@@ -388,6 +388,36 @@ async fn payload_rules() {
     let big = "x".repeat(MAX_PAYLOAD_BYTES);
     let r = call(&ca, &mut sa, &pa, send(&ida, json!(big))).await;
     assert_eq!(r["error"], PAYLOAD_TOO_LARGE, "the JSON quotes count");
+    let r = call(
+        &ca,
+        &mut sa,
+        &pa,
+        send(&ida, json!("x".repeat(MAX_PAYLOAD_BYTES - 2))),
+    )
+    .await;
+    assert!(r.get("error").is_none(), "exactly the limit: {r}");
+
+    // Bytes: the limit, encoded, goes; one byte more is refused, and so is
+    // anything longer, unread, even when it is not base64 at all.
+    let b64 = |n: usize| base64::engine::general_purpose::STANDARD.encode(vec![7u8; n]);
+    let r = call(&ca, &mut sa, &pa, send_bytes(&ida, &b64(MAX_PAYLOAD_BYTES))).await;
+    assert!(r.get("error").is_none(), "{r}");
+    let r = call(
+        &ca,
+        &mut sa,
+        &pa,
+        send_bytes(&ida, &b64(MAX_PAYLOAD_BYTES + 1)),
+    )
+    .await;
+    assert_eq!(r["error"], PAYLOAD_TOO_LARGE);
+    let r = call(
+        &ca,
+        &mut sa,
+        &pa,
+        send_bytes(&ida, &"!".repeat(MAX_PAYLOAD_BYTES * 2)),
+    )
+    .await;
+    assert_eq!(r["error"], PAYLOAD_TOO_LARGE);
 
     for bad in ["AAEC/w", "AAEC/w==\n", "AAEC_w==", "AAEC/x==", "data:,AA=="] {
         let r = call(&ca, &mut sa, &pa, send_bytes(&ida, bad)).await;
@@ -395,7 +425,7 @@ async fn payload_rules() {
     }
     let r = call(&ca, &mut sa, &pa, send_bytes(&ida, "")).await;
     assert!(r.get("error").is_none(), "empty bytes are bytes");
-    assert_eq!(events_of(&pb, "bytes")[0]["bytes"], "");
+    assert_eq!(events_of(&pb, "bytes").last().unwrap()["bytes"], "");
 }
 
 #[tokio::test]

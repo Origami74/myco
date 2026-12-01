@@ -1066,10 +1066,14 @@ fn send_with(
             .field("bytes")
             .and_then(Value::as_str)
             .ok_or(INVALID_REQUEST)?;
+        // Too long to be at most the limit once decoded: refused unread.
+        if text.len() > MAX_PAYLOAD_BYTES.div_ceil(3) * 4 {
+            return Err(PAYLOAD_TOO_LARGE.into());
+        }
         Payload::Bytes(canonical_base64(text).ok_or(INVALID_REQUEST)?)
     } else {
         let value = message.field("payload").ok_or(INVALID_REQUEST)?;
-        Payload::Text(value.to_string())
+        Payload::Text(json_within(value, MAX_PAYLOAD_BYTES).ok_or(PAYLOAD_TOO_LARGE)?)
     };
     let size = match &payload {
         Payload::Text(t) => t.len(),
@@ -1097,6 +1101,33 @@ fn send_with(
         Ok(()) => Ok(message.to_result()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// `value` serialized, or `None` once it runs past `limit` bytes: a large
+/// payload is refused without being written out whole.
+fn json_within(value: &Value, limit: usize) -> Option<String> {
+    struct Capped {
+        out: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Capped {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.out.len() + buf.len() > self.limit {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut capped = Capped {
+        out: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut capped, value).ok()?;
+    String::from_utf8(capped.out).ok()
 }
 
 /// RFC 4648 §4 bytes, or `None` for anything not in canonical form: the
