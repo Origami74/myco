@@ -863,6 +863,11 @@ impl Scoped {
         if admitted != Added::New {
             return admitted;
         }
+        // One hop: a signal from a peer follows no other peer's `REQ`.
+        let provenance = Provenance {
+            hops: 0,
+            ..provenance
+        };
         let _ = self.live.send(Kept {
             n,
             event,
@@ -964,6 +969,11 @@ impl Scoped {
         }
         self.orphaned(orphans);
         self.changed();
+        // One hop: a signal from a peer follows no other peer's `REQ`.
+        let provenance = Provenance {
+            hops: 0,
+            ..provenance
+        };
         let _ = self.live.send(Kept {
             n,
             event,
@@ -1481,8 +1491,15 @@ impl Neighbors {
             return false;
         }
         // Kept with no more hops than this side would ever give: a peer's
-        // 255 must not live on in provenance for later code to trust.
-        let ttl = ttl.min(record.policy.publish_hops.saturating_add(1));
+        // 255 must not live on in provenance for later code to trust. A
+        // signal goes one hop: it reached the peer it was meant for, and
+        // passing it on would let one link spend this side's budget on the
+        // next.
+        let ttl = if is_signal(&event) {
+            0
+        } else {
+            ttl.min(record.policy.publish_hops.saturating_add(1))
+        };
         let provenance = Provenance::pushed(ttl, record.policy.pass_on);
         let added = match self
             .scoped
@@ -1856,7 +1873,9 @@ impl NeighborData for Neighbors {
                     return Err(NeighborError::Denied);
                 }
                 if hops > 0 {
-                    self.forward(record.id, event, None, hops - 1);
+                    // A signal goes to the linked peers only (see `receive`).
+                    let ttl = if is_signal(&event) { 0 } else { hops - 1 };
+                    self.forward(record.id, event, None, ttl);
                 }
                 Ok(())
             }

@@ -123,9 +123,14 @@ One exception to "kept, then carried": WebRTC signaling (NIP-100, kind
 25050), so a NAP-WEBRTC call can be set up inside a neighborhood with no
 relay (`signaling.neighborhood`).
 
-- **Not kept.** A signal goes to this device's subscribers and, as hops and
-  policy allow, to the links carrying the neighborhood. It is never written
-  to the scoped store, so no later reader (here or on a peer) sees it.
+- **Not kept.** A signal goes to this device's subscribers and, as policy
+  allows, to the links carrying the neighborhood. It is never written to
+  the scoped store, so no later reader (here or on a peer) sees it.
+- **One hop.** A signal published here goes to the linked peers with
+  `ttl = 0`; one a peer sends is not passed on to other links, pushed or
+  following an open `REQ`, whatever hops the neighborhood gives. A call is
+  between two linked phones: passing signals on would only let one link
+  spend this device's signal budget on the next.
 - **Once.** Each id is passed on once per neighborhood. Ids are remembered
   for 10 minutes, as long as a signal can be fresh, so a replay is always
   caught; past 16 384 in a neighborhood, new signals are refused rather
@@ -134,9 +139,9 @@ relay (`signaling.neighborhood`).
   `expiration`, is dropped.
 - **Paced.** Each link may pass 20 signals a second, in bursts of 100;
   past that they are dropped.
-- Everything else about carriage is unchanged: mutes, `pass_on`, hops, and
-  which links carry the neighborhood. In `nearby` a signal reaches the
-  phones in reach and stops.
+- Everything else about carriage is unchanged: mutes, publish hops (`0`
+  sends to no peer), and which links carry the neighborhood. In `nearby` a
+  signal reaches the phones in reach and stops.
 
 Other ephemeral kinds are still refused: what the store does not keep is
 not carried.

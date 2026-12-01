@@ -1576,6 +1576,67 @@ async fn a_stale_signal_is_not_passed_on() {
     assert!(!next(&mut feed, "old", 2).await);
 }
 
+/// A signal goes one hop: Alice's reaches Bob, and Bob passes it to nobody
+/// (not pushed on, not following Carol's open `REQ`), however many hops the
+/// neighborhood gives posts. Bob's own reaches Carol.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_from_a_link_is_not_passed_on() {
+    let (alice, bob, carol) = (device().await, device().await, device().await);
+    let alice_addr = club(&alice).await;
+    let bob_addr = join_club(&alice, &bob).await;
+    let carol_addr = join_club(&bob, &carol).await;
+    let id = club_id(&alice);
+    let mut at_bob = bob
+        .neighbors
+        .subscribe(&app(), &bob_addr, signals())
+        .await
+        .unwrap();
+    // Carol follows Bob for posts and signals both; a post Bob holds shows
+    // her `REQ` is open.
+    bob.neighbors
+        .scoped
+        .add_shared(id, note("marker"))
+        .await
+        .unwrap();
+    let mut both = kind1();
+    both.extend(signals());
+    let mut at_carol = carol
+        .neighbors
+        .subscribe(&app(), &carol_addr, both)
+        .await
+        .unwrap();
+    assert!(until(&mut at_carol, "marker")
+        .await
+        .iter()
+        .any(|s| s == "marker"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    alice
+        .neighbors
+        .publish(
+            &app(),
+            &alice_addr,
+            signal("from alice", nostr::Timestamp::now()),
+        )
+        .await
+        .unwrap();
+    assert!(next(&mut at_bob, "from alice", 10).await, "Bob has it");
+    bob.neighbors
+        .publish(
+            &app(),
+            &bob_addr,
+            signal("from bob", nostr::Timestamp::now()),
+        )
+        .await
+        .unwrap();
+    let seen = until(&mut at_carol, "from bob").await;
+    assert!(seen.iter().any(|s| s == "from bob"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|s| s == "from alice"),
+        "not through Bob: {seen:?}"
+    );
+}
+
 /// A NAP-WEBRTC session named into a neighborhood sets up over the link
 /// alone: relays here reach nothing, and two linked devices still connect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
