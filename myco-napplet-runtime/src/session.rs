@@ -201,7 +201,7 @@ struct Generation {
     /// Weak so a backlog handle cannot keep the session's work alive.
     work: std::sync::Weak<ScopeOwner>,
     /// Woken when it ends (see [`SubscriptionHandle::closed`]).
-    waker: Option<std::task::Waker>,
+    wakers: Vec<std::task::Waker>,
 }
 
 type GenerationRef = Arc<Mutex<Generation>>;
@@ -209,17 +209,18 @@ type GenerationRef = Arc<Mutex<Generation>>;
 /// Mark the generation closed before stopping work. Callbacks and wakeups
 /// run outside the subscription locks: they may re-enter the session.
 fn end_generation(generation: &GenerationRef) {
-    let (work, waker) = {
+    let (work, wakers) = {
         let mut generation = generation.lock().unwrap();
         generation.closed = true;
-        (generation.work.upgrade(), generation.waker.take())
+        (
+            generation.work.upgrade(),
+            std::mem::take(&mut generation.wakers),
+        )
     };
     if let Some(work) = work {
         work.cancel();
     }
-    if let Some(waker) = waker {
-        waker.wake();
-    }
+    wakers.into_iter().for_each(std::task::Waker::wake);
 }
 
 /// Per live subscription, its current generation. Shared by every clone of
@@ -284,7 +285,9 @@ impl SubscriptionHandle {
             if generation.closed {
                 return std::task::Poll::Ready(());
             }
-            generation.waker = Some(cx.waker().clone());
+            if !generation.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                generation.wakers.push(cx.waker().clone());
+            }
             std::task::Poll::Pending
         })
     }
@@ -1057,5 +1060,21 @@ mod tests {
         drop(snapshot);
         assert!(session.is_cancelled());
         assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn closing_a_subscription_wakes_every_waiter() {
+        let mut s = session(&[]);
+        s.subscribe_in("neighbor", "s", vec![]).unwrap();
+        let handle = s.subscription_handle("neighbor", "s");
+        let waiters: Vec<_> = (0..2).map(|_| tokio::spawn(handle.closed())).collect();
+        tokio::task::yield_now().await;
+        s.unsubscribe_in("neighbor", "s");
+        for waiter in waiters {
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                .await
+                .expect("every waiter wakes")
+                .unwrap();
+        }
     }
 }

@@ -422,6 +422,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was turned off and on by hand. It now rebuilds Bluetooth after such a
   restart, and once more if its scanner hears nothing for two minutes.
 
+- **Closing a subscription to several neighborhoods lets go of all of
+  them.** Only the last one stopped; the rest kept following their peers.
 - **The mesh is up however Myco starts.** It came up only when Myco's main
   screen opened, so an app opened from its home-screen icon, a share into
   Myco, or a phone just restarted had no mesh until then. It now starts
