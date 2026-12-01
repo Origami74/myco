@@ -1065,6 +1065,13 @@ impl Session {
             }
             "offer" => self.on_offer(peer, event, at).await,
             "answer" => {
+                // Only to an offer of ours: nothing is decrypted for a peer
+                // we are not connecting to.
+                let ours =
+                    self.me.to_hex() < peer.to_hex() && self.lock().peers.contains_key(&peer);
+                if !ours {
+                    return;
+                }
                 if let Some(payload) = self.open_description(&peer, &event, "answer").await {
                     self.on_answer(peer, payload).await;
                 }
@@ -1149,6 +1156,17 @@ impl Session {
         if recipient.as_ref().is_some_and(|r| *r != self.me.to_hex()) {
             return;
         }
+        // Addressed (an offer or answer): nothing is decrypted, and no signer
+        // asked, for a peer we never heard say `hello`, or one the napplet
+        // has not let in. Asked about, it offers again once admitted.
+        if recipient.is_some() {
+            if !self.lock().soy_peers.contains_key(&peer) {
+                return;
+            }
+            if self.hold_for_admission(&peer) {
+                return;
+            }
+        }
         let plain = match &recipient {
             Some(_) => match self.key.decrypt(&peer, &event.content).await {
                 Ok(plain) => plain,
@@ -1201,16 +1219,9 @@ impl Session {
         };
         match body.kind.as_str() {
             // The lower key offers; an offer the wrong way round is not ours.
-            "offer" if peer.to_hex() < self.me.to_hex() => {
-                // Not admitted (yet, or again after its last connection was
-                // given up): ask the napplet, and drop the offer. It offers
-                // again every few seconds, and is answered once let in.
-                if self.spec.napplet_admits && !self.lock().admitted.contains(&peer) {
-                    self.hold_for_admission(&peer);
-                    return;
-                }
-                self.offered(peer, payload, at).await;
-            }
+            // Admitted, or no admission asked (checked above, before
+            // decrypting).
+            "offer" if peer.to_hex() < self.me.to_hex() => self.offered(peer, payload, at).await,
             "answer" if self.me.to_hex() < peer.to_hex() => self.on_answer(peer, payload).await,
             _ => {}
         }

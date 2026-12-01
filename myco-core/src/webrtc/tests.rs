@@ -979,3 +979,166 @@ async fn myco_meets_a_soy_rtc_only_shell() {
         }
     );
 }
+
+/// A signer that counts what it is asked to decrypt.
+struct Counting {
+    keys: Keys,
+    decrypts: std::sync::atomic::AtomicUsize,
+}
+
+impl Counting {
+    fn new(keys: &Keys) -> Arc<Self> {
+        Arc::new(Self {
+            keys: keys.clone(),
+            decrypts: Default::default(),
+        })
+    }
+
+    fn decrypts(&self) -> usize {
+        self.decrypts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl myco_napplet_runtime::Signer for Counting {
+    async fn public_key(&self) -> anyhow::Result<nostr::PublicKey> {
+        Ok(self.keys.public_key())
+    }
+    async fn sign(&self, unsigned: nostr::UnsignedEvent) -> anyhow::Result<Event> {
+        Ok(unsigned.sign_with_keys(&self.keys)?)
+    }
+    async fn nip44_encrypt(&self, peer: &PublicKey, plain: &str) -> anyhow::Result<String> {
+        Ok(nip44::encrypt(
+            self.keys.secret_key(),
+            peer,
+            plain,
+            nip44::Version::V2,
+        )?)
+    }
+    async fn nip44_decrypt(&self, peer: &PublicKey, cipher: &str) -> anyhow::Result<String> {
+        self.decrypts.fetch_add(1, Ordering::SeqCst);
+        Ok(nip44::decrypt(self.keys.secret_key(), peer, cipher)?)
+    }
+}
+
+/// Keys whose hex sorts below `above`'s: a peer that offers to `above`.
+fn keys_below(above: &Keys) -> Keys {
+    loop {
+        let k = Keys::generate();
+        if k.public_key().to_hex() < above.public_key().to_hex() {
+            return k;
+        }
+    }
+}
+
+/// A `soy-rtc/1` signal from `from` on `wire`: plaintext, or NIP-44 to `to`.
+fn soy_event(from: &Keys, wire: &str, body: &soy::Body, to: Option<PublicKey>) -> Event {
+    let plain = serde_json::to_string(body).unwrap();
+    let mut tags = vec![Tag::custom(nostr::TagKind::custom("d"), [wire])];
+    let content = match to {
+        Some(peer) => {
+            tags.push(Tag::public_key(peer));
+            nip44::encrypt(from.secret_key(), &peer, &plain, nip44::Version::V2).unwrap()
+        }
+        None => plain,
+    };
+    EventBuilder::new(Kind::Custom(KIND_SIGNAL), content)
+        .tags(tags)
+        .sign_with_keys(from)
+        .unwrap()
+}
+
+fn soy_body(wire: &str, nonce: &str, kind: &str, to: Option<&str>, sdp: Option<&str>) -> soy::Body {
+    soy::Body {
+        v: soy::PROFILE.into(),
+        wire: wire.into(),
+        nonce: nonce.into(),
+        kind: kind.into(),
+        to: to.map(str::to_string),
+        sdp: sdp.map(str::to_string),
+        realtime: None,
+    }
+}
+
+/// An addressed `soy-rtc/1` signal from a peer never heard saying `hello`,
+/// or from one not admitted, is not decrypted: the signer is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_soy_rtc_offer_is_not_decrypted_before_admission() {
+    let relay = Arc::new(Relay::default());
+    let kb = Keys::generate();
+    let signer = Counting::new(&kb);
+    let db = Device {
+        core: device(&relay, &kb).core.soy_only(),
+        signer: signer.clone(),
+    };
+    let mut s = soy_spec(room("r1"));
+    s.napplet_admits = true;
+    let wire = soy::wire(
+        &soy::namespace(&s).unwrap(),
+        &kb.public_key().to_hex(),
+        &s.scope,
+        &soy::channel(&s),
+        s.protocol.as_deref(),
+    );
+    let mut b = open(&db, s).await;
+    let ka = keys_below(&kb);
+    let offer = |n: &str| {
+        soy_event(
+            &ka,
+            &wire,
+            &soy_body(&wire, n, "offer", Some("whatever"), Some("v=0")),
+            Some(kb.public_key()),
+        )
+    };
+    // Never said hello.
+    relay.publish(&[], &offer("n1"), Duration::ZERO).await;
+    // Said hello: asked about, not admitted.
+    let hello = soy_event(
+        &ka,
+        &wire,
+        &soy_body(&wire, "n1", "hello", None, None),
+        None,
+    );
+    relay.publish(&[], &hello, Duration::ZERO).await;
+    wait_for(&mut b, 5, |e| matches!(e, LinkEvent::Request { .. })).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    relay.publish(&[], &offer("n1"), Duration::ZERO).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(signer.decrypts(), 0, "decrypted for a peer not let in");
+}
+
+/// A NIP-100 `answer` from a peer we made no offer to is not decrypted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_to_no_offer_of_ours_is_not_decrypted() {
+    let relay = Arc::new(Relay::default());
+    let ka = Keys::generate();
+    let signer = Counting::new(&ka);
+    let da = Device {
+        core: device(&relay, &ka).core,
+        signer: signer.clone(),
+    };
+    let _a = open(&da, spec(room("r1"))).await;
+    let stranger = keys_above(&ka);
+    let hash = hex::encode(Sha256::digest("r1".as_bytes()));
+    let cipher = nip44::encrypt(
+        stranger.secret_key(),
+        &ka.public_key(),
+        "{}",
+        nip44::Version::V2,
+    )
+    .unwrap();
+    let answer = EventBuilder::new(Kind::Custom(KIND_SIGNAL), cipher)
+        .tags([
+            Tag::custom(nostr::TagKind::custom("type"), ["answer"]),
+            Tag::custom(
+                nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::R)),
+                [hash.as_str()],
+            ),
+            Tag::public_key(ka.public_key()),
+        ])
+        .sign_with_keys(&stranger)
+        .unwrap();
+    relay.publish(&[], &answer, Duration::ZERO).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(signer.decrypts(), 0, "decrypted an answer to nothing");
+}
