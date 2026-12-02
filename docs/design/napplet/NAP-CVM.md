@@ -97,7 +97,8 @@ private-address check at the dial. **Offline:** `request` fails with
   beyond that is dropped.
 - **Request ids** are unique per session. An id whose request never reached
   a relay (initialization failed or timed out first) is free to use again.
-  Only the last 1024 are remembered. An id over 256 bytes is
+  Once 1024 newer calls have finished, an id is let go; one whose call is
+  still running never is. An id over 256 bytes as JSON is
   `invalid message`.
 - **Initialization:** before the first request, unless the napplet sends
   `initialize` itself or sets `initialize: false`. Notifications and

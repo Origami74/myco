@@ -101,9 +101,10 @@ const RECEIVED_MEMORY: usize = 1024;
 /// server sends beyond that is dropped, not delivered: the server picks the
 /// pace, so the bound is the runtime's.
 pub const MAX_SERVER_REQUESTS: usize = 64;
-/// Used request ids one session remembers; the oldest are let go.
+/// Request ids of finished calls one session remembers; the oldest are let
+/// go. An id whose call is still running is always kept.
 const CLIENT_ID_MEMORY: usize = 1024;
-/// The longest request id taken, as JSON.
+/// The longest request id taken, measured as JSON (a string's quotes count).
 const MAX_CLIENT_ID_BYTES: usize = 256;
 /// What the runtime tells a server it is, in `initialize`. Generic on
 /// purpose: the transport key is thrown away per window and server, and a
@@ -310,9 +311,12 @@ struct State {
     closed: bool,
     /// Waiting requests, by the id of the event that carried them.
     pending: HashMap<EventId, Pending>,
-    /// JSON-RPC ids the napplet has used for requests in this session.
-    client_ids: HashSet<String>,
-    client_id_order: VecDeque<String>,
+    /// JSON-RPC ids the napplet has used for requests in this session, as a
+    /// hash of their JSON: a fixed size however long the id.
+    client_ids: HashSet<ClientIdKey>,
+    /// The ones whose call is over, oldest first: only these are let go
+    /// past [`CLIENT_ID_MEMORY`].
+    finished_ids: VecDeque<ClientIdKey>,
     /// Server requests delivered to the napplet and not yet answered: by
     /// JSON-RPC id, the id of the event that carried each, which the answer
     /// `e`-tags.
@@ -561,30 +565,33 @@ impl Drop for PendingGuard {
     }
 }
 
+/// A request id as a session remembers it: the sha256 of its JSON.
+type ClientIdKey = [u8; 32];
+
 /// A client request id taken for one call. Duplicates are refused while it
-/// is held; if the call ends before the request was handed to the relays —
-/// a failed initialization, a refused publish slot, a timeout before
-/// sending — the id is given back, so the napplet may retry under it.
+/// is held, and after, until [`CLIENT_ID_MEMORY`] newer calls have finished.
+/// If the call ends before the request was handed to the relays — a failed
+/// initialization, a refused publish slot, a timeout before sending — the id
+/// is given back, so the napplet may retry under it.
 struct ClaimedId {
     session: Arc<ServerSession>,
-    key: String,
+    key: ClientIdKey,
     sent: AtomicBool,
 }
 
 impl ClaimedId {
-    fn take(session: &Arc<ServerSession>, key: String) -> Result<Self, &'static str> {
+    fn take(session: &Arc<ServerSession>, json: String) -> Result<Self, &'static str> {
+        if json.len() > MAX_CLIENT_ID_BYTES {
+            return Err(INVALID_MESSAGE);
+        }
+        use nostr::hashes::Hash as _;
+        let key = nostr::hashes::sha256::Hash::hash(json.as_bytes()).to_byte_array();
         let mut state = session.state.lock().unwrap();
         if state.closed {
             return Err(SESSION_CLOSED);
         }
-        if key.len() > MAX_CLIENT_ID_BYTES || !state.client_ids.insert(key.clone()) {
+        if !state.client_ids.insert(key) {
             return Err(INVALID_MESSAGE);
-        }
-        state.client_id_order.push_back(key.clone());
-        if state.client_id_order.len() > CLIENT_ID_MEMORY {
-            if let Some(oldest) = state.client_id_order.pop_front() {
-                state.client_ids.remove(&oldest);
-            }
         }
         Ok(Self {
             session: session.clone(),
@@ -595,12 +602,19 @@ impl ClaimedId {
 }
 
 impl Drop for ClaimedId {
+    /// The call is over. Not sent: the id is free again. Sent: it joins the
+    /// finished ones, and the oldest of those past the bound are let go —
+    /// never one still held, so a running call's id cannot be reused.
     fn drop(&mut self) {
+        let mut state = self.session.state.lock().unwrap();
         if !self.sent.load(Ordering::SeqCst) {
-            let mut state = self.session.state.lock().unwrap();
             state.client_ids.remove(&self.key);
-            if let Some(at) = state.client_id_order.iter().rposition(|k| *k == self.key) {
-                state.client_id_order.remove(at);
+            return;
+        }
+        state.finished_ids.push_back(self.key);
+        while state.finished_ids.len() > CLIENT_ID_MEMORY {
+            if let Some(oldest) = state.finished_ids.pop_front() {
+                state.client_ids.remove(&oldest);
             }
         }
     }
