@@ -26,7 +26,20 @@ pub struct MemNeighbors {
     pub published: Mutex<Vec<(String, nostr::Event)>>,
     /// Upload buffer addresses observed on entry, before copying into storage.
     pub upload_pointers: Mutex<Vec<usize>>,
+    /// Keep each subscription's live feed open until it is dropped, as a
+    /// real host's follow of quiet peers is, instead of ending it at once.
+    pub hold_feeds: bool,
+    open_feeds: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     calls: Mutex<Vec<String>>,
+}
+
+/// Counts one held feed open until the feed is dropped.
+struct FeedGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for FeedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl MemNeighbors {
@@ -68,8 +81,15 @@ impl MemNeighbors {
             blobs: Mutex::default(),
             published: Mutex::default(),
             upload_pointers: Mutex::default(),
+            hold_feeds: false,
+            open_feeds: std::sync::Arc::default(),
             calls: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Held feeds not yet dropped (see [`MemNeighbors::hold_feeds`]).
+    pub fn open_feeds(&self) -> usize {
+        self.open_feeds.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What the host was asked to change, in order.
@@ -122,7 +142,8 @@ impl NeighborData for MemNeighbors {
         Ok(())
     }
 
-    /// The backlog is what was published to the same address; nothing live.
+    /// The backlog is what was published to the same address; nothing live,
+    /// and the live feed ends at once unless [`MemNeighbors::hold_feeds`].
     async fn subscribe(
         &self,
         _napplet: &NappletIdentity,
@@ -138,9 +159,24 @@ impl NeighborData for MemNeighbors {
             .filter(|(a, _)| a == address)
             .map(|(_, e)| e.clone())
             .collect();
+        if !self.hold_feeds {
+            return Ok(Feed {
+                backlog,
+                live: Box::pin(futures_util::stream::empty()),
+            });
+        }
+        self.open_feeds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = FeedGuard(self.open_feeds.clone());
+        // The guard is held by the pending read, so it goes when the feed
+        // is dropped and not before.
+        let live = futures_util::stream::unfold(guard, |guard| async move {
+            let _held = guard;
+            std::future::pending::<Option<(nostr::Event, FeedGuard)>>().await
+        });
         Ok(Feed {
             backlog,
-            live: Box::pin(futures_util::stream::empty()),
+            live: Box::pin(live),
         })
     }
 

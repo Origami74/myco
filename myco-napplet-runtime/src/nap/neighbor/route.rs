@@ -281,7 +281,7 @@ mod tests {
     use super::super::testing::MemNeighbors;
     use crate::dispatch::{dispatch, NapContext};
     use crate::seams::Envelope;
-    use crate::session::{NappletIdentity, Session};
+    use crate::session::{NappletIdentity, Session, Streamer};
     use crate::testing::test_context;
     use serde_json::{json, Value};
     use std::sync::Arc;
@@ -393,6 +393,43 @@ mod tests {
         assert_eq!(r[0]["error"], "denied");
         assert_eq!(r[0]["relays"][HOME], false);
         assert!(host.published.lock().unwrap().is_empty());
+    }
+
+    /// Closing an `outbox` subscription that follows several addresses lets
+    /// go of every one of them, not only the last, even while their peers
+    /// stay quiet.
+    #[tokio::test]
+    async fn closing_an_outbox_subscription_lets_go_of_every_address() {
+        let (mut ctx, _signer) = test_context();
+        let mut host = MemNeighbors::household();
+        host.hold_feeds = true;
+        let host = Arc::new(host);
+        ctx.neighbor = host.clone();
+        let mut s = session(&["neighbor", "outbox"]).with_streamer(Streamer {
+            push: Arc::new(|_| {}),
+            spawn: Arc::new(|work| {
+                tokio::spawn(work);
+            }),
+        });
+        let peer = super::super::address::format("h2c", Some("p7f"));
+        let sub = Envelope::new("outbox.subscribe")
+            .with_id("s1")
+            .with_field("subId", "o1")
+            .with_field("filters", json!([{"kinds": [1]}]))
+            .with_field("options", json!({"relays": [HOME, peer]}));
+        send(&ctx, &mut s, sub).await;
+        tokio::task::yield_now().await;
+        assert_eq!(host.open_feeds(), 2);
+
+        let close = Envelope::new("outbox.close").with_field("subId", "o1");
+        send(&ctx, &mut s, close).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while host.open_feeds() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every feed dropped");
     }
 
     #[tokio::test]
