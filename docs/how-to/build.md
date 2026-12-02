@@ -138,15 +138,25 @@ Required before a PR (per `CONTRIBUTING.md`): `cargo fmt --check`,
 
 ## 4. The `fips` dependency
 
-Myco depends on the upstream [`fips`](https://github.com/jmcorgan/fips) crate
-as a **path dependency at `reference/fips`** — a local, gitignored checkout.
+Myco depends on the upstream [`fips`](https://github.com/jmcorgan/fips)
+repository, checked out at `reference/fips` — a local, gitignored checkout.
 Nothing builds without it.
+
+fips is a workspace: the `fips-mesh` package (library `fips`) lives in
+`crates/fips`, and the protocol core it brings, `fips-core`, in
+`crates/fips-core`. Myco depends on `fips-mesh` by path:
 
 ```toml
 # Cargo.toml (workspace)
-fips = { path = "reference/fips", default-features = false }
+fips = { package = "fips-mesh", path = "reference/fips/crates/fips", default-features = false }
 exclude = ["reference/fips"]      # its own warnings, not ours; clippy skips it
 ```
+
+A checkout from before the split (one crate at the root) no longer builds:
+update it to a commit with `crates/`. Types that moved to `fips-core`
+(`PeerIdentity`, `Ipv6Address`, `encode_nsec`) are reached as
+`fips::fips_core::identity::…`, and the node is given its identity with
+`Node::with_identity`, since fips's config no longer holds a key.
 
 ### Which branch
 
@@ -160,8 +170,10 @@ and which are upstream candidates.
 
 The Android build additionally reads `MYCO_FIPS_REPO_PATH` and emits a
 `--config patch.crates-io.<package>.path="…"` override for the `cargo ndk` call
-(`localFipsCargoConfigArgs()` in `build.gradle.kts`), with the package name read
-from the checkout's `Cargo.toml`. fips is published as `fips-mesh` (crates.io's
+(`localFipsCargoConfigArgs()` in `build.gradle.kts`). The variable names the
+fips repository; the build uses its `crates/fips` package (or the root, in a
+checkout from before the split), with the package name read from that
+`Cargo.toml`. fips is published as `fips-mesh` (crates.io's
 `fips` is another crate); its library is still `fips`, which is why the
 workspace depends on it as `fips = { package = "fips-mesh", path = … }`. It refuses to build if
 the variable is set and does not point at a fips checkout. A `patch.crates-io`

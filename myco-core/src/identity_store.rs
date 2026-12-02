@@ -17,7 +17,7 @@ pub fn load_or_generate(data_dir: &Path) -> anyhow::Result<String> {
         }
     }
     let id = fips::Identity::generate();
-    let nsec = fips::encode_nsec(&id.keypair().secret_key());
+    let nsec = fips::fips_core::identity::encode_nsec(&id.keypair().secret_key());
     std::fs::write(&path, &nsec)?;
     Ok(nsec)
 }

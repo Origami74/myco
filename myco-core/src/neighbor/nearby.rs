@@ -126,7 +126,7 @@ impl DirectPeers for NoDirectPeers {
 
 /// The FIPS address of a device npub.
 pub fn fips_address(npub: &str) -> Option<Ipv6Addr> {
-    fips::PeerIdentity::from_npub(npub)
+    fips::fips_core::identity::PeerIdentity::from_npub(npub)
         .ok()
         .map(|p| p.address().to_ipv6())
 }
