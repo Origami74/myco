@@ -437,6 +437,46 @@ async fn a_blob_kept_in_the_neighborhood_is_fetched_over_the_link() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn blobs_being_sent_count_against_the_read_limit() {
+    let (alice, bob, alice_addr, _) = linked_club().await;
+    let bytes = vec![7u8; 16 << 20];
+    let sha = sha256_hex(&bytes);
+    alice
+        .neighbors
+        .upload(&app(), &alice_addr, &bytes, &sha)
+        .await
+        .unwrap();
+    let link = bob.svc.links.all().remove(0);
+    let rest = format!("blob/{sha}?n={}", club_id(&bob).to_hex());
+    let get = || super::service::call_transfer(&link, &rest);
+
+    // Bodies left unread hold their permits, so one fetch is turned away.
+    let mut stalled = Vec::new();
+    while stalled.len() < 8 {
+        let resp = get().await.unwrap();
+        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        stalled.push(resp);
+    }
+    assert!(
+        stalled.len() < 8,
+        "every fetch was served while all stalled"
+    );
+
+    drop(stalled);
+    let mut status = reqwest::StatusCode::SERVICE_UNAVAILABLE;
+    for _ in 0..50 {
+        status = get().await.unwrap().status();
+        if status.is_success() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(status.is_success(), "permits come back when the bodies go");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_blob_outside_the_neighborhood_is_not_served() {
     let (alice, bob, _, bob_addr) = linked_club().await;
     // Alice holds it, but in another neighborhood Bob isn't in.

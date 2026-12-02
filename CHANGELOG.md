@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   phone pushed in was kept but not given to anyone following this phone,
   so with three phones in a chain, messages reached one end and not the
   other.
+- Sending files to several neighbors at once can't run the phone out of
+  memory: at most 4 are held while they're sent.
 - A neighbor that stopped answering is checked on less often, backing off
   from every minute to every 10 minutes. Opening Myco checks it again at once.
 - Reduce idle UDP descriptor fan-out polling while fencing already-received
