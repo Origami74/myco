@@ -185,6 +185,10 @@ Candidates go only to admitted peers, but they are addresses:
 
 ## Timing
 
+- A signal is sent once one relay has taken it. The other relays are
+  written in the background, each given up after 10 s. Waiting for all of
+  them made each hello, offer and answer as slow as the slowest relay, and
+  they go out one after another.
 - A description goes out once gathering is done, or after **300 ms** in a
   neighborhood (its peers are on the mesh or the local network, so a STUN
   answer adds nothing) and **2 s** online.

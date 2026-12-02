@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reloads is connected again, and a peer the app turns away is told only
   that. A connection signs with the identity you give the app, and an app
   that asks for a throwaway identity never reveals this phone's mesh
-  address.
+  address. Setting a call up no longer waits on a relay that doesn't
+  answer: a signal is on its way once one relay has taken it.
 - **Turn the mesh on from an app.** When an app sends into Nearby while
   the mesh is off, its window offers to turn the mesh on, once.
 
