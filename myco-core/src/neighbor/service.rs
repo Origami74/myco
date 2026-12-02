@@ -22,14 +22,16 @@
 //! check failed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use super::id::NeighborhoodId;
@@ -630,9 +632,10 @@ async fn blob(
         return refused();
     }
     // A blob is read whole into memory: only a few at once, so 64 requests
-    // in flight can't hold 64 large files.
+    // in flight can't hold 64 large files. The permit goes with the body,
+    // which holds the file until it is sent.
     static READING: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let Ok(_reading) = READING
+    let Ok(reading) = READING
         .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOBS_READING)))
         .clone()
         .try_acquire_owned()
@@ -640,11 +643,24 @@ async fn blob(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match neighbors.link_blob(n, &sha256).await {
-        Some(bytes) => (
-            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
-            bytes,
-        )
-            .into_response(),
+        Some(bytes) => {
+            let len = HeaderValue::from(bytes.len());
+            let body = futures_util::stream::iter([Ok::<_, Infallible>(bytes)]).map(move |chunk| {
+                let _held = &reading;
+                chunk
+            });
+            (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/octet-stream"),
+                    ),
+                    (header::CONTENT_LENGTH, len),
+                ],
+                Body::from_stream(body),
+            )
+                .into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
