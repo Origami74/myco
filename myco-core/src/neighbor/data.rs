@@ -337,6 +337,33 @@ fn is_blob(key: &str) -> bool {
     key.starts_with("blob:")
 }
 
+/// Build every queued neighborhood's keep set in one pass over the scope keys.
+fn event_prune_keeps<'a>(
+    events: HashSet<NeighborhoodId>,
+    keys: impl Iterator<Item = (&'a String, &'a BTreeMap<NeighborhoodId, Held>)>,
+) -> HashMap<NeighborhoodId, HashSet<[u8; 32]>> {
+    let mut keeps: HashMap<_, HashSet<_>> =
+        events.into_iter().map(|n| (n, HashSet::new())).collect();
+    if keeps.is_empty() {
+        return keeps;
+    }
+    for (key, ns) in keys {
+        if is_blob(key) {
+            continue;
+        }
+        let mut id = [0u8; 32];
+        if hex::decode_to_slice(key, &mut id).is_err() {
+            continue;
+        }
+        for n in ns.keys() {
+            if let Some(keep) = keeps.get_mut(n) {
+                keep.insert(id);
+            }
+        }
+    }
+    keeps
+}
+
 /// What one neighborhood keeps, for its quota.
 #[derive(Debug, Clone, Copy, Default)]
 struct Usage {
@@ -484,6 +511,38 @@ impl Table {
         if !over {
             return Vec::new();
         }
+        if !blobs {
+            let target = quota.events / 10 * 9;
+            let count = usage.events.saturating_sub(target);
+            // Borrow candidates; only keys leaving this scope need owning.
+            let victims: Vec<String> = {
+                let mut candidates: Vec<(bool, u64, &str)> = self
+                    .keys
+                    .iter()
+                    .filter(|(key, _)| !is_blob(key))
+                    .filter_map(|(key, ns)| ns.get(&n).map(|h| (h.mine, h.seq, key.as_str())))
+                    .collect();
+                let count = count.min(candidates.len());
+                if count < candidates.len() {
+                    candidates.select_nth_unstable(count);
+                }
+                candidates.truncate(count);
+                // Others' first, then oldest, with the original key tie-break
+                // and orphan-return order even when sequence values coincide.
+                candidates.sort_unstable();
+                candidates
+                    .into_iter()
+                    .map(|(_, _, key)| key.to_owned())
+                    .collect()
+            };
+            let mut orphans = Vec::new();
+            for key in victims {
+                if self.remove(&key, n) {
+                    orphans.push(key);
+                }
+            }
+            return orphans;
+        }
         // Others' first, oldest first, then this device's own: a peer
         // pushing thousands of events must not evict what we published
         // (posts, shared update manifests) while its own are left.
@@ -514,6 +573,65 @@ impl Table {
         }
         orphans
     }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+
+    #[test]
+    fn event_victims_preserve_ties_ownership_and_shared_scopes() {
+        // A table test needs only distinct ids, not the name derivation.
+        let n = eviction_test_id(1);
+        let other = eviction_test_id(2);
+        let mut table = Table::default();
+        for (key, mine) in [("c", false), ("a", false), ("b", false), ("own", true)] {
+            table.insert(key, n, Provenance { mine, hops: 2 }, 0);
+            table.keys.get_mut(key).unwrap().get_mut(&n).unwrap().seq = 1;
+        }
+        table.insert("a", other, Provenance::default(), 0);
+        table.insert("blob:keep", n, Provenance::default(), 42);
+        let orphans = table.evict(
+            n,
+            Quota {
+                events: 3,
+                bytes: 0,
+            },
+            false,
+        );
+        assert_eq!(orphans, ["b", "c", "own"]);
+        assert!(table.get("a", n).is_none());
+        assert!(table.get("a", other).is_some());
+        assert!(table.get("blob:keep", n).is_some());
+        assert_eq!(table.usage[&n].events, 0);
+        assert_eq!(table.usage[&n].bytes, 42);
+        assert_eq!(table.usage[&other].events, 1);
+    }
+
+    #[test]
+    fn event_quota_rounds_before_multiplying_and_is_inclusive() {
+        let n = eviction_test_id(1);
+        let mut table = Table::default();
+        for i in 0..11 {
+            table.insert(&format!("event-{i:02}"), n, Provenance::default(), 0);
+        }
+        let quota = Quota {
+            events: 11,
+            bytes: 0,
+        };
+        assert!(table.evict(n, quota, false).is_empty());
+        table.insert("event-11", n, Provenance::default(), 0);
+        assert_eq!(
+            table.evict(n, quota, false),
+            ["event-00", "event-01", "event-02"]
+        );
+        assert_eq!(table.usage[&n].events, 9);
+    }
+}
+
+#[cfg(test)]
+fn eviction_test_id(byte: u8) -> NeighborhoodId {
+    NeighborhoodId::from_hex(&format!("{byte:02x}").repeat(32)).unwrap()
 }
 
 /// Neighborhood events: their store, which neighborhood each belongs to and
@@ -550,6 +668,8 @@ pub struct Scoped {
     live: broadcast::Sender<Kept>,
     /// Signals passed on lately and what each link may still pass.
     signals: Mutex<Signals>,
+    /// Only neighborhoods with live listeners have a bus.
+    live_scopes: Mutex<HashMap<NeighborhoodId, broadcast::Sender<Kept>>>,
 }
 
 /// Events the live feed holds for a receiver that is behind; one further
@@ -709,6 +829,36 @@ pub fn is_signal(event: &Event) -> bool {
     SIGNAL_KINDS.contains(&event.kind.as_u16())
 }
 
+/// A scope listener removes its bus when the last listener goes away.
+pub(super) struct ScopedLive {
+    rx: Option<broadcast::Receiver<Kept>>,
+    scoped: Weak<Scoped>,
+    n: NeighborhoodId,
+}
+
+impl ScopedLive {
+    pub(super) async fn recv(&mut self) -> Result<Kept, broadcast::error::RecvError> {
+        self.rx.as_mut().unwrap().recv().await
+    }
+}
+
+impl Drop for ScopedLive {
+    fn drop(&mut self) {
+        if let Some(scoped) = self.scoped.upgrade() {
+            let mut buses = scoped.live_scopes.lock().unwrap();
+            // Drop under the same lock as subscribe: simultaneous last drops
+            // cannot leave an abandoned sender, or remove a new listener's bus.
+            drop(self.rx.take());
+            if buses
+                .get(&self.n)
+                .is_some_and(|tx| tx.receiver_count() == 0)
+            {
+                buses.remove(&self.n);
+            }
+        }
+    }
+}
+
 /// Longest [`Neighbors::ask_links`] waits for the links' answers.
 const ASK_LINKS_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -751,6 +901,7 @@ impl Scoped {
             me: me.clone(),
             live: broadcast::channel(LIVE_FEED).0,
             signals: Mutex::new(Signals::default()),
+            live_scopes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -828,21 +979,7 @@ impl Scoped {
         let _all = self.gate.write().await;
         let (keeps, blobs) = {
             let table = self.table.lock().unwrap();
-            let keeps: Vec<(NeighborhoodId, HashSet<[u8; 32]>)> = events
-                .into_iter()
-                .map(|n| {
-                    let keep = table
-                        .keys
-                        .iter()
-                        .filter(|(k, ns)| !is_blob(k) && ns.contains_key(&n))
-                        .filter_map(|(k, _)| {
-                            let mut id = [0u8; 32];
-                            hex::decode_to_slice(k, &mut id).ok().map(|()| id)
-                        })
-                        .collect();
-                    (n, keep)
-                })
-                .collect();
+            let keeps = event_prune_keeps(events, table.keys.iter());
             // Kept again since: not ours to delete.
             let blobs: Vec<String> = blobs
                 .into_iter()
@@ -905,7 +1042,7 @@ impl Scoped {
             hops: 0,
             ..provenance
         };
-        let _ = self.live.send(Kept {
+        self.announce(Kept {
             n,
             event,
             provenance,
@@ -941,7 +1078,7 @@ impl Scoped {
             }
             self.table.lock().unwrap().upgrade(&key, n, merged);
             self.changed();
-            let _ = self.live.send(Kept {
+            self.announce(Kept {
                 n,
                 event,
                 provenance: merged,
@@ -1011,7 +1148,7 @@ impl Scoped {
             hops: 0,
             ..provenance
         };
-        let _ = self.live.send(Kept {
+        self.announce(Kept {
             n,
             event,
             provenance,
@@ -1222,12 +1359,40 @@ impl Scoped {
         self.live.subscribe()
     }
 
+    /// Only events kept in `n`, including provenance upgrades for links.
+    fn live_in(&self, n: NeighborhoodId) -> ScopedLive {
+        let mut buses = self.live_scopes.lock().unwrap();
+        let rx = buses
+            .entry(n)
+            .or_insert_with(|| broadcast::channel(LIVE_FEED).0)
+            .subscribe();
+        ScopedLive {
+            rx: Some(rx),
+            scoped: self.me.clone(),
+            n,
+        }
+    }
+
+    fn announce(&self, kept: Kept) {
+        // Do not hold the registry lock while waking listeners.
+        let tx = self.live_scopes.lock().unwrap().get(&kept.n).cloned();
+        if let Some(tx) = tx {
+            // No event clone for an absent global listener, or another scope.
+            if self.live.receiver_count() > 0 {
+                let _ = self.live.send(kept.clone());
+            }
+            let _ = tx.send(kept);
+        } else {
+            let _ = self.live.send(kept);
+        }
+    }
+
     fn feed(&self, id: NeighborhoodId) -> myco_napplet_runtime::seams::PulledEvents {
-        let rx = self.live.subscribe();
+        let rx = self.live_in(id);
         Box::pin(futures_util::stream::unfold(rx, move |mut rx| async move {
             loop {
                 match rx.recv().await {
-                    Ok(kept) if kept.n == id && !kept.again => return Some((kept.event, rx)),
+                    Ok(kept) if !kept.again => return Some((kept.event, rx)),
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
@@ -1277,15 +1442,9 @@ impl Neighbors {
             .resolve(napplet, address)
             .ok_or(NeighborError::NotFound)?;
         let record = self
-            .records()
-            .into_iter()
-            .find(|r| r.id == target.neighborhood)
+            .record(target.neighborhood)
             .ok_or(NeighborError::NotFound)?;
         Ok((target, record))
-    }
-
-    pub(super) fn record(&self, n: NeighborhoodId) -> Option<Record> {
-        self.records().into_iter().find(|r| r.id == n)
     }
 
     /// Whether `n` is a neighborhood this device carries over links.
@@ -1492,10 +1651,14 @@ impl Neighbors {
         events
     }
 
-    /// New events kept in any neighborhood, for the link relay's open
-    /// subscriptions.
+    /// New events kept in any neighborhood, for the update receiver.
     pub(super) fn live_events(&self) -> broadcast::Receiver<Kept> {
         self.scoped.live()
+    }
+
+    /// New events kept in `n`, for the link relay's open subscriptions.
+    pub(super) fn live_events_in(&self, n: NeighborhoodId) -> ScopedLive {
+        self.scoped.live_in(n)
     }
 
     /// Whether an event just kept may follow a linked peer's open `REQ`:
@@ -1507,10 +1670,7 @@ impl Neighbors {
         if kept.n != n || !kept.provenance.passes_on() || kept.from.as_deref() == Some(link_id) {
             return false;
         }
-        let carried = self
-            .links
-            .as_ref()
-            .is_some_and(|l| l.carrying(n).iter().any(|l| l.id == link_id));
+        let carried = self.links.as_ref().is_some_and(|l| l.carries(link_id, n));
         carried
             && self
                 .record(n)
@@ -1565,17 +1725,23 @@ impl Neighbors {
         if !self.record(n).is_some_and(|r| shared(&r, &event)) {
             return;
         }
+        // Prepare only when a recipient remains after exclusion. All tasks
+        // share the frame, rather than cloning and serializing the full event.
+        let mut prepared = None;
         for link in links.carrying(n) {
             if Some(link.id.as_str()) == except {
                 continue;
             }
+            let prepared = prepared
+                .get_or_insert_with(|| Arc::new(super::wire::PreparedEvent::new(&event)))
+                .clone();
             let links = links.clone();
             let id = link.id.clone();
             super::wire::push(
                 &link,
                 n,
                 ttl,
-                event.clone(),
+                prepared,
                 send_within(&event),
                 move |sent| match sent {
                     Ok(true) => links.mark_seen(&id),
@@ -1661,53 +1827,8 @@ impl Neighbors {
                 }
             }
         });
-        let supervise = tokio::spawn(async move {
-            let _keep = AbortOnDrop(keep);
-            let mut changes = links.watch();
-            // Told when a follow ends (and whether it held a while), so it
-            // is tried again without waiting for anything else to change.
-            let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
-            let mut following: BTreeMap<String, AbortOnDrop> = BTreeMap::new();
-            let mut failures: BTreeMap<String, u32> = BTreeMap::new();
-            loop {
-                let carrying = links.carrying(n);
-                following.retain(|id, task| {
-                    !task.0.is_finished() && carrying.iter().any(|l| &l.id == id)
-                });
-                failures.retain(|id, _| carrying.iter().any(|l| &l.id == id));
-                for link in carrying {
-                    if following.contains_key(&link.id) || !links.reachable(&link.id) {
-                        continue;
-                    }
-                    let id = link.id.clone();
-                    let fails = failures.entry(id.clone()).or_default();
-                    let task = tokio::spawn(follow_link(
-                        links.clone(),
-                        link,
-                        n,
-                        filters.clone(),
-                        tx.clone(),
-                        retry_after(*fails),
-                        ended_tx.clone(),
-                    ));
-                    *fails = fails.saturating_add(1);
-                    following.insert(id, AbortOnDrop(task));
-                }
-                // A link that drops out is retried when it is back in reach,
-                // one that ended after its wait, and a quiet one now and then
-                // in case it never said.
-                tokio::select! {
-                    _ = changes.changed() => {}
-                    Some((id, held)) = ended.recv() => {
-                        if held {
-                            failures.remove(&id);
-                        }
-                    }
-                    _ = tokio::time::sleep(RETRY_FOLLOW) => {}
-                }
-            }
-        });
-        Some((AbortOnDrop(supervise), again))
+        let supervise = follow_supervisor::start(links, n, filters, tx, keep);
+        Some((supervise, again))
     }
 }
 
@@ -1717,65 +1838,57 @@ pub const MAX_LINK_BACKLOG: usize = 1000;
 /// Events a follow holds between the links' sockets and the keeper.
 const FOLLOW_QUEUE: usize = 256;
 
-/// How long a follow that ended `failures` times in a row waits before the
-/// next try: soon at first — a link just set up may not be finished on the
-/// peer's side yet — then longer, up to [`RETRY_FOLLOW`].
-fn retry_after(failures: u32) -> std::time::Duration {
-    std::time::Duration::from_millis(250)
-        .saturating_mul(1u32 << failures.min(10))
-        .min(RETRY_FOLLOW)
-}
+#[path = "follow_supervisor.rs"]
+mod follow_supervisor;
+pub(super) use follow_supervisor::AbortOnDrop;
 
-/// Follow one link until it fails or ends, wait `wait` unless it held a
-/// while, then say so on `ended`: the supervisor in
-/// [`Neighbors::follow_links`] decides whether to try again.
-async fn follow_link(
-    links: Arc<super::link::Links>,
-    link: super::link::Link,
-    n: NeighborhoodId,
-    filters: Vec<Filter>,
-    tx: tokio::sync::mpsc::Sender<(String, Event)>,
-    wait: std::time::Duration,
-    ended: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
-) {
-    let id = link.id.clone();
-    let seen = links.clone();
-    let started = std::time::Instant::now();
-    // This link's events, tagged with it on their way to the keeper.
-    let (link_tx, mut link_rx) = tokio::sync::mpsc::channel::<Event>(FOLLOW_QUEUE);
-    let tag = async {
-        while let Some(event) = link_rx.recv().await {
-            if tx.send((id.clone(), event)).await.is_err() {
-                break;
+impl follow_supervisor::Links for super::link::Links {
+    type Link = super::link::Link;
+    /// Each event with the link it came over: a signal counts against
+    /// that link's budget.
+    type Event = (String, Event);
+    type Filter = Filter;
+    type Neighborhood = NeighborhoodId;
+
+    fn watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch()
+    }
+    fn carrying(&self, n: NeighborhoodId) -> Vec<Self::Link> {
+        self.carrying(n)
+    }
+    fn id(link: &Self::Link) -> &str {
+        &link.id
+    }
+    fn reachable(&self, id: &str) -> bool {
+        self.reachable(id)
+    }
+
+    async fn follow(
+        self: Arc<Self>,
+        link: Self::Link,
+        n: NeighborhoodId,
+        filters: Vec<Filter>,
+        tx: tokio::sync::mpsc::Sender<(String, Event)>,
+    ) {
+        let id = link.id.clone();
+        // This link's events, tagged with it on their way to the keeper.
+        let (link_tx, mut link_rx) = tokio::sync::mpsc::channel::<Event>(FOLLOW_QUEUE);
+        let tag = async {
+            while let Some(event) = link_rx.recv().await {
+                if tx.send((id.clone(), event)).await.is_err() {
+                    break;
+                }
             }
+        };
+        let follow = super::wire::follow(&link, n, &filters, link_tx, || {
+            tracing::info!(link = %id, "following peer");
+            self.mark_seen(&id)
+        });
+        let (result, ()) = tokio::join!(follow, tag);
+        match result {
+            Ok(()) => tracing::info!(link = %id, "stopped following peer"),
+            Err(e) => tracing::info!(link = %id, error = %e, "could not follow peer"),
         }
-    };
-    let follow = super::wire::follow(&link, n, &filters, link_tx, || {
-        tracing::info!(link = %id, "following peer");
-        seen.mark_seen(&id)
-    });
-    let (result, ()) = tokio::join!(follow, tag);
-    match result {
-        Ok(()) => tracing::info!(link = %link.id, "stopped following peer"),
-        Err(e) => tracing::info!(link = %link.id, error = %e, "could not follow peer"),
-    }
-    let held = started.elapsed() >= RETRY_FOLLOW;
-    if !held {
-        tokio::time::sleep(wait).await;
-    }
-    let _ = ended.send((link.id, held));
-}
-
-/// How long before a quiet follow is looked at again, and the longest an
-/// ended one waits to be tried again.
-const RETRY_FOLLOW: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Aborts its task when dropped.
-pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -1892,7 +2005,8 @@ impl NeighborData for Neighbors {
                     return Err(NeighborError::Denied);
                 }
                 let within = send_within(&event);
-                super::wire::push(&link, record.id, 0, event, within, |sent| {
+                let prepared = Arc::new(super::wire::PreparedEvent::new(&event));
+                super::wire::push(&link, record.id, 0, prepared, within, |sent| {
                     if let Err(e) = sent {
                         tracing::debug!(error = %e, "could not reach the peer");
                     }
@@ -2024,7 +2138,7 @@ impl NeighborData for Neighbors {
         &self,
         napplet: &NappletIdentity,
         address: &str,
-        bytes: Vec<u8>,
+        bytes: &[u8],
         sha256: &str,
     ) -> Result<(), NeighborError> {
         let (target, record) = self.target(napplet, address)?;
@@ -2034,9 +2148,251 @@ impl NeighborData for Neighbors {
         // `blob_hops` pushes nothing yet: links do not forward blobs, so an
         // upload stays here until a peer asks for it.
         self.scoped
-            .add_blob(record.id, &bytes, sha256)
+            .add_blob(record.id, bytes, sha256)
             .await
             .map_err(failed)
+    }
+}
+
+#[cfg(test)]
+mod scoped_live_tests {
+    use super::*;
+    use futures_util::task::ArcWake;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+    impl ArcWake for Wakes {
+        fn wake_by_ref(me: &Arc<Self>) {
+            me.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn open() -> (PathBuf, Arc<Scoped>) {
+        let dir = std::env::temp_dir().join(format!(
+            "myco-scoped-live-{}",
+            NeighborhoodId::random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scoped = Scoped::open(
+            &dir,
+            Arc::new(MemStores::default()),
+            Arc::new(nsite_deck::testing::MemBlobs::new()),
+        );
+        (dir, scoped)
+    }
+
+    fn note(text: &str) -> Event {
+        nostr::EventBuilder::text_note(text)
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scoped_upgrades_reach_links_and_global_but_not_the_feed() {
+        let (dir, scoped) = open();
+        let b = NeighborhoodId::random();
+        let mut feed = scoped.feed(b);
+        let mut link = scoped.live_in(b);
+        let mut global = scoped.live();
+        let event = note("B");
+        assert_eq!(
+            scoped
+                .add(b, event.clone(), Provenance::pulled(), None)
+                .await
+                .unwrap(),
+            Added::New
+        );
+        let wakes = Arc::new(Wakes::default());
+        let waker = futures_util::task::waker(wakes);
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(feed.as_mut().poll_next(&mut cx), Poll::Ready(Some(e)) if e.id == event.id)
+        );
+        assert!(!link.recv().await.unwrap().again);
+        assert!(!global.try_recv().unwrap().again);
+        let provenance = Provenance::pushed(3, true);
+        assert_eq!(
+            scoped
+                .add(b, event.clone(), provenance, Some("source"))
+                .await
+                .unwrap(),
+            Added::Upgraded
+        );
+        for kept in [link.recv().await.unwrap(), global.try_recv().unwrap()] {
+            assert_eq!(kept.n, b);
+            assert_eq!(kept.event.id, event.id);
+            assert_eq!(kept.provenance, provenance);
+            assert_eq!(kept.from.as_deref(), Some("source"));
+            assert!(kept.again);
+        }
+        assert!(feed.as_mut().poll_next(&mut cx).is_pending());
+        assert_eq!(
+            scoped
+                .add(b, event, Provenance::pulled(), None)
+                .await
+                .unwrap(),
+            Added::Already
+        );
+        assert!(matches!(
+            link.rx.as_mut().unwrap().try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            global.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        drop(link);
+        drop(feed);
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_scopes_flood_cannot_lag_a_feed_or_link() {
+        let (dir, scoped) = open();
+        let a = NeighborhoodId::random();
+        let b = NeighborhoodId::random();
+        let mut feed = scoped.feed(b);
+        let mut link = scoped.live_in(b);
+        scoped
+            .add(b, note("B first"), Provenance::pulled(), None)
+            .await
+            .unwrap();
+        for i in 0..300 {
+            scoped
+                .add(a, note(&format!("A {i}")), Provenance::pulled(), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(link.recv().await.unwrap().event.content, "B first");
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(feed.as_mut().poll_next(&mut cx), Poll::Ready(Some(e)) if e.content == "B first")
+        );
+        drop(link);
+        drop(feed);
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_scope_retains_256_events() {
+        let (dir, scoped) = open();
+        let b = NeighborhoodId::random();
+        let mut link = scoped.live_in(b);
+        for i in 0..257 {
+            scoped
+                .add(b, note(&i.to_string()), Provenance::pulled(), None)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            link.recv().await,
+            Err(broadcast::error::RecvError::Lagged(1))
+        ));
+        for i in 1..257 {
+            assert_eq!(link.recv().await.unwrap().event.content, i.to_string());
+        }
+        drop(link);
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn last_listener_removes_its_bus_even_without_polling() {
+        let (dir, scoped) = open();
+        let b = NeighborhoodId::random();
+        let one = scoped.feed(b);
+        let two = scoped.live_in(b);
+        assert_eq!(scoped.live_scopes.lock().unwrap().len(), 1);
+        drop(one);
+        assert_eq!(scoped.live_scopes.lock().unwrap().len(), 1);
+        drop(two);
+        assert!(scoped.live_scopes.lock().unwrap().is_empty());
+        for _ in 0..300 {
+            drop(scoped.feed(NeighborhoodId::random()));
+        }
+        assert!(scoped.live_scopes.lock().unwrap().is_empty());
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listeners_do_not_keep_the_store_alive() {
+        let (dir, scoped) = open();
+        let mut feed = scoped.feed(NeighborhoodId::random());
+        let mut link = scoped.live_in(NeighborhoodId::random());
+        let weak = Arc::downgrade(&scoped);
+        drop(scoped);
+        assert!(weak.upgrade().is_none());
+        assert!(matches!(
+            link.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            feed.as_mut().poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_last_drops_remove_the_bus() {
+        let (dir, scoped) = open();
+        let b = NeighborhoodId::random();
+        for _ in 0..32 {
+            let one = scoped.live_in(b);
+            let two = scoped.live_in(b);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|threads| {
+                for listener in [one, two] {
+                    let barrier = barrier.clone();
+                    threads.spawn(move || {
+                        barrier.wait();
+                        drop(listener);
+                    });
+                }
+            });
+            assert!(scoped.live_scopes.lock().unwrap().is_empty());
+        }
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_feed_is_not_woken_by_another_neighborhood() {
+        let (dir, scoped) = open();
+        let a = NeighborhoodId::random();
+        let b = NeighborhoodId::random();
+        let mut feed = scoped.feed(b);
+        let wakes = Arc::new(Wakes::default());
+        let waker = futures_util::task::waker(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(feed.as_mut().poll_next(&mut cx).is_pending());
+        let mut global = scoped.live();
+        scoped
+            .add(a, note("A"), Provenance::pulled(), None)
+            .await
+            .unwrap();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0, "unrelated scope woke B");
+        assert_eq!(global.try_recv().unwrap().n, a);
+        scoped
+            .add(b, note("B"), Provenance::pulled(), None)
+            .await
+            .unwrap();
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        assert!(
+            matches!(feed.as_mut().poll_next(&mut cx), Poll::Ready(Some(e)) if e.content == "B")
+        );
+        assert_eq!(global.try_recv().unwrap().n, b);
+        drop(feed);
+        drop(scoped);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -2187,7 +2543,7 @@ mod tests {
         let other = create(&n, "Other").await;
         let bytes = b"club picture".to_vec();
         let sha = nsite_deck::sha256_hex(&bytes);
-        n.upload(&app(), &club, bytes.clone(), &sha).await.unwrap();
+        n.upload(&app(), &club, &bytes, &sha).await.unwrap();
         assert_eq!(n.blob(&app(), &club, &sha).await.unwrap(), Some(bytes));
         assert_eq!(n.blob(&app(), &other, &sha).await.unwrap(), None);
     }
@@ -2320,13 +2676,13 @@ mod tests {
         for i in 0..3u8 {
             let bytes = vec![i; 40];
             let sha = nsite_deck::sha256_hex(&bytes);
-            n.upload(&app(), &club, bytes, &sha).await.unwrap();
+            n.upload(&app(), &club, &bytes, &sha).await.unwrap();
         }
         let first = nsite_deck::sha256_hex(&[0u8; 40]);
         assert_eq!(n.blob(&app(), &club, &first).await.unwrap(), None);
         let big = vec![9u8; 101];
         let sha = nsite_deck::sha256_hex(&big);
-        assert!(n.upload(&app(), &club, big, &sha).await.is_err());
+        assert!(n.upload(&app(), &club, &big, &sha).await.is_err());
     }
 
     /// Records the blobs it was told to delete.
@@ -2352,7 +2708,7 @@ mod tests {
         n.publish(&app(), &club, note("club only")).await.unwrap();
         let bytes = b"club picture".to_vec();
         let sha = nsite_deck::sha256_hex(&bytes);
-        n.upload(&app(), &club, bytes, &sha).await.unwrap();
+        n.upload(&app(), &club, &bytes, &sha).await.unwrap();
 
         let id = n.records()[0].id;
         n.forget_content(id).await;

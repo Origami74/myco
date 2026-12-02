@@ -755,7 +755,12 @@ fn parse_launch(message: &Envelope) -> Result<LaunchRequest, Envelope> {
         d_tag,
         relays,
         behavior,
-        call: message.clone(),
+        // Only correlation is needed after validation; do not retain the wire fields.
+        call: Envelope {
+            msg_type: message.msg_type.clone(),
+            id: message.id.clone(),
+            fields: Default::default(),
+        },
     })
 }
 
@@ -791,6 +796,24 @@ pub async fn handle(ctx: &NapContext, message: &Envelope) -> Outcome {
         }
         // `intent.changed` is runtime -> napplet only; anything else is unknown.
         _ => Outcome::Reply(Vec::new()),
+    }
+}
+
+/// Counts serialized bytes without retaining them. Reject a write before it
+/// exceeds the remaining budget, so serialization stops at the first overflow.
+struct PayloadBudget(usize);
+
+impl std::io::Write for PayloadBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        self.0 -= bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -845,8 +868,7 @@ fn parse_invoke(message: &Envelope) -> Result<IntentRequest, Envelope> {
     let payload = match request.get("payload") {
         None => None,
         Some(p) => {
-            let size = serde_json::to_vec(p).map(|b| b.len()).unwrap_or(usize::MAX);
-            if size > MAX_PAYLOAD_BYTES {
+            if serde_json::to_writer(PayloadBudget(MAX_PAYLOAD_BYTES), p).is_err() {
                 return Err(refuse(PAYLOAD_TOO_LARGE));
             }
             Some(p.clone())
@@ -876,7 +898,12 @@ fn parse_invoke(message: &Envelope) -> Result<IntentRequest, Envelope> {
         handler,
         behavior,
         hint,
-        call: message.clone(),
+        // Only correlation is needed after validation; do not retain the wire fields.
+        call: Envelope {
+            msg_type: message.msg_type.clone(),
+            id: message.id.clone(),
+            fields: Default::default(),
+        },
         from_link: false,
         answered: false,
     })
@@ -892,12 +919,218 @@ pub fn changed_frame(session: &Session, availability: &Value) -> Option<Envelope
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dispatch::{dispatch, needs_session};
     use crate::session::NappletIdentity;
     use crate::testing::test_context;
     use std::sync::Arc;
+
+    // Count only allocations on the measured test thread, not concurrent tests.
+    pub(crate) struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATIONS: std::cell::Cell<Option<(usize, usize)>> = const {
+            std::cell::Cell::new(None)
+        };
+    }
+
+    fn record_allocation(bytes: usize) {
+        let _ = ALLOCATIONS.try_with(|stats| {
+            if let Some((count, largest)) = stats.get() {
+                stats.set(Some((count + 1, largest.max(bytes))));
+            }
+        });
+    }
+
+    unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            record_allocation(layout.size());
+            unsafe { std::alloc::GlobalAlloc::alloc(&crate::nap::fs::tests::ALLOCATOR, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            record_allocation(layout.size());
+            unsafe {
+                std::alloc::GlobalAlloc::alloc_zeroed(&crate::nap::fs::tests::ALLOCATOR, layout)
+            }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe {
+                std::alloc::GlobalAlloc::dealloc(&crate::nap::fs::tests::ALLOCATOR, ptr, layout)
+            }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            record_allocation(size);
+            unsafe {
+                std::alloc::GlobalAlloc::realloc(
+                    &crate::nap::fs::tests::ALLOCATOR,
+                    ptr,
+                    layout,
+                    size,
+                )
+            }
+        }
+    }
+
+    pub(crate) static TEST_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn measured<T>(operation: impl FnOnce() -> T) -> (T, (usize, usize)) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ALLOCATIONS.with(|stats| stats.set(None));
+            }
+        }
+        ALLOCATIONS.with(|stats| {
+            assert!(stats.get().is_none(), "allocation measurements cannot nest");
+            stats.set(Some((0, 0)));
+        });
+        let reset = Reset;
+        let result = operation();
+        let stats = ALLOCATIONS.with(|stats| stats.get().unwrap());
+        drop(reset);
+        (result, stats)
+    }
+
+    #[test]
+    fn oversized_payload_refusal_has_no_payload_sized_allocation() {
+        for bytes in [MAX_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES * 16] {
+            let message = invoke(json!({
+                "archetype": "profile",
+                "payload": "x".repeat(bytes),
+            }));
+            let (result, (allocations, largest)) = measured(|| parse_invoke(&message));
+            let reply = result.unwrap_err();
+            assert_eq!(reply.field("result").unwrap()["error"], PAYLOAD_TOO_LARGE);
+            println!("payload={bytes}, allocations={allocations}, largest={largest}");
+            // The structured reply still allocates; serializing a payload-sized
+            // temporary buffer (or cloning the rejected request) must not.
+            assert!(
+                largest < 1024,
+                "payload={bytes}, allocations={allocations}, largest={largest}"
+            );
+        }
+    }
+
+    // Compatibility cases: these pin existing JSON byte accounting and wire
+    // semantics, rather than changing which payloads the parser accepts.
+    #[test]
+    fn payload_budget_counts_exact_serialized_bytes() {
+        for seed in [
+            json!(""),
+            json!("\"\\\n\0".repeat(1000)),
+            json!("é💚".repeat(1000)),
+            json!({"é\"": [null, true, 42, {"nested": "\"\\\n\0é💚"}], "pad": ""}),
+        ] {
+            for size in [
+                MAX_PAYLOAD_BYTES - 1,
+                MAX_PAYLOAD_BYTES,
+                MAX_PAYLOAD_BYTES + 1,
+            ] {
+                let mut payload = seed.clone();
+                let padding = "x".repeat(size - serde_json::to_vec(&payload).unwrap().len());
+                if let Some(string) = payload.as_str() {
+                    payload = Value::String(format!("{string}{padding}"));
+                } else {
+                    payload["pad"] = Value::String(padding);
+                }
+                assert_eq!(serde_json::to_vec(&payload).unwrap().len(), size);
+                let message = invoke(json!({"archetype": "profile", "payload": payload}));
+                let parsed = parse_invoke(&message);
+                if size <= MAX_PAYLOAD_BYTES {
+                    let parsed = parsed.unwrap();
+                    assert_eq!(parsed.payload.as_ref(), Some(&payload));
+                    drop(message);
+                    assert_eq!(
+                        parsed.payload,
+                        Some(payload),
+                        "accepted payload stays owned"
+                    );
+                } else {
+                    assert_eq!(
+                        parsed.unwrap_err().field("result").unwrap()["error"],
+                        PAYLOAD_TOO_LARGE
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn payload_budget_preserves_null_absent_and_small_nested_values() {
+        assert_eq!(request(json!({"archetype": "profile"})).payload, None);
+        for payload in [
+            Value::Null,
+            json!(false),
+            json!(0),
+            json!([]),
+            json!({}),
+            json!({"a": [null, {"b": "é\n"}, [true, 1.5]]}),
+        ] {
+            assert_eq!(
+                request(json!({"archetype": "profile", "payload": payload})).payload,
+                Some(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_payload_refusal_preserves_correlated_wire_result() {
+        let message = Envelope::new("intent.invoke")
+            .with_id("budget-refusal")
+            .with_field(
+                "request",
+                json!({
+                    "archetype": "profile", "action": "edit",
+                    "convention": "napplet:profile/edit",
+                    "payload": {"nested": ["\0".repeat(MAX_PAYLOAD_BYTES)]},
+                }),
+            );
+        assert_eq!(
+            serde_json::to_value(parse_invoke(&message).unwrap_err()).unwrap(),
+            json!({
+                "type": "intent.invoke.result", "id": "budget-refusal",
+                "result": {"ok": false, "archetype": "profile", "action": "edit",
+                    "handled": false, "error": "payload too large"},
+            })
+        );
+        assert!(message.field("request").unwrap()["payload"].is_object());
+    }
+
+    #[test]
+    fn payload_budget_serialization_allocates_nothing_when_accepted() {
+        let payload = json!({"escaped\"é": [null, true, 42, "\"\\\n\0é💚".repeat(2000)]});
+        let (result, stats) =
+            measured(|| serde_json::to_writer(PayloadBudget(MAX_PAYLOAD_BYTES), &payload));
+        result.unwrap();
+        assert_eq!(stats, (0, 0));
+    }
+
+    #[test]
+    fn payload_budget_stops_serialization_at_first_overflow() {
+        use serde::ser::SerializeSeq;
+        struct Sequence<'a>(&'a std::cell::Cell<usize>);
+        impl serde::Serialize for Sequence<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut sequence = serializer.serialize_seq(None)?;
+                for _ in 0..100 {
+                    self.0.set(self.0.get() + 1);
+                    sequence.serialize_element("exceeds the tiny budget")?;
+                }
+                sequence.end()
+            }
+        }
+        let visits = std::cell::Cell::new(0);
+        assert!(serde_json::to_writer(PayloadBudget(4), &Sequence(&visits)).is_err());
+        assert_eq!(
+            visits.get(),
+            1,
+            "overflow must not walk the remaining elements"
+        );
+    }
 
     fn arch(slug: &str, convention: &str) -> Archetype {
         Archetype {
@@ -1299,6 +1532,82 @@ mod tests {
     }
 
     #[test]
+    fn invoke_retains_only_correlation_when_cloned() {
+        for msg_type in ["intent.invoke", "intent.invoke.result", "custom.invoke"] {
+            for id in [Some(" i:雪 "), Some(""), None] {
+                let payload = json!({"text": "é".repeat(1024), "nested": [null, true, 7]});
+                let mut message = Envelope::new(msg_type)
+                    .with_field("ignored", "x".repeat(1024 * 1024))
+                    .with_field(
+                        "request",
+                        json!({
+                            "archetype": "profile", "action": "edit",
+                            "convention": "napplet:profile/edit", "payload": payload,
+                            "handler": "choose", "handlerHint": hint("npub1b:cards"),
+                            "behavior": {"focus": false, "newWindow": true, "reuse": false},
+                            "ignored": "y".repeat(1024 * 1024)
+                        }),
+                    );
+                message.id = id.map(str::to_string);
+                let parsed = parse_invoke(&message).unwrap();
+                let cloned = parsed.clone();
+                drop(message);
+                assert_eq!(parsed, cloned);
+                for mut request in [parsed, cloned] {
+                    assert_eq!(request.id(), id);
+                    assert_eq!(request.archetype, "profile");
+                    assert_eq!(request.action, "edit");
+                    assert_eq!(request.requested_convention(), "napplet:profile/edit");
+                    assert_eq!(request.payload.as_ref(), Some(&payload));
+                    assert_eq!(request.handler, HandlerChoice::Choose);
+                    assert_eq!(request.hint, HandlerHint::parse(&hint("npub1b:cards")));
+                    assert_eq!(
+                        request.behavior,
+                        IntentBehavior {
+                            focus: Some(false),
+                            new_window: Some(true),
+                            reuse: Some(false),
+                        }
+                    );
+                    let call = Envelope {
+                        msg_type: msg_type.into(),
+                        id: id.map(str::to_string),
+                        fields: Default::default(),
+                    };
+                    assert_eq!(request.call.msg_type, msg_type);
+                    assert_eq!(request.call.id.as_deref(), id);
+                    assert_eq!(request.handled("handler", "window", "napplet:profile/edit"),
+                        call.to_result().with_field("result", json!({
+                            "ok": true, "archetype": "profile", "action": "edit", "handled": true,
+                            "handler": "handler", "windowId": "window", "convention": "napplet:profile/edit"
+                        })));
+                    assert_eq!(
+                        request.failed(USER_CANCELLED),
+                        call.to_result().with_field(
+                            "result",
+                            json!({
+                                "ok": false, "archetype": "profile", "action": "edit",
+                                "handled": false, "error": USER_CANCELLED
+                            })
+                        )
+                    );
+                    assert!(request.answers_caller());
+                    assert_eq!(request.accept("handler", "napplet:profile/edit"),
+                        call.to_result().with_field("result", json!({
+                            "ok": true, "archetype": "profile", "action": "edit", "handled": true,
+                            "handler": "handler", "convention": "napplet:profile/edit"
+                        })));
+                    assert!(!request.answers_caller());
+                    assert!(
+                        request.call.fields.is_empty(),
+                        "invoke retains request/ignored fields"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn answers_have_the_spec_shape() {
         let r = request(json!({"archetype": "note"}));
         assert_eq!(
@@ -1470,6 +1779,79 @@ mod tests {
             resolve(&c, &IntentRequest::from_link(&none)),
             Resolution::Refused(NO_HANDLER)
         );
+    }
+
+    #[test]
+    fn launch_retains_only_correlation_when_cloned() {
+        for msg_type in ["intent.launch", "intent.launch.result", "custom.launch"] {
+            for id in [Some(" l:雪 "), Some(""), None] {
+                for (kind, d_tag) in [(HINT_KIND, "My:App"), (ROOT_KIND, "")] {
+                    let author = "ab".repeat(32);
+                    let address = format!("{kind}:{author}:{d_tag}");
+                    let mut message = Envelope::new(msg_type)
+                        .with_field("ignored", "x".repeat(1024 * 1024))
+                        .with_field(
+                            "target",
+                            json!({
+                                "address": address, "relays": ["wss://relay.example"],
+                                "ignored": "y".repeat(1024 * 1024)
+                            }),
+                        )
+                        .with_field(
+                            "behavior",
+                            json!({
+                                "focus": false, "newWindow": true, "reuse": false
+                            }),
+                        );
+                    message.id = id.map(str::to_string);
+                    let parsed = parse_launch(&message).unwrap();
+                    let cloned = parsed.clone();
+                    drop(message);
+                    assert_eq!(parsed, cloned);
+                    for request in [parsed, cloned] {
+                        assert_eq!(request.address, address);
+                        assert_eq!(request.kind, kind);
+                        assert_eq!(request.author, author);
+                        assert_eq!(
+                            request.d_tag.as_deref(),
+                            (!d_tag.is_empty()).then_some(d_tag)
+                        );
+                        assert_eq!(request.relays, ["wss://relay.example"]);
+                        assert_eq!(
+                            request.behavior,
+                            IntentBehavior {
+                                focus: Some(false),
+                                new_window: Some(true),
+                                reuse: Some(false),
+                            }
+                        );
+                        let call = Envelope {
+                            msg_type: msg_type.into(),
+                            id: id.map(str::to_string),
+                            fields: Default::default(),
+                        };
+                        assert_eq!(request.call.msg_type, msg_type);
+                        assert_eq!(request.call.id.as_deref(), id);
+                        assert_eq!(
+                            request.accepted("handler"),
+                            call.to_result()
+                                .with_field("result", json!({"ok": true, "handler": "handler"}))
+                        );
+                        assert_eq!(
+                            request.failed(LAUNCH_REJECTED),
+                            call.to_result().with_field(
+                                "result",
+                                json!({"ok": false, "error": LAUNCH_REJECTED})
+                            )
+                        );
+                        assert!(
+                            request.call.fields.is_empty(),
+                            "launch retains target/ignored fields"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

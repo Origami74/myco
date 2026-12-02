@@ -279,9 +279,20 @@ pub fn sign_offer(keys: &Keys, content: &OfferContent, name: Option<&str>) -> Ev
     .expect("signs")
 }
 
+#[cfg(test)]
+std::thread_local! {
+    // Per-thread work counts keep unrelated parallel tests out of regressions.
+    static PROJECTION_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// An offer from `peer_pk`, checked: their kind, their key, a valid
 /// signature. `None` otherwise.
 pub fn read_offer(event: &Event, peer_pk: &str) -> Option<(OfferContent, Option<String>)> {
+    #[cfg(test)]
+    PROJECTION_WORK.with(|work| {
+        let (reads, clones) = work.get();
+        work.set((reads + 1, clones));
+    });
     if event.kind.as_u16() != K_OFFER || event.pubkey.to_hex() != peer_pk {
         return None;
     }
@@ -441,6 +452,17 @@ fn verify_http_auth(header: &str, method: &str, url: &str, body: &[u8]) -> Optio
 
 // --- the store ------------------------------------------------------------------
 
+/// Derived from the immutable secret, shared even by clones made before first use.
+#[derive(Clone, Default)]
+struct SigningKeys(std::sync::Arc<std::sync::OnceLock<Keys>>);
+
+// Cache warmth is not part of a link's persisted value; `secret` determines it.
+impl PartialEq for SigningKeys {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// One link, from this side. `Debug` leaves the secret key out.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -449,6 +471,8 @@ pub struct Link {
     pub id: String,
     /// This side's link secret key, hex.
     secret: String,
+    #[serde(skip)]
+    signing_keys: SigningKeys,
     /// The other side's link public key, hex.
     pub peer: String,
     /// Neighborhoods carried on the link.
@@ -469,6 +493,25 @@ pub struct Link {
     /// encounter, or this run of the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ephemeral: Option<Ephemeral>,
+}
+
+/// Owned shell fields only: no link secrets, signed offers, or device metadata.
+/// Taking this snapshot releases the saved-store lock before reachability reads.
+pub(super) struct ShellLink {
+    pub id: String,
+    pub peer: String,
+    pub neighborhoods: BTreeSet<NeighborhoodId>,
+    pub name: Option<String>,
+    pub pending: Vec<Shared>,
+    pub ephemeral: bool,
+}
+
+/// The owned fields needed by the peer directory, without offers or pending additions.
+pub struct DirectoryPeer {
+    pub id: String,
+    pub peer: String,
+    pub name: Option<String>,
+    pub ephemeral: bool,
 }
 
 /// What an ephemeral link remembers about its encounter.
@@ -497,7 +540,14 @@ impl std::fmt::Debug for Link {
 
 impl Link {
     pub fn keys(&self) -> Keys {
-        Keys::parse(&self.secret).expect("stored secret is valid")
+        self.signing_keys
+            .0
+            .get_or_init(|| {
+                #[cfg(test)]
+                tests::KEY_DERIVATIONS.with(|count| count.set(count.get() + 1));
+                Keys::parse(&self.secret).expect("stored secret is valid")
+            })
+            .clone()
     }
 
     pub fn own_pk(&self) -> String {
@@ -587,6 +637,11 @@ pub enum Refused {
 pub struct Links {
     file: PathBuf,
     saved: Mutex<Saved>,
+    /// Derived only from saved links. Lock saved before this cache; invalidate
+    /// under that same lock so readers cannot publish a stale projection.
+    peer_names: Mutex<Option<std::collections::HashMap<String, String>>>,
+    /// Pending durable changes; accessed only while `saved` is locked.
+    persistence_dirty: Mutex<bool>,
     /// When each link last answered or called, this run only.
     seen: Mutex<BTreeMap<String, std::time::Instant>>,
     /// When each ephemeral link's device was last directly in reach, and
@@ -597,10 +652,17 @@ pub struct Links {
     changes: tokio::sync::watch::Sender<u64>,
     /// Link relay sockets open per link, held by [`RelaySlot`]s.
     sockets: std::sync::Arc<Mutex<BTreeMap<String, usize>>>,
+    /// Our nameless GET offers, this run only. Never part of links.json.
+    offers: Mutex<BTreeMap<String, (OfferContent, Event)>>,
 }
 
 /// How long after the last exchange a link still counts as reachable.
 pub const REACHABLE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+/// Refresh even unchanged offers after a minute of wall-clock age. A peer
+/// may have kept a newer pre-rollback (or setup) timestamp, including across
+/// our restart. Once our wall clock catches up, its next successful poll
+/// gets an acceptable generation within at most this extra interval.
+const OFFER_REFRESH_SECS: u64 = 60;
 /// The most link relay sockets one link may hold open at once.
 pub const MAX_RELAY_SOCKETS: usize = 4;
 
@@ -674,17 +736,52 @@ impl Links {
         Self {
             file,
             saved: Mutex::new(saved),
+            peer_names: Mutex::default(),
+            persistence_dirty: Mutex::new(false),
             seen: Mutex::default(),
             direct: Mutex::default(),
             changes: tokio::sync::watch::channel(0).0,
             sockets: Default::default(),
+            offers: Mutex::default(),
         }
     }
 
-    /// Run `f` on the links, then save and tell watchers, but only if it
-    /// changed anything: a refused setup or an unchanged offer costs no
-    /// fsync and wakes no link socket (a stranger can send 50 refused
-    /// setups a second).
+    /// The current nameless GET offer. Offers describe services, not liveness:
+    /// fresh NIP-98 authentication is still required for every request.
+    /// Content changes sign immediately at wall time; unchanged generations
+    /// have bounded age so rejected rollback timestamps eventually recover.
+    /// Equal-second receiver ordering is unchanged (arrival order wins).
+    pub(super) fn signed_offer(&self, link: &Link, content: &OfferContent) -> Event {
+        let mut offers = self.offers.lock().unwrap();
+        if let Some((old, event)) = offers.get(&link.id) {
+            if old == content
+                && now().saturating_sub(event.created_at.as_secs()) < OFFER_REFRESH_SECS
+            {
+                return event.clone();
+            }
+        }
+        // Removal also holds offers before saved, so a live snapshot cannot
+        // disappear between this check and insertion. A request authorized
+        // before removal may finish, but must not retain an ended link.
+        let live = self
+            .saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
+            .any(|l| l.id == link.id);
+        let event = sign_offer(&link.keys(), content, None);
+        if live {
+            offers.insert(link.id.clone(), (content.clone(), event.clone()));
+        }
+        event
+    }
+
+    /// Run `f` on the links and tell watchers if anything changed. Save only
+    /// when durable links or invites changed: ephemeral-only changes still
+    /// wake link sockets, but cost no serialization or fsync unless retrying
+    /// a failed durable write. A refused setup
+    /// or an unchanged offer does neither.
     fn change<T>(&self, f: impl FnOnce(&mut Saved) -> T) -> T {
         let mut saved = self.saved.lock().unwrap();
         let before = saved.clone();
@@ -692,17 +789,27 @@ impl Links {
         if *saved == before {
             return out;
         }
-        let persisted = Persisted {
-            links: saved
-                .links
-                .iter()
-                .filter(|l| l.ephemeral.is_none())
-                .collect(),
-            invites: &saved.invites,
-        };
-        if let Err(e) = write_atomically(&self.file, &persisted) {
-            tracing::warn!(error = %e, "could not save links");
+        // Every saved mutation goes through here, including ephemeral links.
+        // Invalidate even if persisting fails: the in-memory links changed.
+        *self.peer_names.lock().unwrap() = None;
+        fn durable_links(saved: &Saved) -> impl Iterator<Item = &Link> {
+            saved.links.iter().filter(|l| l.ephemeral.is_none())
         }
+        let mut dirty = self.persistence_dirty.lock().unwrap();
+        *dirty |=
+            saved.invites != before.invites || !durable_links(&saved).eq(durable_links(&before));
+        if *dirty {
+            let persisted = Persisted {
+                links: durable_links(&saved).collect(),
+                invites: &saved.invites,
+            };
+            if let Err(e) = write_atomically(&self.file, &persisted) {
+                tracing::warn!(error = %e, "could not save links");
+            } else {
+                *dirty = false;
+            }
+        }
+        drop(dirty);
         drop(saved);
         self.changed();
         out
@@ -765,8 +872,53 @@ impl Links {
             .is_some_and(|t| t.elapsed() < REACHABLE_FOR)
     }
 
+    /// Snapshot for the shell, in saved order, without cloning protocol state.
+    pub(super) fn shell_links(&self) -> Vec<ShellLink> {
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
+            .map(|l| ShellLink {
+                id: l.id.clone(),
+                peer: l.peer.clone(),
+                neighborhoods: l.neighborhoods.clone(),
+                name: l.name.clone(),
+                pending: l.pending.clone(),
+                ephemeral: l.ephemeral.is_some(),
+            })
+            .collect()
+    }
+
     pub fn all(&self) -> Vec<Link> {
-        self.saved.lock().unwrap().links.clone()
+        let saved = self.saved.lock().unwrap();
+        #[cfg(test)]
+        PROJECTION_WORK.with(|work| {
+            let (reads, clones) = work.get();
+            work.set((reads, clones + saved.links.len()));
+        });
+        saved.links.clone()
+    }
+
+    /// Names supplied by linked peers, keyed by their verified device npub.
+    /// Unchanged reads clone only this narrow map, not links or offer metadata.
+    /// Reopened offers are still verified on the first projection. Collection
+    /// follows link order: the last named link for a device wins.
+    pub fn peer_names(&self) -> std::collections::HashMap<String, String> {
+        let saved = self.saved.lock().unwrap();
+        let mut cache = self.peer_names.lock().unwrap();
+        cache
+            .get_or_insert_with(|| {
+                saved
+                    .links
+                    .iter()
+                    .filter_map(|l| {
+                        let name = l.name.as_ref()?;
+                        Some((l.device_npub()?, name.clone()))
+                    })
+                    .collect()
+            })
+            .clone()
     }
 
     /// The link whose peer is `peer_pk` and whose own key is `own_pk`: two
@@ -793,9 +945,31 @@ impl Links {
 
     /// The links carrying `id`.
     pub fn carrying(&self, id: NeighborhoodId) -> Vec<Link> {
-        self.all()
-            .into_iter()
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
             .filter(|l| l.neighborhoods.contains(&id))
+            .cloned()
+            .collect()
+    }
+
+    /// Snapshot only the directory fields of links carrying `id`, in saved order.
+    /// The saved lock is released before the caller checks reachability or paths.
+    pub fn directory_peers(&self, id: NeighborhoodId) -> Vec<DirectoryPeer> {
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
+            .filter(|l| l.neighborhoods.contains(&id))
+            .map(|l| DirectoryPeer {
+                id: l.id.clone(),
+                peer: l.peer.clone(),
+                name: l.name.clone(),
+                ephemeral: l.ephemeral.is_some(),
+            })
             .collect()
     }
 
@@ -887,6 +1061,7 @@ impl Links {
             let link = Link {
                 id: token(),
                 secret: keys.secret_key().to_secret_hex(),
+                signing_keys: SigningKeys::default(),
                 peer: request.pk.clone(),
                 neighborhoods: carried.clone(),
                 peer_offer: Some(request.offer.clone()),
@@ -957,6 +1132,7 @@ impl Links {
         let link = Link {
             id: token(),
             secret: joining.keys.secret_key().to_secret_hex(),
+            signing_keys: SigningKeys::default(),
             peer: joining.peer,
             neighborhoods: carried,
             peer_offer: Some(response.offer.clone()),
@@ -986,6 +1162,7 @@ impl Links {
         let link = Link {
             id: token(),
             secret: keys.secret_key().to_secret_hex(),
+            signing_keys: SigningKeys::default(),
             peer,
             neighborhoods,
             peer_offer: Some(peer_offer),
@@ -1003,17 +1180,25 @@ impl Links {
 
     /// The ephemeral links.
     pub fn ephemeral(&self) -> Vec<Link> {
-        self.all()
-            .into_iter()
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
             .filter(|l| l.ephemeral.is_some())
+            .cloned()
             .collect()
     }
 
     /// The ephemeral link with `device`, if there is one.
     pub fn ephemeral_with(&self, device: &str) -> Option<Link> {
-        self.ephemeral()
-            .into_iter()
+        self.saved
+            .lock()
+            .unwrap()
+            .links
+            .iter()
             .find(|l| l.ephemeral.as_ref().is_some_and(|e| e.device == device))
+            .cloned()
     }
 
     /// Record that an ephemeral link's device is directly in reach, and how.
@@ -1095,6 +1280,38 @@ impl Links {
         })
     }
 
+    /// Apply a presence answer only while the offer used to dial is still
+    /// current. Keep the comparison and write under the same lock: an old
+    /// HTTP completion must not undo endpoints learned during the request.
+    pub(super) fn record_presence(&self, checked: &Link, offer: Option<Event>) -> bool {
+        self.change(|s| {
+            let Some(l) = s.links.iter_mut().find(|l| l.id == checked.id) else {
+                return false;
+            };
+            if l.neighborhoods.is_empty()
+                || l.peer_offer.as_ref().map(|e| e.id) != checked.peer_offer.as_ref().map(|e| e.id)
+            {
+                return false;
+            }
+            if let Some((event, name)) = offer.and_then(|event| {
+                let (_, name) = read_offer(&event, &l.peer)?;
+                Some((event, name))
+            }) {
+                if l.peer_offer
+                    .as_ref()
+                    .is_none_or(|old| event.created_at >= old.created_at)
+                {
+                    l.peer_offer = Some(event);
+                    if name.is_some() {
+                        l.name = name;
+                    }
+                }
+            }
+            self.mark_seen(&l.id);
+            true
+        })
+    }
+
     /// Store a newer offer from the peer, if it verifies.
     pub fn update_offer(&self, link_id: &str, event: Event) -> bool {
         self.change(|saved| {
@@ -1122,17 +1339,118 @@ impl Links {
     pub fn end(&self, link_id: &str) -> bool {
         self.direct.lock().unwrap().remove(link_id);
         self.seen.lock().unwrap().remove(link_id);
-        self.change(|saved| {
+        // Cache paths take offers before saved. Keep removal and eviction
+        // atomic with respect to signing and cache hits.
+        let mut offers = self.offers.lock().unwrap();
+        let removed = self.change(|saved| {
             let before = saved.links.len();
             saved.links.retain(|l| l.id != link_id);
             saved.links.len() != before
-        })
+        });
+        offers.remove(link_id);
+        removed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        pub(super) static KEY_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn link_keys_derive_once_across_repeated_calls_and_cold_clones() {
+        let (_, _, link, _) = setup();
+        let clone = link.clone();
+        KEY_DERIVATIONS.with(|count| count.set(0));
+        for _ in 0..128 {
+            assert_eq!(link.keys().public_key(), clone.keys().public_key());
+            assert_eq!(link.own_pk(), clone.own_pk());
+        }
+        assert_eq!(KEY_DERIVATIONS.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn link_key_cache_shares_identity_with_store_clones() {
+        let (store, _, link, _) = setup();
+        let clone = link.clone();
+        let stored = store.by_peer(&link.peer).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &link.signing_keys.0,
+            &clone.signing_keys.0
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &link.signing_keys.0,
+            &stored.signing_keys.0
+        ));
+        let _ = clone.keys();
+        let first = link.signing_keys.0.get().unwrap();
+        for _ in 0..128 {
+            let _ = stored.keys();
+            assert!(std::ptr::eq(first, stored.signing_keys.0.get().unwrap()));
+        }
+    }
+
+    #[test]
+    fn link_key_cache_does_not_change_serialization_or_equality() {
+        let (_, _, link, _) = setup();
+        let before = serde_json::to_value(&link).unwrap();
+        let cold: Link = serde_json::from_value(before.clone()).unwrap();
+        assert!(cold.signing_keys.0.get().is_none());
+        let _ = link.keys();
+        assert!(link == cold, "cache warmth must not change equality");
+        assert!(serde_json::to_value(&link).unwrap() == before);
+        assert!(before.get("signingKeys").is_none());
+        assert!(before["secret"].as_str() == Some(link.secret.as_str()));
+        assert!(!std::sync::Arc::ptr_eq(
+            &link.signing_keys.0,
+            &cold.signing_keys.0
+        ));
+        assert_eq!(link.own_pk(), cold.own_pk());
+        assert!(link == cold);
+        assert!(serde_json::to_value(&cold).unwrap() == before);
+    }
+
+    #[test]
+    fn distinct_link_secrets_keep_distinct_caches_and_values() {
+        let (_, _, link, peer_link) = setup();
+        let mut other = serde_json::to_value(&link).unwrap();
+        other["secret"] = serde_json::Value::String(peer_link.secret.clone());
+        let other: Link = serde_json::from_value(other).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &link.signing_keys.0,
+            &other.signing_keys.0
+        ));
+        assert_ne!(link.own_pk(), other.own_pk());
+        assert!(link != other, "secret remains part of equality");
+    }
+
+    #[test]
+    fn reused_link_keys_sign_valid_offers_and_http_auth() {
+        let (_, _, link, _) = setup();
+        let pk = link.own_pk();
+        let clone = link.clone();
+        for signer in [&link, &clone] {
+            let event = sign_offer(&signer.keys(), &offer_content(), Some("Alice"));
+            assert!(event.verify().is_ok());
+            assert!(read_offer(&event, &pk).is_some());
+            let url = "http://a.fips:4873/nh/presence";
+            let header = http_auth(&signer.keys(), "GET", url, b"");
+            assert_eq!(check_http_auth(&header, "GET", url, b""), Some(pk.clone()));
+        }
+    }
+
+    #[test]
+    fn warmed_link_debug_keeps_signing_secrets_redacted() {
+        let (_, _, link, _) = setup();
+        let _ = link.keys();
+        let shown = format!("{link:?}");
+        assert!(shown.contains("<redacted>"));
+        assert!(!shown.contains(&link.secret));
+        assert!(!shown.contains("signing_keys"));
+    }
 
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("myco-links-{}", token()));
@@ -1150,6 +1468,421 @@ mod tests {
                 own: false,
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn reachability_restoration_retains_wake_before_supervisor_waits() {
+        let d = dir();
+        let links = Links::open(&d);
+        let mut changes = links.watch();
+        // A carrier becomes reachable between the scan and changed().await.
+        assert!(!links.reachable("peer"));
+        links.mark_seen("peer");
+        assert!(changes.has_changed().unwrap());
+        changes.changed().await.unwrap();
+        assert!(links.reachable("peer"));
+        links.mark_seen("peer");
+        assert!(
+            !changes.has_changed().unwrap(),
+            "healthy refresh is not a change"
+        );
+        links
+            .seen
+            .lock()
+            .unwrap()
+            .insert("peer".into(), std::time::Instant::now() - REACHABLE_FOR);
+        assert!(!links.reachable("peer"));
+        links.mark_seen("peer");
+        assert!(
+            changes.has_changed().unwrap(),
+            "expired peer must wake followers"
+        );
+        changes.changed().await.unwrap();
+        assert!(links.reachable("peer"));
+        drop(links);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn device_content(npub: &str) -> OfferContent {
+        let mut content = offer_content();
+        content.services[0].url = format!("ws://{npub}.fips:4870");
+        content
+    }
+
+    #[test]
+    fn unchanged_peer_names_do_no_offer_reads_or_link_clones() {
+        use nostr::nips::nip19::ToBech32;
+        let (a, _, link, peer_link) = setup();
+        let npub = Keys::generate().public_key().to_bech32().unwrap();
+        assert!(a.update_offer(
+            &link.id,
+            sign_offer(&peer_link.keys(), &device_content(&npub), Some("Bob"))
+        ));
+        let expected = std::collections::HashMap::from([(npub, "Bob".to_string())]);
+        assert_eq!(a.peer_names(), expected);
+        PROJECTION_WORK.with(|work| work.set((0, 0)));
+        for _ in 0..32 {
+            assert_eq!(a.peer_names(), expected);
+        }
+        PROJECTION_WORK.with(|work| {
+            assert_eq!(
+                work.get(),
+                (0, 0),
+                "warm projection must not read offers or clone links"
+            )
+        });
+    }
+
+    fn legacy_peer_names(links: &Links) -> std::collections::HashMap<String, String> {
+        links
+            .all()
+            .into_iter()
+            .filter_map(|l| Some((l.device_npub()?, l.name.clone()?)))
+            .collect()
+    }
+
+    #[test]
+    fn peer_names_follow_updates_rejections_removal_and_reopen() {
+        use nostr::nips::nip19::ToBech32;
+        let (a, _, link, peer_link) = setup();
+        assert!(a.peer_names().is_empty());
+        let first = Keys::generate().public_key().to_bech32().unwrap();
+        let second = Keys::generate().public_key().to_bech32().unwrap();
+        let signed = |npub: &str, name, at| {
+            let event = sign_offer(&peer_link.keys(), &device_content(npub), name);
+            EventBuilder::new(event.kind, event.content)
+                .tags(event.tags)
+                .custom_created_at(Timestamp::from(at))
+                .sign_with_keys(&peer_link.keys())
+                .unwrap()
+        };
+        let old = signed(&first, Some(" First "), now() + 1);
+        assert!(a.update_offer(&link.id, old.clone()));
+        assert_eq!(
+            a.peer_names(),
+            std::collections::HashMap::from([(first.clone(), "First".into())])
+        );
+        let newer = signed(&second, Some("Second"), now() + 2);
+        assert!(a.update_offer(&link.id, newer.clone()));
+        let expected = std::collections::HashMap::from([(second.clone(), "Second".into())]);
+        assert_eq!(a.peer_names(), expected);
+        assert!(!a.update_offer(&link.id, old));
+        let mut forged = newer;
+        forged.content = serde_json::to_string(&device_content(&first)).unwrap();
+        assert!(
+            !a.update_offer(&link.id, forged),
+            "same id, altered content is not trusted"
+        );
+        assert!(!a.update_offer(
+            &link.id,
+            sign_offer(&Keys::generate(), &device_content(&first), Some("Wrong"))
+        ));
+        assert_eq!(a.peer_names(), expected);
+        // A nameless newer offer changes the endpoint but retains the stored name.
+        assert!(a.update_offer(&link.id, signed(&first, None, now() + 3)));
+        let expected = std::collections::HashMap::from([(first, "Second".into())]);
+        assert_eq!(a.peer_names(), expected);
+        let reopened = Links::open(a.file.parent().unwrap());
+        PROJECTION_WORK.with(|w| w.set((0, 0)));
+        assert_eq!(reopened.peer_names(), expected);
+        PROJECTION_WORK.with(|w| {
+            assert_eq!(
+                w.get(),
+                (1, 0),
+                "persisted offer verified without cloning links"
+            )
+        });
+        assert!(reopened.end(&link.id));
+        assert!(reopened.peer_names().is_empty());
+        assert!(Links::open(a.file.parent().unwrap())
+            .peer_names()
+            .is_empty());
+    }
+
+    #[test]
+    fn peer_names_validate_saved_offers_and_preserve_link_order() {
+        use nostr::nips::nip19::ToBech32;
+        let (a, _, template, peer_link) = setup();
+        let npub = Keys::generate().public_key().to_bech32().unwrap();
+        let valid = sign_offer(&peer_link.keys(), &device_content(&npub), Some("Signed"));
+        let mut fixtures = Vec::new();
+        let mut push = |name: Option<&str>, event: Option<Event>, peer: String| {
+            let mut link = template.clone();
+            link.id = token();
+            link.name = name.map(str::to_string);
+            link.peer_offer = event;
+            link.peer = peer;
+            fixtures.push(link);
+        };
+        push(Some("First"), Some(valid.clone()), template.peer.clone());
+        push(None, Some(valid.clone()), template.peer.clone());
+        push(Some("Missing"), None, template.peer.clone());
+        let mut forged = valid.clone();
+        forged.content.push(' '); // Retains the genuine event id/signature.
+        push(Some("Forged"), Some(forged), template.peer.clone());
+        push(
+            Some("Wrong key"),
+            Some(valid.clone()),
+            Keys::generate().public_key().to_hex(),
+        );
+        let wrong_kind = EventBuilder::new(Kind::TextNote, valid.content.clone())
+            .sign_with_keys(&peer_link.keys())
+            .unwrap();
+        push(Some("Wrong kind"), Some(wrong_kind), template.peer.clone());
+        let malformed = EventBuilder::new(Kind::from(K_OFFER), "not json")
+            .sign_with_keys(&peer_link.keys())
+            .unwrap();
+        push(Some("Malformed"), Some(malformed), template.peer.clone());
+        push(
+            Some("Not a device"),
+            Some(sign_offer(&peer_link.keys(), &offer_content(), None)),
+            template.peer.clone(),
+        );
+        push(Some("Last"), Some(valid), template.peer.clone());
+        a.change(|s| s.links = fixtures);
+        let reopened = Links::open(a.file.parent().unwrap());
+        let expected = std::collections::HashMap::from([(npub, "Last".to_string())]);
+        assert_eq!(legacy_peer_names(&reopened), expected);
+        assert_eq!(reopened.peer_names(), expected);
+        assert_eq!(reopened.peer_names(), expected);
+        let last = reopened.all().last().unwrap().id.clone();
+        assert!(reopened.end(&last));
+        assert_eq!(reopened.peer_names(), legacy_peer_names(&reopened));
+        assert_eq!(reopened.peer_names().values().next().unwrap(), "First");
+    }
+
+    #[test]
+    fn peer_names_invalidate_for_every_saved_change_but_not_reachability() {
+        use nostr::nips::nip19::ToBech32;
+        let (a, _, link, peer_link) = setup();
+        let npub = Keys::generate().public_key().to_bech32().unwrap();
+        assert!(a.update_offer(
+            &link.id,
+            sign_offer(&peer_link.keys(), &device_content(&npub), Some("Bob"))
+        ));
+        let expected = a.peer_names();
+        let assert_rebuilt = || {
+            PROJECTION_WORK.with(|w| w.set((0, 0)));
+            assert_eq!(a.peer_names(), expected);
+            PROJECTION_WORK.with(|w| assert_eq!(w.get(), (1, 0)));
+        };
+        let n = NeighborhoodId::random();
+        a.set_neighborhoods(&link.id, &[n], &[]);
+        assert_rebuilt();
+        let pending = NeighborhoodId::random();
+        a.hold_pending(
+            &link.id,
+            vec![Shared {
+                id: pending,
+                name: "Pending".into(),
+            }],
+        );
+        assert_rebuilt();
+        a.resolve_pending(&link.id, pending, true);
+        assert_rebuilt();
+        let invitation = a.invite(vec![], vec![], INVITE_TTL_SECS);
+        assert_rebuilt();
+        assert!(a.revoke(&invitation.pk));
+        assert_rebuilt();
+        PROJECTION_WORK.with(|w| w.set((0, 0)));
+        a.mark_seen(&link.id);
+        a.mark_direct(
+            &link.id,
+            super::super::nearby::Reach::Radio,
+            std::time::Instant::now(),
+        );
+        a.set_neighborhoods(&link.id, &[n], &[]); // unchanged
+        assert!(!a.end("missing"));
+        assert_eq!(a.peer_names(), expected);
+        PROJECTION_WORK.with(|w| assert_eq!(w.get(), (0, 0)));
+        let ephemeral = a
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&peer_link.keys(), &device_content(&npub), Some("Nearby")),
+                BTreeSet::new(),
+                &npub,
+            )
+            .unwrap();
+        assert_eq!(a.peer_names().get(&npub).unwrap(), "Nearby");
+        assert!(a.end(&ephemeral.id));
+        assert_eq!(a.peer_names(), expected);
+    }
+
+    #[test]
+    fn ephemeral_mutations_notify_without_rewriting_durable_state() {
+        let d = dir();
+        let links = Links::open(&d);
+        let invite = links.invite(vec![], vec![], INVITE_TTL_SECS);
+        let file = d.join(FILE);
+        // A fixed timestamp detects atomic replacement without sleeping or
+        // depending on the filesystem's timestamp resolution.
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        let mut watch = links.watch();
+        let mut check = || {
+            assert!(watch.has_changed().unwrap(), "watcher notified");
+            watch.borrow_and_update();
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().modified().unwrap(),
+                written,
+                "ephemeral mutation must not rewrite links.json"
+            );
+            assert!(!file.with_extension("json.tmp").exists());
+        };
+        let peer = Keys::generate();
+        let link = links
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&peer, &offer_content(), None),
+                BTreeSet::new(),
+                "nearby-device",
+            )
+            .unwrap();
+        check();
+        let n = NeighborhoodId::random();
+        links.set_neighborhoods(&link.id, &[n], &[]).unwrap();
+        check();
+        assert!(links.update_offer(
+            &link.id,
+            sign_offer(&peer, &OfferContent::default(), Some("Nearby"))
+        ));
+        check();
+        assert!(links.end(&link.id));
+        check();
+        let reopened = Links::open(&d);
+        assert!(reopened.all().is_empty());
+        assert!(reopened.revoke(&invite.pk), "durable invite preserved");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_only_store_never_creates_a_file() {
+        let d = dir();
+        let links = Links::open(&d);
+        let mut watch = links.watch();
+        let link = links
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&Keys::generate(), &offer_content(), None),
+                BTreeSet::new(),
+                "nearby-device",
+            )
+            .unwrap();
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(!d.join(FILE).exists());
+        assert!(links.end(&link.id));
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(!links.end(&link.id));
+        assert!(!watch.has_changed().unwrap(), "no-op stays silent");
+        assert!(!d.join(FILE).exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn durable_mutations_persist_with_ephemeral_links_present() {
+        let (links, _, durable, _) = setup();
+        let d = links.file.parent().unwrap();
+        let ephemeral = links
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&Keys::generate(), &offer_content(), None),
+                BTreeSet::new(),
+                "nearby-device",
+            )
+            .unwrap();
+        let mut watch = links.watch();
+        let n = NeighborhoodId::random();
+        links.set_neighborhoods(&durable.id, &[n], &[]).unwrap();
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        let reopened = Links::open(d);
+        assert_eq!(reopened.all().len(), 1);
+        assert!(reopened.carries(&durable.id, n));
+        assert!(reopened.ephemeral().is_empty());
+
+        let invite = links.invite(vec![], vec![], INVITE_TTL_SECS);
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(Links::open(d)
+            .saved
+            .lock()
+            .unwrap()
+            .invites
+            .contains_key(&invite.pk));
+        assert!(links.revoke(&invite.pk));
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(Links::open(d).saved.lock().unwrap().invites.is_empty());
+
+        assert!(links.end(&durable.id));
+        assert!(watch.has_changed().unwrap());
+        assert!(Links::open(d).all().is_empty());
+        assert_eq!(links.all(), vec![ephemeral]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_mutations_retry_a_failed_durable_removal() {
+        let (links, _, durable, _) = setup();
+        let d = links.file.parent().unwrap();
+        let tmp = links.file.with_extension("json.tmp");
+        // A directory at the temporary-file path fails writes deterministically,
+        // including when tests run as a user that can bypass file permissions.
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(links.end(&durable.id));
+        assert!(links.all().is_empty());
+        assert_eq!(Links::open(d).all(), vec![durable.clone()]);
+
+        let ephemeral = links
+            .add_ephemeral(
+                &Keys::generate(),
+                sign_offer(&Keys::generate(), &offer_content(), None),
+                BTreeSet::new(),
+                "nearby-device",
+            )
+            .unwrap();
+        assert_eq!(Links::open(d).all(), vec![durable]);
+        std::fs::remove_dir(&tmp).unwrap();
+
+        let n = NeighborhoodId::random();
+        links.set_neighborhoods(&ephemeral.id, &[n], &[]).unwrap();
+        assert!(
+            Links::open(d).all().is_empty(),
+            "ephemeral-only mutation must retry the pending durable removal"
+        );
+        assert!(links.carries(&ephemeral.id, n));
+
+        // Once the retry succeeds, ephemeral-only changes stop writing again.
+        std::fs::write(&tmp, b"no write expected").unwrap();
+        assert!(links.end(&ephemeral.id));
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"no write expected");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn changing_link_durability_updates_the_file() {
+        let (links, _, link, _) = setup();
+        let d = links.file.parent().unwrap();
+        let mut watch = links.watch();
+        links.change(|saved| {
+            saved.links[0].ephemeral = Some(Ephemeral {
+                device: "nearby-device".into(),
+            });
+        });
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        assert!(Links::open(d).all().is_empty());
+        links.change(|saved| saved.links[0].ephemeral = None);
+        assert!(watch.has_changed().unwrap());
+        assert_eq!(Links::open(d).all(), vec![link]);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -1488,6 +2221,187 @@ mod tests {
     }
 
     #[test]
+    fn offer_cache_compares_every_service_field_and_order() {
+        let (a, _, link, _) = setup();
+        let content = offer_content();
+        let mut variants = Vec::new();
+        for field in 0..5 {
+            let mut changed = content.clone();
+            let service = &mut changed.services[0];
+            match field {
+                0 => service.kind = "blossom".into(),
+                1 => service.url = "ws://changed.fips:4873/relay".into(),
+                2 => service.read = !service.read,
+                3 => service.write = !service.write,
+                _ => service.own = !service.own,
+            }
+            variants.push(changed);
+        }
+        let mut two = content.clone();
+        two.services.push(Service {
+            kind: "link".into(),
+            url: "http://a.fips:4873/nh/key".into(),
+            read: false,
+            write: false,
+            own: false,
+        });
+        variants.push(two.clone());
+        let forward = a.signed_offer(&link, &two);
+        two.services.reverse();
+        let reversed = a.signed_offer(&link, &two);
+        assert_ne!(forward.id, reversed.id, "service order is offer data too");
+        variants.push(two);
+        variants.push(OfferContent::default());
+        variants.push(content.clone());
+        for changed in variants {
+            // Start from the same baseline to isolate each field's change.
+            let event = a.signed_offer(&link, &content);
+            let next = a.signed_offer(&link, &changed);
+            if content != changed {
+                assert_ne!(
+                    event.id, next.id,
+                    "changed content must be signed immediately"
+                );
+            }
+            assert_eq!(
+                read_offer(&next, &link.own_pk()),
+                Some((changed.clone(), None))
+            );
+            assert_eq!(a.signed_offer(&link, &changed), next);
+        }
+    }
+
+    #[test]
+    fn cached_offers_skip_receiver_writes_and_watchers_but_not_presence() {
+        let (a, b, a_link, b_link) = setup();
+        let content = offer_content();
+        let event = a.signed_offer(&a_link, &content);
+        assert!(b.update_offer(&b_link.id, event.clone()));
+        let watch = b.watch();
+        let before = std::fs::metadata(&b.file).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // Presence is independent of whether an offer's generation changes.
+        b.seen.lock().unwrap().clear();
+        assert!(!b.reachable(&b_link.id));
+        for _ in 0..20 {
+            let same = a.signed_offer(&a_link, &content);
+            assert_eq!(event, same);
+            // Acceptance is not a saved-state change, nor evidence of liveness.
+            assert!(b.update_offer(&b_link.id, same));
+        }
+        assert!(!b.reachable(&b_link.id));
+        assert!(!watch.has_changed().unwrap());
+        // Successful HTTP exchanges mark presence separately (keep_in_touch).
+        b.mark_seen(&b_link.id);
+        assert!(b.reachable(&b_link.id));
+        assert!(
+            watch.has_changed().unwrap(),
+            "returning presence wakes watchers"
+        );
+        assert_eq!(
+            std::fs::metadata(&b.file).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn offer_cache_is_per_link_ephemeral_and_prunes_ended_links() {
+        let (a, _, first, _) = setup();
+        let content = offer_content();
+        let first_event = a.signed_offer(&first, &content);
+        // A second real link on the same node gets its own signature.
+        let url = "http://a.fips:4873/nh";
+        let invite = a.invite(vec![url.into()], vec![], INVITE_TTL_SECS);
+        let (request, _) = Links::join(&invite, url, vec![], &|_| content.clone(), None).unwrap();
+        let (second, _) = a.accept(&invite.pk, url, &request, &content, None).unwrap();
+        let second_event = a.signed_offer(&second, &content);
+        assert_ne!(first_event.pubkey, second_event.pubkey);
+        assert!(read_offer(&second_event, &first.own_pk()).is_none());
+        let reopened = Links::open(a.file.parent().unwrap());
+        assert!(reopened.offers.lock().unwrap().is_empty());
+        assert!(a.end(&first.id));
+        assert!(
+            !a.offers.lock().unwrap().contains_key(&first.id),
+            "removal must evict even when no more offers are requested"
+        );
+        assert_eq!(a.signed_offer(&second, &content), second_event);
+        assert_eq!(a.offers.lock().unwrap().len(), 1);
+        assert!(!a.offers.lock().unwrap().contains_key(&first.id));
+    }
+
+    #[test]
+    fn an_in_flight_snapshot_cannot_reinsert_an_ended_offer() {
+        let (a, _, link, _) = setup();
+        let content = offer_content();
+        a.signed_offer(&link, &content);
+        // The HTTP handler already cloned its authorized link. Pause it
+        // before signing, remove the link, then let that request finish.
+        std::thread::scope(|scope| {
+            let (resume, paused) = std::sync::mpsc::channel();
+            let a = &a;
+            let link = &link;
+            let content = &content;
+            let request = scope.spawn(move || {
+                paused.recv().unwrap();
+                a.signed_offer(link, content)
+            });
+            assert!(a.end(&link.id));
+            resume.send(()).unwrap();
+            let event = request.join().unwrap();
+            assert!(read_offer(&event, &link.own_pk()).is_some());
+        });
+        assert!(
+            a.offers.lock().unwrap().is_empty(),
+            "an authorized but removed snapshot must not repopulate the cache"
+        );
+    }
+
+    #[test]
+    fn cached_rollback_offer_recovers_receiver_acceptance_after_clock_catches_up() {
+        for restart_after_setup in [false, true] {
+            let (a, b, a_link, b_link) = setup();
+            let content = OfferContent::default();
+            if !restart_after_setup {
+                // The receiver has already accepted a pre-rollback GET.
+                assert!(b.update_offer(&b_link.id, a.signed_offer(&a_link, &offer_content())));
+            }
+            let a = if restart_after_setup {
+                // Setup's timestamp survives on the receiver even though the
+                // sender loses all in-memory timestamp/cache history.
+                Links::open(a.file.parent().unwrap())
+            } else {
+                a
+            };
+            let receiver = b.by_peer(&b_link.peer).unwrap();
+            let accepted_at = receiver.peer_offer.as_ref().unwrap().created_at.as_secs();
+            // Model the event cached while the clock was two minutes behind.
+            // Real wall time has now caught up; no sleeps or global clock edits.
+            let rolled_back = EventBuilder::new(
+                Kind::from(K_OFFER),
+                serde_json::to_string(&content).unwrap(),
+            )
+            .tags([Tag::identifier("offer")])
+            .custom_created_at(Timestamp::from(accepted_at - 120))
+            .sign_with_keys(&a_link.keys())
+            .unwrap();
+            assert!(!b.update_offer(&b_link.id, rolled_back.clone()));
+            assert!(!b.by_peer(&b_link.peer).unwrap().services().is_empty());
+            a.offers
+                .lock()
+                .unwrap()
+                .insert(a_link.id.clone(), (content.clone(), rolled_back.clone()));
+            let recovered = a.signed_offer(&a_link, &content);
+            assert_ne!(
+                recovered.id, rolled_back.id,
+                "a rejected rollback generation must not stay cached forever"
+            );
+            assert!(b.update_offer(&b_link.id, recovered.clone()));
+            assert!(b.by_peer(&b_link.peer).unwrap().services().is_empty());
+            assert_eq!(a.signed_offer(&a_link, &content), recovered);
+        }
+    }
+
+    #[test]
     fn a_newer_offer_replaces_the_old_one() {
         let (a, b, a_link, b_link) = setup();
         let newer = OfferContent::default();
@@ -1621,6 +2535,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(links.ephemeral().len(), 1, "kept in memory");
+        // A durable mutation writes the file, without leaking the ephemeral
+        // link already in memory. Ephemeral-only mutations need no file.
+        links.invite(vec![], vec![], INVITE_TTL_SECS);
         let on_disk = std::fs::read_to_string(d.join(FILE)).unwrap();
         assert!(!on_disk.contains(&mine.secret_key().to_secret_hex()));
         assert!(!on_disk.contains(&link.id));
@@ -1637,6 +2554,204 @@ mod tests {
         assert!(a.relay_slot("other").is_some());
         drop(slots);
         assert!(a.relay_slot("l").is_some());
+    }
+
+    fn shell_fixture() -> (Links, PathBuf) {
+        let d = dir();
+        let links = Links::open(&d);
+        let club = NeighborhoodId::from_name("club");
+        let nearby = super::super::nearby::id();
+        let peer = "ab".repeat(32);
+        links.saved.lock().unwrap().links = vec![
+            Link {
+                id: "z-first".into(),
+                secret: "01".repeat(32),
+                peer: peer.clone(),
+                neighborhoods: BTreeSet::from([club, nearby]),
+                peer_offer: None,
+                name: None,
+                created: 1,
+                pending: vec![
+                    Shared {
+                        id: nearby,
+                        name: "Second id first".into(),
+                    },
+                    Shared {
+                        id: club,
+                        name: "First id second".into(),
+                    },
+                ],
+                signing_keys: SigningKeys::default(),
+                ephemeral: Some(Ephemeral {
+                    device: "not displayed".into(),
+                }),
+            },
+            Link {
+                id: "a-second".into(),
+                secret: "02".repeat(32),
+                peer: peer.clone(),
+                neighborhoods: BTreeSet::from([club]),
+                peer_offer: None,
+                name: Some(String::new()),
+                created: 2,
+                pending: vec![],
+                signing_keys: SigningKeys::default(),
+                ephemeral: None,
+            },
+            Link {
+                id: "empty".into(),
+                secret: "03".repeat(32),
+                peer,
+                neighborhoods: BTreeSet::new(),
+                peer_offer: None,
+                name: Some("Local name".into()),
+                created: 3,
+                pending: vec![],
+                signing_keys: SigningKeys::default(),
+                ephemeral: None,
+            },
+        ];
+        (links, d)
+    }
+
+    #[test]
+    fn shell_view_preserves_order_names_memberships_pending_and_nearby_counts() {
+        use super::super::{extensions, store::Record, view};
+        let (links, d) = shell_fixture();
+        let club = NeighborhoodId::from_name("club");
+        let nearby = super::super::nearby::id();
+        let mut records = vec![
+            Record::new(nearby, "Nearby", true),
+            Record::new(club, "Club", false),
+            Record::new(NeighborhoodId::from_name("alone"), "Alone", false),
+        ];
+        records[1].policy.publish_hops = 1;
+        records[1].policy.backlog_hops = 4;
+        records[1].policy.blob_hops = 2;
+        records[1].policy.pass_on = false;
+        records[1]
+            .policy
+            .share_off
+            .insert(extensions::MYCO_RELEASE.into());
+        records[1]
+            .policy
+            .get_off
+            .insert(extensions::NSITE_UPDATES.into());
+        let v = view::build(&records, &links, false);
+        assert_eq!(
+            v.links.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            ["z-first", "a-second", "empty"]
+        );
+        assert_eq!(
+            v.links.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            ["peer abababab", "", "Local name"]
+        );
+        let memberships: Vec<_> = BTreeSet::from([club, nearby])
+            .iter()
+            .map(|n| n.to_hex())
+            .collect();
+        assert_eq!(v.links[0].neighborhoods, memberships);
+        assert_eq!(
+            v.links[0]
+                .pending
+                .iter()
+                .map(|p| (&p.id, p.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (&nearby.to_hex(), "Second id first"),
+                (&club.to_hex(), "First id second")
+            ]
+        );
+        assert!(v.links[0].ephemeral);
+        assert!(!v.links[1].ephemeral);
+        for (p, l) in v.peers.iter().zip(&v.links) {
+            assert_eq!(p.key, "ab".repeat(32)); // duplicate peer keys are not deduplicated
+            assert_eq!(p.link_id.as_deref(), Some(l.id.as_str()));
+            assert_eq!(p.name, l.name);
+            assert_eq!(p.neighborhoods, l.neighborhoods);
+            assert_eq!(p.nearby, l.ephemeral);
+            assert!(!p.reachable);
+        }
+        assert_eq!(
+            v.list
+                .iter()
+                .map(|n| (n.name.as_str(), n.links, n.nearby))
+                .collect::<Vec<_>>(),
+            [("Nearby", 1, true), ("Club", 2, false), ("Alone", 0, false)]
+        );
+        let c = &v.list[1];
+        assert_eq!(
+            (
+                c.auto_accept,
+                c.publish_hops,
+                c.backlog_hops,
+                c.blob_hops,
+                c.pass_on
+            ),
+            (false, 1, 4, 2, false)
+        );
+        assert_eq!(
+            c.share,
+            [extensions::NAPPLET_UPDATES, extensions::NSITE_UPDATES]
+        );
+        assert_eq!(
+            c.get,
+            [extensions::NAPPLET_UPDATES, extensions::MYCO_RELEASE]
+        );
+        assert_eq!((v.nearby.on, v.nearby.peers), (false, 1));
+        assert_eq!(v.nearby.id, nearby.to_hex());
+        assert!(v.nearby.secret.is_empty() && v.status.is_empty() && v.invite.is_none());
+        assert!(view::build(&records, &links, true).nearby.on);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn shell_snapshot_is_owned_and_releases_saved_before_reachability() {
+        let (links, d) = shell_fixture();
+        let snapshot = links.shell_links();
+        {
+            let mut saved = links
+                .saved
+                .try_lock()
+                .expect("snapshot must not retain saved lock");
+            saved.links[0].name = Some("Renamed".into());
+            saved.links[0].pending.clear();
+        }
+        assert_eq!(snapshot[0].name, None);
+        assert_eq!(snapshot[0].pending.len(), 2);
+        assert!(!links.reachable(&snapshot[0].id));
+        let fresh = super::super::view::build(&[], &links, false);
+        assert_eq!(fresh.links[0].name, "Renamed");
+        assert!(fresh.links[0].pending.is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn shell_view_reads_expired_reachability_without_saved_changes_or_notifications() {
+        let (links, d) = shell_fixture();
+        let mut watch = links.watch();
+        watch.borrow_and_update();
+        let before = links.saved.lock().unwrap().clone();
+        let build = || super::super::view::build(&[], &links, false);
+        assert!(!build().peers[0].reachable);
+        links
+            .seen
+            .lock()
+            .unwrap()
+            .insert("z-first".into(), std::time::Instant::now());
+        assert!(build().peers[0].reachable);
+        links.seen.lock().unwrap().insert(
+            "z-first".into(),
+            std::time::Instant::now() - REACHABLE_FOR - std::time::Duration::from_secs(1),
+        );
+        assert!(!build().peers[0].reachable);
+        assert_eq!(*links.saved.lock().unwrap(), before);
+        assert!(
+            !watch.has_changed().unwrap(),
+            "time expiry needs no mutation notification"
+        );
+        assert!(!d.join(FILE).exists(), "view reads must not persist");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

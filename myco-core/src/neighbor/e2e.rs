@@ -212,6 +212,61 @@ fn kind1() -> Vec<Filter> {
     vec![Filter::new().kind(Kind::TextNote)]
 }
 
+#[tokio::test]
+async fn forwarding_does_not_encode_without_an_eligible_recipient() {
+    let alice = device().await;
+    club(&alice).await;
+    let n = club_id(&alice);
+    let event = note("no recipient");
+    super::wire::EVENT_ENCODINGS.with(|count| count.set(0));
+    alice.neighbors.forward(n, event.clone(), None, 0);
+    assert_eq!(super::wire::EVENT_ENCODINGS.with(|count| count.get()), 0);
+
+    let bob = device().await;
+    join_club(&alice, &bob).await;
+    let link = alice.svc.links.carrying(n)[0].id.clone();
+    super::wire::EVENT_ENCODINGS.with(|count| count.set(0));
+    alice.neighbors.forward(n, event, Some(&link), 0);
+    tokio::task::yield_now().await;
+    assert_eq!(super::wire::EVENT_ENCODINGS.with(|count| count.get()), 0);
+    assert!(bob.neighbors.kept(n, &kind1()).await.is_empty());
+}
+
+#[tokio::test]
+async fn forwarding_encodes_one_payload_for_all_peers() {
+    let alice = device().await;
+    club(&alice).await;
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        let peer = device().await;
+        join_club(&alice, &peer).await;
+        peers.push(peer);
+    }
+    let n = club_id(&alice);
+    let event = note(&"fan-out: \"quoted\" \\ newline\n🦀".repeat(512));
+    super::wire::EVENT_ENCODINGS.with(|count| count.set(0));
+    alice.neighbors.forward(n, event.clone(), None, 0);
+    for peer in &peers {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let received = peer.neighbors.kept(n, &kind1()).await;
+                if !received.is_empty() {
+                    assert_eq!(received, vec![event.clone()]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the peer received the exact event, with no hops to pass it on");
+    }
+    assert_eq!(
+        super::wire::EVENT_ENCODINGS.with(|count| count.get()),
+        1,
+        "fan-out must encode the event once, not once per linked peer"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_publish_crosses_the_link_and_a_pull_brings_it_back() {
     let (alice, bob, alice_addr, bob_addr) = linked_club().await;
@@ -369,7 +424,7 @@ async fn a_blob_kept_in_the_neighborhood_is_fetched_over_the_link() {
     let sha = sha256_hex(&bytes);
     alice
         .neighbors
-        .upload(&app(), &alice_addr, bytes.clone(), &sha)
+        .upload(&app(), &alice_addr, &bytes, &sha)
         .await
         .unwrap();
 
@@ -400,7 +455,7 @@ async fn a_blob_outside_the_neighborhood_is_not_served() {
     let sha = sha256_hex(&bytes);
     alice
         .neighbors
-        .upload(&app(), other.address.as_ref().unwrap(), bytes, &sha)
+        .upload(&app(), other.address.as_ref().unwrap(), &bytes, &sha)
         .await
         .unwrap();
 
@@ -466,11 +521,19 @@ async fn sharing_and_getting_are_each_sides_own_choice() {
         .neighbors
         .share_update(NAPPLET_UPDATES, taken.clone(), &[])
         .await;
-    let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-        .await
-        .expect("Bob was told")
-        .unwrap();
-    assert_eq!(got, taken.id);
+    // Re-enabling Get may replay the ignored backlog before the fresh update.
+    // Both are now eligible, but the fresh update must still be delivered.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let got = rx.recv().await.expect("update receiver stays alive");
+            assert!(got == ignored.id || got == taken.id, "unexpected update");
+            if got == taken.id {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Bob was told about the fresh update");
 }
 
 async fn arrived_event(n: &Neighbors, id: super::id::NeighborhoodId, event: &nostr::Event) -> bool {
@@ -687,13 +750,57 @@ async fn a_napplet_held_but_never_pushed_is_exposed_where_updates_are_sent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn enabling_update_get_pulls_backlog_without_waiting_for_a_timer() {
+    use super::extensions::{MYCO_RELEASE, NAPPLET_UPDATES, NSITE_UPDATES};
+
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    for extension in [NAPPLET_UPDATES, NSITE_UPDATES, MYCO_RELEASE] {
+        bob.neighbors.set_extension(id, extension, false, false);
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut receiver = Box::pin(bob.neighbors.update_receiver_for_test(Arc::new(
+        move |_, _, event| {
+            let _ = tx.send(event.id);
+        },
+    )));
+    // Polling the actual future to Pending runs its synchronous initial
+    // reconciliation with every Get switch off. The second poll also settles
+    // the original implementation's immediate interval tick, so this remains
+    // a meaningful regression test against that implementation.
+    assert!(futures_util::poll!(receiver.as_mut()).is_pending());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(futures_util::poll!(receiver.as_mut()).is_pending());
+    let _receiver = super::data::AbortOnDrop(tokio::spawn(receiver));
+
+    let event = EventBuilder::new(Kind::from(myco_napplet_runtime::KIND_NAMED), "")
+        .tags([nostr::Tag::identifier("standing-update")])
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+    // Keep only on Alice: no publish, no link change, no live push to Bob.
+    alice
+        .neighbors
+        .scoped
+        .add(id, event.clone(), super::data::Provenance::mine(1), None)
+        .await
+        .unwrap();
+    bob.neighbors
+        .set_extension(id, NAPPLET_UPDATES, false, true);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), rx.recv()).await,
+        Ok(Some(event.id)),
+        "a Get-policy change must open its standing follow immediately"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn whether_a_neighbor_has_a_blob_is_asked_without_fetching_it() {
     let (alice, bob, alice_addr, bob_addr) = linked_club().await;
     let bytes = b"poster".to_vec();
     let sha = sha256_hex(&bytes);
     alice
         .neighbors
-        .upload(&app(), &alice_addr, bytes, &sha)
+        .upload(&app(), &alice_addr, &bytes, &sha)
         .await
         .unwrap();
 
@@ -2071,7 +2178,7 @@ async fn pushes_at_any_hop_count_share_one_socket() {
             &link,
             id,
             [0, 2, 1][i % 3],
-            note(text),
+            std::sync::Arc::new(super::wire::PreparedEvent::new(&note(text))),
             Duration::from_secs(20),
             move |took| {
                 let _ = tx.send(took.unwrap_or(false));

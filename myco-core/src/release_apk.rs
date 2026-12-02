@@ -420,19 +420,17 @@ pub async fn export(content: &Content, sha256: &str, dest: &Path) -> anyhow::Res
     let store = content
         .blobs_local()
         .ok_or_else(|| anyhow::anyhow!("No embedded blob store"))?;
-    let bytes = nsite_deck::seams::BlobStore::get(&*store, &sha256)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("The update isn't on this phone"))?;
-    anyhow::ensure!(sha256_hex(&bytes) == sha256, "The kept update is damaged");
     let dest = dest.to_path_buf();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir)?;
+        match store.copy_verified_to(&sha256, &dest)? {
+            myco_blossom::VerifiedCopy::Copied => Ok(()),
+            myco_blossom::VerifiedCopy::Missing => {
+                anyhow::bail!("The update isn't on this phone")
+            }
+            myco_blossom::VerifiedCopy::HashMismatch => {
+                anyhow::bail!("The kept update is damaged")
+            }
         }
-        let tmp = dest.with_extension("part");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &dest)?;
-        Ok(())
     })
     .await??;
     Ok(())

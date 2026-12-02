@@ -984,7 +984,11 @@ impl MemHttps {
 
 #[async_trait::async_trait]
 impl crate::seams::HttpsFetcher for MemHttps {
-    async fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, crate::seams::HttpsError> {
+    async fn get(
+        &self,
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<std::sync::Arc<Vec<u8>>, crate::seams::HttpsError> {
         use crate::seams::{HttpsError, HttpsErrorCode};
         self.asked.lock().unwrap().push(url.to_string());
         match self.answers.lock().unwrap().get(url).cloned() {
@@ -992,7 +996,7 @@ impl crate::seams::HttpsFetcher for MemHttps {
                 HttpsErrorCode::TooLarge,
                 format!("{} bytes, cap is {max_bytes}", bytes.len()),
             )),
-            Some(Ok(bytes)) => Ok(bytes),
+            Some(Ok(bytes)) => Ok(std::sync::Arc::new(bytes)),
             Some(Err(code)) => Err(HttpsError::new(code, "staged failure")),
             None => Err(HttpsError::new(HttpsErrorCode::NotFound, "404")),
         }

@@ -201,10 +201,15 @@ impl ControlClient {
             return Err("server closed the connection without a response".to_string());
         }
 
-        let value: Value =
+        let mut value: Value =
             serde_json::from_str(response.trim()).map_err(|e| format!("bad response JSON: {e}"))?;
         match value.get("status").and_then(Value::as_str) {
-            Some("ok") => Ok(value.get("data").cloned().unwrap_or(Value::Null)),
+            // Move the owned subtree out of the envelope, rather than cloning
+            // every peer's fields and diagnostics on each poll.
+            Some("ok") => Ok(value
+                .get_mut("data")
+                .map(Value::take)
+                .unwrap_or(Value::Null)),
             Some("error") => Err(value
                 .get("message")
                 .and_then(Value::as_str)

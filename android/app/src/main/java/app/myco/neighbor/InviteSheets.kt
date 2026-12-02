@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.myco.R
 import app.myco.core.AppCoreClient
 import app.myco.core.AppState
@@ -113,13 +114,7 @@ fun InviteSheet(
     DisposableEffect(Unit) {
         onDispose { runCatching { client.dispatch(NativeActions.clearLinkInvite()) } }
     }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            kotlinx.coroutines.delay(1000)
-            now = System.currentTimeMillis() / 1000
-        }
-    }
+    val now = rememberInviteNow(uri, preview?.exp)
     // Someone joining is a new connection: say who, and close. A Nearby link
     // is a phone passing by, not someone who joined.
     val baseline = remember { state.neighborhoods.links.map { it.id }.toSet() }
@@ -279,6 +274,19 @@ fun InviteSheet(
     }
 }
 
+/** Only the displayed clock is lifecycle-gated; invitation and NFC work keep their own scopes. */
+@Composable
+private fun rememberInviteNow(inviteKey: Any?, expiresAt: Long?): Long {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var now by remember(inviteKey, expiresAt) { mutableLongStateOf(System.currentTimeMillis() / 1000) }
+    LaunchedEffect(lifecycle, inviteKey, expiresAt) {
+        runInviteCountdown(lifecycle.currentStateFlow, expiresAt, { System.currentTimeMillis() / 1000 }) {
+            now = it
+        }
+    }
+    return now
+}
+
 /**
  * The invitation that just arrived: who it's from and which neighborhoods
  * it carries, each kept or not, then Join.
@@ -290,13 +298,7 @@ fun JoinConfirmSheet(invite: InvitePreview, client: AppCoreClient, ownNpub: Stri
     // Sent to the inviter with the join, and to nobody else.
     val myName = remember(ownNpub) { DeviceName.current(context, ownNpub) }
     val accept = remember(invite) { mutableStateListOf<String>().also { l -> invite.offered.forEach { l.add(it.id) } } }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
-    LaunchedEffect(invite.exp) {
-        while (invite.exp > 0 && !invite.expired(now)) {
-            kotlinx.coroutines.delay(1000)
-            now = System.currentTimeMillis() / 1000
-        }
-    }
+    val now = rememberInviteNow(invite, invite.exp)
     val expired = invite.expired(now)
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {

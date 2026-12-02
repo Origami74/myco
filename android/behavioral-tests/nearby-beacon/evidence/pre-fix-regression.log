@@ -1,0 +1,86 @@
+Testing BleService revision: HEAD
++ /nix/store/ij5q131fzyqw8wh76y9nrj5jl45zviqw-openjdk-21.0.12+8/bin/java -Xmx512m -cp <classpath> org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath <classpath> -d /tmp/myco-ble-test-ikszxjfb/classes /tmp/myco-ble-test-ikszxjfb/BleService.kt /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/app/src/main/java/app/myco/ble/BleRadio.kt /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/behavioral-tests/nearby-beacon/NearbyBeaconTest.kt /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/behavioral-tests/nearby-beacon/doubles/AppCoreClient.kt /var/lib/hermes/workspace/myco-nearby-beacon-park-tdd-20261126/android/behavioral-tests/nearby-beacon/doubles/Core.kt
++ /nix/store/ij5q131fzyqw8wh76y9nrj5jl45zviqw-openjdk-21.0.12+8/bin/java -Xmx512m -Drobolectric.offline=true -Drobolectric.dependency.dir=/tmp/myco-ble-test-ikszxjfb/android-deps -cp <classpath> org.junit.runner.JUnitCore app.myco.ble.NearbyBeaconTest
+JUnit version 4.13.2
+.E.E.E.E..E.E.E.E.E.E.E
+Time: 3.425
+There were 11 failures:
+1) foregroundReturnRefreshesImmediatelyAndBackgroundUsesSlowInterval(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<1> but was:<0>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.foregroundReturnRefreshesImmediatelyAndBackgroundUsesSlowInterval(NearbyBeaconTest.kt:167)
+2) shutdownCancelsTimerAndForegroundDoesNotUnparkIt(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<PT0S> but was:<PT2.1S>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.shutdownCancelsTimerAndForegroundDoesNotUnparkIt(NearbyBeaconTest.kt:85)
+3) emptySecretAndReadFailureRetainSlowRetryAndForegroundRecovery(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<2> but was:<1>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.emptySecretAndReadFailureRetainSlowRetryAndForegroundRecovery(NearbyBeaconTest.kt:196)
+4) startThenStopBeforeWorkerRunsDoesNotReadOrLeaveTimer(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<PT0S> but was:<PT2.1S>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.startThenStopBeforeWorkerRunsDoesNotReadOrLeaveTimer(NearbyBeaconTest.kt:160)
+5) shutdownDuringReadCancelsTheTimerPostedWhenReadReturns(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<1> but was:<0>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.shutdownDuringReadCancelsTheTimerPostedWhenReadReturns(NearbyBeaconTest.kt:136)
+6) radioAppearanceImmediatelyReadsTheLatestSecret(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: radio creation must wake a parked beacon without advancing time expected:<1> but was:<0>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at app.myco.ble.NearbyBeaconTest.radioAppearanceImmediatelyReadsTheLatestSecret(NearbyBeaconTest.kt:237)
+7) absentRadioLeavesNoPeriodicWork(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: no radio must leave the worker queue empty expected:<PT0S> but was:<PT2.1S>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at app.myco.ble.NearbyBeaconTest.absentRadioLeavesNoPeriodicWork(NearbyBeaconTest.kt:67)
+8) repeatedStartDoesNotReplaceTheClientOrDuplicatePolling(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<2> but was:<1>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.repeatedStartDoesNotReplaceTheClientOrDuplicatePolling(NearbyBeaconTest.kt:228)
+9) replacementDuringReadRefreshesImmediatelyAndKeepsOnePollingChain(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<2> but was:<0>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.replacementDuringReadRefreshesImmediatelyAndKeepsOnePollingChain(NearbyBeaconTest.kt:121)
+10) heardSecretsStillFlushWhilePollIsParked(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<PT0S> but was:<PT2.1S>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.heardSecretsStillFlushWhilePollIsParked(NearbyBeaconTest.kt:218)
+11) replacementAndStaleShutdownKeepOneFreshPollingChain(app.myco.ble.NearbyBeaconTest)
+java.lang.AssertionError: expected:<1> but was:<0>
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failNotEquals(Assert.java:835)
+	at org.junit.Assert.assertEquals(Assert.java:120)
+	at org.junit.Assert.assertEquals(Assert.java:146)
+	at app.myco.ble.NearbyBeaconTest.replacementAndStaleShutdownKeepOneFreshPollingChain(NearbyBeaconTest.kt:101)
+
+FAILURES!!!
+Tests run: 12,  Failures: 11
+

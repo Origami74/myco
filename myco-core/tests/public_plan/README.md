@@ -1,0 +1,7 @@
+# Standalone public-node planner regression
+
+Run `bash myco-core/tests/public_plan/run.sh` with Python 3, Rust and a native C linker on PATH. Set PYTHON/RUSTC to override executables. Uses a temporary build directory, removed on exit. On shared low-memory hosts acquire the external heavy-build lock before invoking it; CARGO_BUILD_JOBS=1 is exported.
+
+The extractor copies the actual planner and synchronous dependencies, strips serde metadata and adapts PublicNodes to just its Inner mutex. This is not full-crate, persistence, async driver, FIPS or Android verification. Fixtures are constructed before allocation measurement. Run serially: the harness-only counting allocator is process-global. Counts are requested allocation operations/bytes, not CPU, RSS or battery measurements. Extracted unused view/driver fields may cause dead-code warnings.
+
+Tests cover idle allocation, membership and link ownership, gates, recommendation ranking and retry behavior. A deterministic 4096-fixture, four-tick matrix writes a snapshot. The default runner exercises that matrix but does not compare it against a baseline. For differential comparison use extract.py then rustc --test on both source versions, passing SNAPSHOT to each binary and comparing output files. To reproduce baseline RED supply an unmodified base public_nodes.rs as the runner argument; its allocation test intentionally fails. Baseline commit: f18b5eacf38776a214cbf3d7779fe2207580cbee. Historical evidence is outside the repository; no pre-base tests are presented as current validation.

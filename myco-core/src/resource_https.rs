@@ -136,7 +136,7 @@ impl NappletHttps {
 
 #[async_trait::async_trait]
 impl HttpsFetcher for NappletHttps {
-    async fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, HttpsError> {
+    async fn get(&self, url: &str, max_bytes: usize) -> Result<Arc<Vec<u8>>, HttpsError> {
         // Asked before the flight is joined, so a switch to offline-only is
         // obeyed by the very next call even while an older fetch finishes.
         if (self.inner.offline_only)() {
@@ -183,9 +183,7 @@ impl HttpsFetcher for NappletHttps {
                 flight
             }
         };
-        flight
-            .await
-            .map(|bytes| Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone()))
+        flight.await
     }
 }
 
@@ -399,7 +397,11 @@ mod tests {
         .await;
         let https = NappletHttps::for_test(open());
         assert_eq!(
-            https.get(&format!("{base}/ok"), 1 << 20).await.unwrap(),
+            https
+                .get(&format!("{base}/ok"), 1 << 20)
+                .await
+                .unwrap()
+                .as_slice(),
             b"hello"
         );
         for (path, code) in [
@@ -439,7 +441,8 @@ mod tests {
             https
                 .get(&format!("{base}/hop/{MAX_REDIRECTS}"), 1 << 20)
                 .await
-                .unwrap(),
+                .unwrap()
+                .as_slice(),
             b"landed"
         );
         let e = https
@@ -538,8 +541,14 @@ mod tests {
                 tokio::spawn(async move { https.get(&url, 1 << 20).await })
             })
             .collect();
+        let mut bodies = Vec::new();
         for ask in asks {
-            assert_eq!(ask.await.unwrap().unwrap(), b"slow");
+            let body = ask.await.unwrap().unwrap();
+            assert_eq!(body.as_slice(), b"slow");
+            bodies.push(body);
+        }
+        for body in &bodies[1..] {
+            assert!(Arc::ptr_eq(&bodies[0], body), "one flight copied its body");
         }
         assert_eq!(
             hits.load(Ordering::Relaxed),
@@ -582,7 +591,7 @@ mod tests {
             MAX_IN_FLIGHT,
             "a dropped asker kept its slot"
         );
-        assert_eq!(https.get(&url, 1 << 20).await.unwrap(), b"slow");
+        assert_eq!(https.get(&url, 1 << 20).await.unwrap().as_slice(), b"slow");
     }
 
     /// Waits for the flights' own tasks to clear the map.

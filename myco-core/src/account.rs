@@ -588,7 +588,7 @@ impl Account {
             }
             let _ = self.ctx.blobs.put(&bytes).await;
         }
-        Some(bytes)
+        Some(Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone()))
     }
 
     // --- helpers ----------------------------------------------------------

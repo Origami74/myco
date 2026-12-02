@@ -9,7 +9,9 @@
 //! domain's: revoking `neighbor` stops a napplet's remembered addresses, not
 //! only its `neighbor.*` calls.
 
-use nostr::{Event, Filter};
+use std::collections::HashSet;
+
+use nostr::{Event, EventId, Filter};
 
 use super::address;
 use super::model::NeighborError;
@@ -106,6 +108,7 @@ pub async fn read(
 ) -> Result<Vec<Event>, NeighborError> {
     allowed(session)?;
     let mut out: Vec<Event> = Vec::new();
+    let mut seen = HashSet::<EventId>::default();
     for addr in addresses {
         // What is held only: a one-off read must not open (and at once
         // drop) a follow on every peer.
@@ -114,7 +117,7 @@ pub async fn read(
             .held(session.identity(), addr, filters.to_vec())
             .await?;
         for event in matching(filters, held) {
-            if !out.iter().any(|e| e.id == event.id) {
+            if seen.insert(event.id) {
                 out.push(event);
             }
         }

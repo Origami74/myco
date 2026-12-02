@@ -272,6 +272,7 @@ class BleRadio(context: Context) {
         // the app needs a handle on it to push the display name in without
         // threading a reference through the service's start intents.
         instance = this
+        onRunningChanged?.invoke()
     }
 
     fun bindBridge(handle: Long) {
@@ -610,7 +611,14 @@ class BleRadio(context: Context) {
 
             // Batched delivery path (background mode with setReportDelay > 0).
             override fun onBatchScanResults(results: List<ScanResult>) {
-                results.forEach { handleScanResult(it) }
+                val delivery = ScanBatchDelivery { addr, psm, rssi ->
+                    NativeCore.bleDeliverScan(bridgeHandle, addr, psm, rssi)
+                }
+                try {
+                    results.forEach { handleScanResult(it, delivery) }
+                } finally {
+                    delivery.flush()
+                }
             }
 
             override fun onScanFailed(errorCode: Int) {
@@ -643,7 +651,7 @@ class BleRadio(context: Context) {
         }
     }
 
-    private fun handleScanResult(result: ScanResult) {
+    private fun handleScanResult(result: ScanResult, delivery: ScanBatchDelivery? = null) {
         scanRetries = 0 // a result proves scanning is live; reset backoff
         val addr = "$ADAPTER/${result.device.address}"
         // PSM rides in the primary advert under the compact 16-bit UUID;
@@ -713,7 +721,11 @@ class BleRadio(context: Context) {
                 }
                 unidentifiedSightings.remove(addr)
             }
-            NativeCore.bleDeliverScan(bridgeHandle, addr, psm, result.rssi)
+            if (delivery == null) {
+                NativeCore.bleDeliverScan(bridgeHandle, addr, psm, result.rssi)
+            } else {
+                delivery.offer(addr, psm, result.rssi)
+            }
             // The peer's chosen name, when its scan response reached us. Pushed
             // separately from the PSM: it is a Myco-layer label with no bearing
             // on routing, so it never enters the fips bridge. Absent is normal
@@ -772,6 +784,11 @@ class BleRadio(context: Context) {
             BleHealth.emptyScanWindows = empty
             if (empty >= SILENT_WINDOWS_BEFORE_ALARM) BleHealth.scannerConfirmedSilent = true
             Log.w(TAG, "scan summary: 0 adverts in ${secs}s — scanner produced nothing (window $empty)")
+            if (empty >= DEAF_WINDOWS && !deafReported) {
+                deafReported = true
+                Log.w(TAG, "scanner deaf for $empty windows — asking for a lane rebuild")
+                onScannerDeaf?.invoke()
+            }
             return
         }
         // One advert of any kind proves the scanner is delivering, so both the
@@ -780,6 +797,7 @@ class BleRadio(context: Context) {
         // radio having recovered.
         BleHealth.emptyScanWindows = 0
         BleHealth.scannerConfirmedSilent = false
+        deafReported = false
         val tail = if (silent.isEmpty()) {
             ""
         } else {
@@ -841,7 +859,10 @@ class BleRadio(context: Context) {
     /** Tear everything down (called when the service stops). */
     fun shutdown() {
         stopped = true
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            onRunningChanged?.invoke()
+        }
         // The radio is being destroyed — on a mesh toggle a fresh one is built
         // in its place, and it must start with no verdict against it. This is
         // the one thing other than a real advert that clears the latch, and it
@@ -1105,6 +1126,22 @@ class BleRadio(context: Context) {
          *  first result is never accused. */
         private const val SILENT_WINDOWS_BEFORE_ALARM = 2
 
+        /** Consecutive empty windows before the radio asks to be rebuilt
+         *  ([onScannerDeaf]): two minutes of hearing nothing. A scanner left
+         *  registered with a Bluetooth process that has since restarted
+         *  reports success and delivers nothing, forever. */
+        const val DEAF_WINDOWS = 4
+
+        /** Called (on the scan-summary thread) once a radio's scanner has been
+         *  deaf for [DEAF_WINDOWS] windows. [BleService] rebuilds the lane. */
+        @Volatile
+        var onScannerDeaf: (() -> Unit)? = null
+
+        /** [onScannerDeaf] has fired for this deaf spell. Cleared only by a real
+         *  advert, so a place with nothing to hear asks once, not on a loop. */
+        @Volatile
+        private var deafReported = false
+
         /** Background scan: batched delivery window (controller-offloaded). */
         private const val BACKGROUND_BATCH_MS = 5000L
 
@@ -1145,6 +1182,11 @@ class BleRadio(context: Context) {
         /** Whether a radio is running now. */
         val running: Boolean
             get() = instance?.stopped == false
+
+        /** Process-wide beacon wake-up. May run on any thread; read [running]
+         *  when handling it rather than retaining a possibly stale transition. */
+        @Volatile
+        var onRunningChanged: (() -> Unit)? = null
 
         @Volatile
         private var nearbySecretField: ByteArray? = null

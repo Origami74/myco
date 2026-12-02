@@ -15,7 +15,15 @@ pub fn from_path(path: &str) -> &'static str {
         .and_then(|name| name.rsplit_once('.'))
         .map(|(_, ext)| ext)
         .unwrap_or("");
-    match ext.to_ascii_lowercase().as_str() {
+    // Every known extension fits in seven bytes. Bound the stack copy even for
+    // arbitrarily long unknown extensions; ASCII folding preserves UTF-8.
+    let mut lowercase = [0; 7];
+    let Some(lowercase) = lowercase.get_mut(..ext.len()) else {
+        return "application/octet-stream";
+    };
+    lowercase.copy_from_slice(ext.as_bytes());
+    lowercase.make_ascii_lowercase();
+    match std::str::from_utf8(lowercase).unwrap_or("") {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",

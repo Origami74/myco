@@ -295,6 +295,7 @@ pub struct AppRuntime {
     /// The device's neighborhoods, built with the napplet host (see
     /// [`AppRuntime::neighbors`]).
     neighbors: Option<Arc<crate::neighbor::Neighbors>>,
+    dormant_neighborhoods: std::sync::Mutex<crate::neighbor::store::ReadCache>,
     /// The link screen's open invitation and last status line.
     link_ui: Arc<std::sync::Mutex<crate::neighbor::view::NeighborhoodsView>>,
     /// The shown invitation left the phone (copied or shared): replacing or
@@ -331,6 +332,9 @@ pub struct AppRuntime {
     /// off Nostr, and the dial state the driver task keeps. `None` only on a
     /// startup error, where there is no data dir to persist choices to.
     public_nodes: Option<Arc<crate::public_nodes::PublicNodes>>,
+    /// Wakes the link presence loop when Myco comes on screen, so peers that
+    /// backed off while unreachable are checked again at once.
+    presence_wake: Arc<tokio::sync::Notify>,
 }
 
 impl AppRuntime {
@@ -509,6 +513,7 @@ impl AppRuntime {
                 }),
             }));
         let node_live = Arc::new(AtomicBool::new(false));
+        let presence_wake = Arc::new(tokio::sync::Notify::new());
         let public_nodes = Arc::new(crate::public_nodes::PublicNodes::new(
             data_dir,
             crate::public_nodes::PublicNodeSettings::load(Path::new(data_dir)),
@@ -569,6 +574,7 @@ impl AppRuntime {
             // Neighborhood links: check on each peer so "here now" is true.
             rt.spawn(crate::neighbor::service::keep_in_touch(
                 link_service.links.clone(),
+                presence_wake.clone(),
             ));
             // Nearby: ephemeral links with whoever is directly in reach.
             rt.spawn(crate::neighbor::nearby::keep_nearby(
@@ -707,6 +713,7 @@ impl AppRuntime {
             relay_hub,
             link_service: Some(link_service),
             neighbors: None,
+            dormant_neighborhoods: Default::default(),
             link_ui: Arc::default(),
             invite_left: false,
             pending_relay_url: settings.relay_url().unwrap_or_default(),
@@ -736,6 +743,7 @@ impl AppRuntime {
                 Path::new(data_dir),
             ))),
             public_nodes: Some(public_nodes),
+            presence_wake,
         })
     }
 
@@ -931,6 +939,7 @@ impl AppRuntime {
             relay_hub: Arc::new(std::sync::Mutex::new(None)),
             link_service: None,
             neighbors: None,
+            dormant_neighborhoods: Default::default(),
             link_ui: Arc::default(),
             invite_left: false,
             rev: 0,
@@ -958,6 +967,7 @@ impl AppRuntime {
             // Attempts still render live; they just do not survive a restart.
             attempt_store: None,
             public_nodes: None,
+            presence_wake: Arc::default(),
         }
     }
 
@@ -1212,6 +1222,9 @@ impl AppRuntime {
             NativeAppAction::SetAppForeground { foreground } => {
                 if let Some(public_nodes) = &self.public_nodes {
                     public_nodes.set_foreground(foreground);
+                }
+                if foreground {
+                    self.presence_wake.notify_one();
                 }
                 self.rev += 1;
             }
@@ -1471,22 +1484,32 @@ impl AppRuntime {
         }
     }
 
+    fn dormant_neighborhoods(&self) -> Arc<crate::neighbor::store::ReadView> {
+        self.dormant_neighborhoods
+            .lock()
+            .unwrap()
+            .read(&crate::neighbor::store::path(Path::new(&self.data_dir)))
+    }
+
     fn neighborhoods_view(&self) -> crate::neighbor::view::NeighborhoodsView {
         let Some(svc) = &self.link_service else {
             return Default::default();
         };
+        let live_records;
+        let dormant;
         let (records, nearby_on) = match &self.neighbors {
-            Some(n) => (n.records(), n.nearby_on()),
+            Some(n) => {
+                live_records = n.records();
+                (live_records.as_slice(), n.nearby_on())
+            }
             // Not built yet: read what is on disk rather than build it from a
             // state read.
             None => {
-                let s = crate::neighbor::store::load(&crate::neighbor::store::path(Path::new(
-                    &self.data_dir,
-                )));
-                (s.neighborhoods, !s.nearby_off)
+                dormant = self.dormant_neighborhoods();
+                (dormant.records.as_slice(), dormant.nearby_on)
             }
         };
-        let mut view = crate::neighbor::view::build(&records, &svc.links, nearby_on);
+        let mut view = crate::neighbor::view::build(records, &svc.links, nearby_on);
         if nearby_on {
             view.nearby.secret = self.nearby_secret();
         }
@@ -2834,12 +2857,7 @@ impl AppRuntime {
         };
         let on = match &self.neighbors {
             Some(n) => n.nearby_on(),
-            None => {
-                !crate::neighbor::store::load(&crate::neighbor::store::path(Path::new(
-                    &self.data_dir,
-                )))
-                .nearby_off
-            }
+            None => self.dormant_neighborhoods().nearby_on,
         };
         if !on {
             return String::new();
@@ -3155,13 +3173,7 @@ impl AppRuntime {
         let link_names: std::collections::HashMap<String, String> = self
             .link_service
             .as_ref()
-            .map(|svc| {
-                svc.links
-                    .all()
-                    .into_iter()
-                    .filter_map(|l| Some((l.device_npub()?, l.name.clone()?)))
-                    .collect()
-            })
+            .map(|svc| svc.links.peer_names())
             .unwrap_or_default();
 
         // Lane-origin overrides (npub → observed lane, e.g. "aware" vs the
@@ -4162,6 +4174,177 @@ mod tests {
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("myco-test-{}-{}", std::process::id(), tag))
+    }
+
+    #[test]
+    fn dormant_neighborhood_reads_share_one_disk_load() {
+        use crate::neighbor::store;
+        let dir = temp_dir("dormant-neighborhood-reads");
+        std::fs::create_dir_all(&dir).unwrap();
+        store::save(&store::path(&dir), &store::Store::default()).unwrap();
+        let rt = AppRuntime::new(dir.to_str().unwrap(), "test");
+        assert!(rt.link_service.is_some());
+        assert!(rt.neighbors.is_none());
+        let before = store::LOADS.with(|n| n.get());
+        for _ in 0..16 {
+            assert!(!rt.nearby_secret().is_empty());
+            let view = rt.neighborhoods_view();
+            assert!(!view.nearby.secret.is_empty());
+        }
+        assert_eq!(
+            store::LOADS.with(|n| n.get()) - before,
+            1,
+            "dormant state and beacon reads must share one disk load"
+        );
+        assert!(
+            rt.neighbors.is_none(),
+            "reads must not build the napplet host"
+        );
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dormant_neighborhood_reads_follow_replacements_deletion_and_recovery() {
+        use crate::neighbor::store;
+        let dir = temp_dir("dormant-neighborhood-freshness");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = store::path(&dir);
+        let id = crate::neighbor::NeighborhoodId::from_name("saved");
+        let mut saved = store::Store::default();
+        saved
+            .neighborhoods
+            .push(store::Record::new(id, "before", false));
+        store::save(&file, &saved).unwrap();
+        let rt = AppRuntime::new(dir.to_str().unwrap(), "test");
+        let first = rt.dormant_neighborhoods();
+        assert_eq!(first.records[0].name, "before");
+        assert!(Arc::ptr_eq(&first, &rt.dormant_neighborhoods()));
+
+        // Equal length AND mtime, but a replacement file: a timestamp/length
+        // cache alone would retain the old name. No timing sleeps.
+        let old = std::fs::File::open(&file).unwrap();
+        let meta = old.metadata().unwrap();
+        saved.neighborhoods[0].name = "after!".to_string();
+        store::save(&file, &saved).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(meta.modified().unwrap()))
+            .unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), meta.len());
+        assert_eq!(rt.dormant_neighborhoods().records[0].name, "after!");
+
+        saved.nearby_off = true;
+        store::save(&file, &saved).unwrap();
+        assert!(rt.nearby_secret().is_empty());
+        assert!(rt.neighborhoods_view().nearby.secret.is_empty());
+        std::fs::remove_file(&file).unwrap();
+        assert!(rt.dormant_neighborhoods().records.is_empty());
+        assert!(!rt.nearby_secret().is_empty());
+        let missing = rt.dormant_neighborhoods();
+        assert!(Arc::ptr_eq(&missing, &rt.dormant_neighborhoods()));
+
+        std::fs::write(&file, b"broken json").unwrap();
+        assert!(rt.dormant_neighborhoods().records.is_empty());
+        assert_eq!(
+            std::fs::read(file.with_extension("json.bad")).unwrap(),
+            b"broken json"
+        );
+        store::save(&file, &saved).unwrap();
+        assert_eq!(rt.dormant_neighborhoods().records[0].name, "after!");
+        assert!(rt.nearby_secret().is_empty());
+        assert!(rt.neighbors.is_none());
+        drop(rt);
+        drop(old);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dormant_neighborhood_snapshot_never_seeds_writable_host() {
+        use crate::neighbor::store;
+        let dir = temp_dir("dormant-neighborhood-activation");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = store::path(&dir);
+        store::save(&file, &store::Store::default()).unwrap();
+        let mut rt = AppRuntime::new(dir.to_str().unwrap(), "test");
+        assert!(!rt.nearby_secret().is_empty());
+
+        // Change the durable store after the snapshot, without another shell
+        // read before activation. The writable host must reopen the latest
+        // records AND tokens, never write a stale read snapshot over them.
+        let id = crate::neighbor::NeighborhoodId::from_name("latest");
+        let mut latest = store::Store {
+            nearby_off: true,
+            ..Default::default()
+        };
+        latest
+            .neighborhoods
+            .push(store::Record::new(id, "latest", false));
+        let tokens = latest
+            .tokens
+            .entry("author:napplet".to_string())
+            .or_default();
+        tokens
+            .neighborhoods
+            .insert("retained-token".to_string(), id);
+        store::save(&file, &latest).unwrap();
+        let neighbors = rt.neighbors().expect("writable host");
+        assert!(!neighbors.nearby_on());
+        assert!(neighbors.records().iter().any(|r| r.id == id));
+        assert!(rt.nearby_secret().is_empty());
+        neighbors.set_nearby(true);
+        assert!(
+            !rt.nearby_secret().is_empty(),
+            "live state supersedes the snapshot"
+        );
+        let before = store::LOADS.with(|n| n.get());
+        for _ in 0..16 {
+            rt.neighborhoods_view();
+            rt.nearby_secret();
+        }
+        assert_eq!(
+            store::LOADS.with(|n| n.get()),
+            before,
+            "live reads bypass disk entirely"
+        );
+        let after = store::load(&file);
+        assert_eq!(after.tokens, latest.tokens);
+        assert!(after.get(id).is_some());
+        assert!(!after.nearby_off);
+        drop(neighbors);
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dormant_neighborhood_reads_retry_an_unquarantinable_store() {
+        use crate::neighbor::store;
+        let dir = temp_dir("dormant-neighborhood-retry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = store::path(&dir);
+        std::fs::write(&file, b"broken json").unwrap();
+        // A nonempty directory blocks quarantine even when running as root.
+        // The unchanged bad file must be retried, not memoized as empty.
+        let bad = file.with_extension("json.bad");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join("keep"), b"preserve").unwrap();
+        let rt = AppRuntime::new(dir.to_str().unwrap(), "test");
+        let before = store::LOADS.with(|n| n.get());
+        assert!(rt.dormant_neighborhoods().records.is_empty());
+        assert!(rt.dormant_neighborhoods().records.is_empty());
+        assert_eq!(store::LOADS.with(|n| n.get()) - before, 2);
+        assert_eq!(std::fs::read(&file).unwrap(), b"broken json");
+        let repaired = store::Store {
+            nearby_off: true,
+            ..Default::default()
+        };
+        store::save(&file, &repaired).unwrap();
+        assert!(rt.nearby_secret().is_empty());
+        assert_eq!(std::fs::read(bad.join("keep")).unwrap(), b"preserve");
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The lane label Kotlin pushes and the instance the dial is routed to meet

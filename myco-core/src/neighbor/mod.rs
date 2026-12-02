@@ -27,6 +27,7 @@
 pub mod data;
 pub mod extensions;
 pub mod files;
+pub(crate) mod frames;
 pub mod host;
 pub mod id;
 pub mod link;

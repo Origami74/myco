@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr::{Event, Filter, Keys, Kind, PublicKey};
@@ -410,7 +409,7 @@ pub struct Content {
     /// "Mesh-only": when true, nothing is fetched over the internet — apps and
     /// their files come only from this device and its neighborhoods. Lets you
     /// verify the mesh path even when this device has internet (e.g. a hotspot).
-    offline_only: AtomicBool,
+    offline_only: tokio::sync::watch::Sender<bool>,
     /// When the internet last looked down from here, as a moment until which
     /// napplet-driven internet lanes are skipped. See [`Content::internet_looks_down`].
     internet_down_until: Mutex<Option<std::time::Instant>>,
@@ -468,6 +467,8 @@ pub struct Content {
     /// and the store behind them may be a custom Blossom server. Content
     /// addressed, so an entry is never stale; one per installed icon.
     icon_memo: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    /// Bounded parsed manifests only; slot selection and blob readiness stay live.
+    gateway_manifests: gateway::ManifestCache,
     /// Keeps profiles, relay lists and manifests seen from outside in the
     /// embedded store. `None` with a custom relay: browsing is not written to
     /// someone else's relay, where "Clear local database" could not clear it.
@@ -761,7 +762,7 @@ impl Content {
             cache_blobs,
             blob_cache,
             source: Mutex::new(None),
-            offline_only: AtomicBool::new(false),
+            offline_only: tokio::sync::watch::channel(false).0,
             internet_down_until: Mutex::new(None),
             library: Mutex::new(library),
             library_path,
@@ -781,6 +782,7 @@ impl Content {
             active_path,
             napplet_status: Mutex::new(HashMap::new()),
             icon_memo: Mutex::new(HashMap::new()),
+            gateway_manifests: gateway::ManifestCache::default(),
             keep_seen,
             remembering: Arc::new(tokio::sync::Semaphore::new(REMEMBER_IN_FLIGHT)),
         })
@@ -793,11 +795,23 @@ impl Content {
 
     /// Toggle "mesh-only": when on, the IP online fallback is never used.
     pub fn set_offline_only(&self, v: bool) {
-        self.offline_only.store(v, Ordering::Relaxed);
+        self.offline_only.send_if_modified(|current| {
+            if *current == v {
+                return false;
+            }
+            *current = v;
+            true
+        });
     }
 
     pub fn is_offline_only(&self) -> bool {
-        self.offline_only.load(Ordering::Relaxed)
+        *self.offline_only.borrow()
+    }
+
+    /// Subscribe before checking the initial value so a concurrent toggle
+    /// cannot fall between the check and registering for changes.
+    pub(crate) fn offline_only_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.offline_only.subscribe()
     }
 
     /// Whether a napplet's internet lane should be skipped right now: the
@@ -877,13 +891,20 @@ impl Content {
     /// keep-seen tap beside it: at most [`REMEMBER_PER_BATCH`] events per call
     /// and [`REMEMBER_IN_FLIGHT`] writes at once — a call beyond that is
     /// dropped, not queued, since a cache that misses an answer only costs a
-    /// refetch. Returns the write task, for tests to wait on.
+    /// refetch. The independent keep-seen tap runs before cache admission;
+    /// only an admitted cache write filters and clones its owned batch.
+    /// Returns the write task, for tests to wait on.
     pub fn remember<'a>(
         &self,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let events: Vec<&Event> = events.into_iter().collect();
         self.keep_seen(events.iter().copied());
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let Ok(permit) = self.remembering.clone().try_acquire_owned() else {
+            tracing::debug!("event cache: busy; not caching this answer");
+            return None;
+        };
         let keeps_kinds = self.keep_seen.is_some();
         let passing: Vec<Event> = events
             .into_iter()
@@ -895,14 +916,6 @@ impl Content {
         if passing.is_empty() {
             return None;
         }
-        let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let Ok(permit) = self.remembering.clone().try_acquire_owned() else {
-            tracing::debug!(
-                dropped = passing.len(),
-                "event cache: busy; not caching this answer"
-            );
-            return None;
-        };
         let cache = self.event_cache.clone();
         Some(runtime.spawn(async move {
             let _permit = permit;
@@ -1057,12 +1070,13 @@ impl Content {
         path: &str,
         range: Option<&str>,
     ) -> GatewayResponse {
-        gateway::serve(
+        gateway::serve_cached(
             &self.active_backend(),
             self.blobs.as_ref(),
             host,
             path,
             range,
+            &self.gateway_manifests,
         )
         .await
     }
@@ -1770,19 +1784,30 @@ impl Content {
     /// roughly once per attempt-duration, so a neighbor who comes into reach, or
     /// the internet coming back, finishes the download.
     pub fn retriable_library_addrs(&self) -> Vec<SiteAddr> {
-        // Snapshot the library first (releasing its lock) before taking `sites`, so
-        // the two mutexes are never held nested.
-        let lib = self.library_snapshot();
-        let sites = self.sites.lock().unwrap();
-        lib.iter()
-            .filter_map(library_addr)
-            .filter(|addr| {
-                !matches!(
-                    sites.get(&addr.host_label()).map(|s| s.state.as_str()),
-                    Some("ready") | Some("syncing")
-                )
+        // Copy only address inputs while holding `library`; decode npubs after
+        // releasing it, before acquiring `sites`. Never nest the mutexes.
+        let inputs: Vec<_> = {
+            let lib = self.library.lock().unwrap();
+            lib.iter()
+                .filter(|item| item.kind == LibraryKind::Nsite)
+                .map(|item| (item.author_npub.clone(), item.d_tag.clone()))
+                .collect()
+        };
+        let mut addrs: Vec<_> = inputs
+            .into_iter()
+            .filter_map(|(npub, d_tag)| {
+                let author = PublicKey::from_bech32(&npub).ok()?;
+                Some(SiteAddr { author, d_tag })
             })
-            .collect()
+            .collect();
+        let sites = self.sites.lock().unwrap();
+        addrs.retain(|addr| {
+            !matches!(
+                sites.get(&addr.host_label()).map(|s| s.state.as_str()),
+                Some("ready") | Some("syncing")
+            )
+        });
+        addrs
     }
 
     // --- device identity ---
@@ -2985,6 +3010,9 @@ impl crate::napplet::ManifestStore for Content {
         }
     }
 }
+
+#[cfg(test)]
+mod retry_tests;
 
 #[cfg(test)]
 mod tests {

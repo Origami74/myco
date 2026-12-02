@@ -40,6 +40,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+mod expiry;
+mod sweep;
+use expiry::ExpiryCache;
+
 use serde_json::Value;
 
 use myco_napplet_runtime::manifest::{Archetype, NappletManifest};
@@ -443,10 +447,10 @@ struct AwaitingInstall {
 /// The host's NAP-INTENT state.
 #[derive(Default)]
 pub(crate) struct IntentDesk {
-    pending: Mutex<HashMap<String, PendingIntent>>,
-    choosers: Mutex<HashMap<String, PendingChoice>>,
-    awaiting: Mutex<Vec<AwaitingInstall>>,
-    last_invoke: Mutex<HashMap<String, Instant>>,
+    pending: Mutex<ExpiryCache<HashMap<String, PendingIntent>>>,
+    choosers: Mutex<ExpiryCache<HashMap<String, PendingChoice>>>,
+    awaiting: Mutex<ExpiryCache<Vec<AwaitingInstall>>>,
+    last_invoke: Mutex<ExpiryCache<HashMap<String, Instant>>>,
     /// Availability per archetype as last pushed, for `intent.changed`.
     /// `None` until the first baseline.
     availability: Mutex<Option<BTreeMap<String, Value>>>,
@@ -708,7 +712,7 @@ impl NappletHost {
                     .iter()
                     .any(|h| h.address.as_deref() == Some(a.hint.address.as_str()))
             });
-            *awaiting = waiting;
+            **awaiting = waiting;
             ready
         };
         for a in ready {
@@ -790,7 +794,7 @@ impl NappletHost {
         let closed: Vec<AwaitingInstall> = {
             let mut awaiting = self.intents.awaiting.lock().unwrap();
             let (closed, open) = awaiting.drain(..).partition(|a| a.hint.address == address);
-            *awaiting = open;
+            **awaiting = open;
             closed
         };
         if closed.is_empty() {
@@ -1209,63 +1213,6 @@ impl NappletHost {
             .collect()
     }
 
-    /// Drop what has waited too long: a payload past [`PENDING_INTENT_TTL`]
-    /// (its caller, if never answered, hears [`INVOKE_FAILED`]), a chooser
-    /// past [`CHOOSER_TTL`], and a request awaiting an install past
-    /// [`AWAITING_INSTALL_TTL`].
-    pub(crate) fn sweep_intents(&self, now: Instant) {
-        let expired: Vec<PendingIntent> = {
-            let mut pending = self.intents.pending.lock().unwrap();
-            let tokens: Vec<String> = pending
-                .iter()
-                .filter(|(_, p)| now.saturating_duration_since(p.created) > p.ttl)
-                .map(|(t, _)| t.clone())
-                .collect();
-            tokens.iter().filter_map(|t| pending.remove(t)).collect()
-        };
-        for mut p in expired {
-            if !p.delivered {
-                tracing::info!(topic = %p.convention, bound = ?p.bound, "intent payload expired");
-            }
-            if let Some(request) = p.request.take() {
-                self.send_to(&p.caller, reply(&request, request.failed(INVOKE_FAILED)));
-            }
-        }
-        self.intents
-            .choosers
-            .lock()
-            .unwrap()
-            .retain(|_, c| now.saturating_duration_since(c.created) <= CHOOSER_TTL);
-        self.intents.awaiting.lock().unwrap().retain(|a| {
-            let keep = now.saturating_duration_since(a.created) <= AWAITING_INSTALL_TTL;
-            if !keep {
-                tracing::info!(hint = %a.hint.address, "intent awaiting install expired");
-            }
-            keep
-        });
-        self.intents
-            .last_invoke
-            .lock()
-            .unwrap()
-            .retain(|_, t| now.saturating_duration_since(*t) < INVOKE_COOLDOWN);
-    }
-
-    /// A window closed: what was bound to it, and the questions it asked, go
-    /// with it.
-    pub(crate) fn drop_intents_of(&self, session_id: &str) {
-        self.intents
-            .pending
-            .lock()
-            .unwrap()
-            .retain(|_, p| p.bound.as_deref() != Some(session_id));
-        self.intents
-            .choosers
-            .lock()
-            .unwrap()
-            .retain(|_, c| c.caller != session_id);
-        self.intents.last_invoke.lock().unwrap().remove(session_id);
-    }
-
     /// How many payloads are waiting — for tests.
     #[cfg(test)]
     pub(crate) fn pending_intent_count(&self) -> usize {
@@ -1369,28 +1316,53 @@ pub fn archetype_views(
     library: &[LibraryItem],
     defaults: &BTreeMap<String, String>,
 ) -> Vec<IntentArchetypeView> {
-    let catalog = catalog_from(library, defaults);
-    nap_intent::archetypes(&catalog)
+    // Settings only needs role membership and display fields, not the catalog's
+    // addresses, conventions, actions or parameter contracts.
+    let mut grouped: BTreeMap<&str, Vec<IntentCandidateView>> = BTreeMap::new();
+    for item in library.iter().filter(|i| i.kind == LibraryKind::Napplet) {
+        let Some(roles) = item.archetypes.as_ref().filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        let key = handler_key(&item.author_npub, item.d_tag.as_deref());
+        let title = if item.title.is_empty() {
+            item.d_tag.as_deref().unwrap_or_default()
+        } else {
+            &item.title
+        };
+        let pointer = if item.pointer.is_empty() {
+            &key
+        } else {
+            &item.pointer
+        };
+        // Multiple contracts for one role still yield one candidate per entry;
+        // distinct Library entries, even with the same key, remain distinct.
+        let slugs: std::collections::BTreeSet<_> = roles.iter().map(|a| a.slug.as_str()).collect();
+        for slug in slugs {
+            grouped.entry(slug).or_default().push(IntentCandidateView {
+                key: key.clone(),
+                title: title.to_string(),
+                pointer: pointer.clone(),
+            });
+        }
+    }
+    grouped
+        .entry(NSITE_ARCHETYPE)
+        .or_default()
+        .push(IntentCandidateView {
+            key: MYCO_HANDLER_KEY.to_string(),
+            title: "Myco".to_string(),
+            pointer: String::new(),
+        });
+    grouped
         .into_iter()
-        .map(|archetype| (nap_intent::candidates(&catalog, &archetype), archetype))
-        .map(|(candidates, archetype)| {
-            let default_key = candidates
-                .iter()
-                .find(|c| c.is_default)
-                .map(|c| c.key.clone())
-                .unwrap_or_default();
-            IntentArchetypeView {
-                archetype,
-                default_key,
-                candidates: candidates
-                    .into_iter()
-                    .map(|c| IntentCandidateView {
-                        title: c.title.clone().unwrap_or_else(|| c.d_tag.clone()),
-                        key: c.key,
-                        pointer: c.pointer,
-                    })
-                    .collect(),
-            }
+        .map(|(archetype, candidates)| IntentArchetypeView {
+            default_key: defaults
+                .get(archetype)
+                .filter(|key| candidates.iter().any(|c| &c.key == *key))
+                .cloned()
+                .unwrap_or_default(),
+            archetype: archetype.to_string(),
+            candidates,
         })
         .collect()
 }

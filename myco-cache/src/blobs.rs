@@ -98,12 +98,9 @@ impl BlobCache {
     pub async fn clear(&self) -> anyhow::Result<()> {
         self.index.lock().unwrap().clear();
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
-            for (hash, _, _) in store.list() {
-                store.remove(&hash);
-            }
-        })
-        .await?;
+        // A wipe needs neither the startup inventory nor per-blob metadata.
+        // Keep the directory walk and deletion entirely off the async worker.
+        tokio::task::spawn_blocking(move || store.wipe_sync()).await??;
         self.save_snapshot().await;
         Ok(())
     }
@@ -208,6 +205,31 @@ impl BlobStore for BlobCache {
         Ok(bytes)
     }
 
+    /// A bounded hit has the same LRU and stale-index behavior as a full read.
+    async fn get_range(
+        &self,
+        sha256_hex: &str,
+        offset: u64,
+        length: u64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        if !self.contains(sha256_hex) {
+            return Ok(None);
+        }
+        let Some(key) = parse_key(sha256_hex) else {
+            return Ok(None);
+        };
+        let bytes = self.store.get_range(sha256_hex, offset, length).await?;
+        // An unsatisfiable interval does not mean the blob itself disappeared.
+        let missing = bytes.is_none() && !self.store.has(sha256_hex).await;
+        let mut index = self.index.lock().unwrap();
+        if bytes.is_some() {
+            index.touch(&key);
+        } else if missing {
+            index.remove(&key);
+        }
+        Ok(bytes)
+    }
+
     async fn size(&self, sha256_hex: &str) -> anyhow::Result<Option<u64>> {
         if !self.contains(sha256_hex) {
             return Ok(None);
@@ -244,7 +266,9 @@ impl BlobStore for BlobCache {
 /// A 64-hex sha256 as index key; `None` for anything else.
 fn parse_key(sha256_hex: &str) -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
-    hex::decode_to_slice(sha256_hex.to_ascii_lowercase(), &mut key).ok()?;
+    // The decoder accepts either hex case; normalizing first would allocate
+    // on every index lookup, including misses and invalid input.
+    hex::decode_to_slice(sha256_hex, &mut key).ok()?;
     Some(key)
 }
 
@@ -281,6 +305,31 @@ mod tests {
         let big = cache.put(&[2u8; 2_000]).await.unwrap();
         assert!(!cache.has(&big).await);
         assert!(cache.has(&small).await, "a big blob pushed out the rest");
+    }
+
+    #[tokio::test]
+    async fn clear_removes_orphaned_variants_and_temporary_files() {
+        let cache = BlobCache::scratch(8_000);
+        let blobs = cache.dir.join("blobs");
+        let variants = cache.store.zstd_dir();
+        std::fs::create_dir_all(&variants).unwrap();
+        // A cancelled write or an earlier deletion can leave these behind;
+        // clearing the cache must not need a live blob inventory to find them.
+        std::fs::write(blobs.join(".tmp-interrupted"), b"partial").unwrap();
+        std::fs::write(variants.join("0".repeat(64)), b"orphan").unwrap();
+
+        cache.clear().await.unwrap();
+
+        assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 0);
+        assert_eq!(cache.stats().count, 0);
+        assert_eq!(cache.stats().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn clear_propagates_directory_open_failure() {
+        let cache = BlobCache::scratch(8_000);
+        std::fs::remove_dir(cache.dir.join("blobs")).unwrap();
+        assert!(cache.clear().await.is_err());
     }
 
     #[tokio::test]

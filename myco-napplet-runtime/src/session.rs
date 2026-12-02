@@ -198,20 +198,29 @@ pub const SEEN_PER_SUBSCRIPTION: usize = 4096;
 struct Generation {
     ids: HashSet<[u8; 32]>,
     closed: bool,
+    /// Weak so a backlog handle cannot keep the session's work alive.
+    work: std::sync::Weak<ScopeOwner>,
     /// Woken when it ends (see [`SubscriptionHandle::closed`]).
     waker: Option<std::task::Waker>,
 }
 
-impl Generation {
-    fn end(&mut self) {
-        self.closed = true;
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
+type GenerationRef = Arc<Mutex<Generation>>;
+
+/// Mark the generation closed before stopping work. Callbacks and wakeups
+/// run outside the subscription locks: they may re-enter the session.
+fn end_generation(generation: &GenerationRef) {
+    let (work, waker) = {
+        let mut generation = generation.lock().unwrap();
+        generation.closed = true;
+        (generation.work.upgrade(), generation.waker.take())
+    };
+    if let Some(work) = work {
+        work.cancel();
+    }
+    if let Some(waker) = waker {
+        waker.wake();
     }
 }
-
-type GenerationRef = Arc<Mutex<Generation>>;
 
 /// Per live subscription, its current generation. Shared by every clone of
 /// the session, so the backlog task and the live path see one set.
@@ -264,7 +273,7 @@ impl SubscriptionHandle {
     /// End this generation: nothing more is delivered for it, by the backlog
     /// or the live path. Its registration is dropped at the next subscribe.
     pub fn close(&self) {
-        self.generation.lock().unwrap().end();
+        end_generation(&self.generation);
     }
 
     /// Resolves once the subscription is over: closed, replaced, or failed.
@@ -291,15 +300,17 @@ impl SubscriptionHandle {
 pub struct Session {
     /// Controller subscription policy; native snapshots remain in the shell.
     pub(crate) gamepad: crate::nap::gamepad::GamepadSubscription,
-    identity: NappletIdentity,
+    // Metadata is shared by call snapshots; grants are replaced and topics
+    // are copy-on-write so changes never alter an earlier snapshot.
+    identity: Arc<NappletIdentity>,
     /// Domains the user granted at install review. Kept separate from what is
     /// offered so a grant survives a build that has not implemented it yet.
-    granted: BTreeSet<String>,
+    granted: Arc<BTreeSet<String>>,
     /// Domains this runtime implements. Held per session rather than read from
     /// a global so the refusal paths can be exercised for domains that are not
     /// wired up yet — and so a harness can stand up a runtime offering a
     /// deliberately narrow set.
-    implemented: BTreeSet<String>,
+    implemented: Arc<BTreeSet<String>>,
     established: bool,
     /// Live subscriptions: `(domain, subId)` to the filters it asked for.
     ///
@@ -331,7 +342,7 @@ pub struct Session {
     /// NAP-INC topics the napplet listens on (`inc.subscribe`). Exact strings:
     /// NAP-INC routes by equality and never parses a topic. What NAP-INTENT
     /// waits for before it hands a napplet the payload it was opened with.
-    inc_topics: BTreeSet<String>,
+    inc_topics: Arc<BTreeSet<String>>,
     /// What has been delivered to this napplet, so a signed publish or a
     /// `resource.keep` is honoured only for what it was shown. Shared by every
     /// clone — the snapshots a read runs against record into the same one —
@@ -368,15 +379,15 @@ impl Session {
     ) -> Self {
         Self {
             gamepad: Default::default(),
-            identity,
-            granted: granted.into_iter().map(Into::into).collect(),
-            implemented: implemented.into_iter().map(Into::into).collect(),
+            identity: Arc::new(identity),
+            granted: Arc::new(granted.into_iter().map(Into::into).collect()),
+            implemented: Arc::new(implemented.into_iter().map(Into::into).collect()),
             established: false,
             subscriptions: Arc::new(BTreeMap::new()),
             appearance: Appearance::default(),
             work: Arc::new(ScopeOwner::new()),
             sub_work: Arc::new(BTreeMap::new()),
-            inc_topics: BTreeSet::new(),
+            inc_topics: Arc::default(),
             delivered: Ledger::default(),
             seen: Arc::new(Mutex::new(HashMap::new())),
             streamer: None,
@@ -449,12 +460,12 @@ impl Session {
     /// if it is. Live deliveries and the backlog share this, so a subscription
     /// is handed each event once. `false` for one that is not live.
     pub fn first_sight(&self, domain: &str, sub_id: &str, id: &nostr::EventId) -> bool {
-        let generation = self
-            .seen
-            .lock()
-            .unwrap()
-            .get(&(domain.to_string(), sub_id.to_string()))
-            .cloned();
+        self.first_sight_for(&(domain.to_string(), sub_id.to_string()), id)
+    }
+
+    /// Check a borrowed registration key without allocating a lookup key.
+    pub(crate) fn first_sight_for(&self, key: &(String, String), id: &nostr::EventId) -> bool {
+        let generation = self.seen.lock().unwrap().get(key).cloned();
         match generation {
             Some(generation) => sight(&mut generation.lock().unwrap(), id),
             None => false,
@@ -592,7 +603,7 @@ impl Session {
     /// app's sheet. Takes effect on the next call and the next delivery,
     /// because both check the grant then rather than at handshake.
     pub fn set_granted(&mut self, granted: impl IntoIterator<Item = impl Into<String>>) {
-        self.granted = granted.into_iter().map(Into::into).collect();
+        self.granted = Arc::new(granted.into_iter().map(Into::into).collect());
         if !self.is_granted("gamepad") {
             self.gamepad.active = false;
         }
@@ -654,12 +665,17 @@ impl Session {
             ));
         }
         // A new owner: replacing a subscription stops the old one's pull.
-        Arc::make_mut(&mut self.sub_work).insert(key.clone(), Arc::new(ScopeOwner::new()));
+        let work = Arc::new(ScopeOwner::new());
+        Arc::make_mut(&mut self.sub_work).insert(key.clone(), work.clone());
         // And a fresh generation: a replaced subscription starts over, and
         // the old one's backlog task can no longer deliver.
-        let fresh: GenerationRef = Arc::default();
-        if let Some(old) = self.seen.lock().unwrap().insert(key.clone(), fresh) {
-            old.lock().unwrap().end();
+        let fresh = Arc::new(Mutex::new(Generation {
+            work: Arc::downgrade(&work),
+            ..Default::default()
+        }));
+        let old = self.seen.lock().unwrap().insert(key.clone(), fresh);
+        if let Some(old) = old {
+            end_generation(&old);
         }
         Arc::make_mut(&mut self.subscriptions).insert(key, filters);
         Ok(())
@@ -680,16 +696,18 @@ impl Session {
         if self.sub_work.contains_key(&key) {
             Arc::make_mut(&mut self.sub_work).remove(&key);
         }
-        if let Some(old) = self.seen.lock().unwrap().remove(&key) {
-            old.lock().unwrap().end();
+        let old = self.seen.lock().unwrap().remove(&key);
+        if let Some(old) = old {
+            end_generation(&old);
         }
     }
 
     /// End every subscription: the window is gone. Live deliveries stop and
     /// whatever they hold (peers followed for a neighborhood) is let go.
     pub fn end_subscriptions(&self) {
-        for (_, generation) in self.seen.lock().unwrap().drain() {
-            generation.lock().unwrap().end();
+        let ended: Vec<_> = self.seen.lock().unwrap().drain().map(|(_, g)| g).collect();
+        for generation in ended {
+            end_generation(&generation);
         }
     }
 
@@ -708,13 +726,13 @@ impl Session {
                 "too many topics ({MAX_INC_TOPICS}); unsubscribe from one first"
             ));
         }
-        self.inc_topics.insert(topic);
+        Arc::make_mut(&mut self.inc_topics).insert(topic);
         Ok(())
     }
 
     /// Stop listening on a NAP-INC topic. An unknown topic is ignored.
     pub fn unsubscribe_topic(&mut self, topic: &str) {
-        self.inc_topics.remove(topic);
+        Arc::make_mut(&mut self.inc_topics).remove(topic);
     }
 
     /// Whether this napplet is listening on `topic` **and may be delivered
@@ -742,19 +760,30 @@ impl Session {
     /// The `subId`s in `domain` whose filters match `event`, subject to the
     /// same grant check as [`Session::matching_subscriptions`] — for `domain`.
     pub fn matching_subscriptions_in(&self, domain: &str, event: &Event) -> Vec<String> {
-        if !self.may_service(domain) {
-            return Vec::new();
-        }
+        self.matching_subscription_keys_in(domain, event)
+            .map(|(_, sub_id)| sub_id.clone())
+            .collect()
+    }
+
+    /// Borrow matching registration keys so duplicate live deliveries need no
+    /// owned ids or temporary lookup keys. Keep grant gating shared with the
+    /// public, owned-id API.
+    pub(crate) fn matching_subscription_keys_in<'a>(
+        &'a self,
+        domain: &'a str,
+        event: &'a Event,
+    ) -> impl Iterator<Item = &'a (String, String)> {
+        let allowed = self.may_service(domain);
         self.subscriptions
             .iter()
-            .filter(|((d, _), _)| d == domain)
-            .filter(|(_, filters)| {
+            .take_while(move |_| allowed)
+            .filter(move |((d, _), _)| d == domain)
+            .filter(move |(_, filters)| {
                 filters
                     .iter()
                     .any(|f| f.match_event(event, nostr::filter::MatchEventOptions::new()))
             })
-            .map(|((_, sub_id), _)| sub_id.clone())
-            .collect()
+            .map(|(key, _)| key)
     }
 
     /// Record the napplet's readiness signal.
@@ -782,6 +811,120 @@ mod tests {
             NappletIdentity::new("chat", "aggregate-hex"),
             granted.to_vec(),
         )
+    }
+
+    #[test]
+    fn closing_a_failed_generation_cancels_work_with_a_retained_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut s = session(&["relay"]);
+        s.subscribe("feed", vec![]).unwrap();
+        let snapshot = s.clone();
+        let scope = s.sub_work("relay", "feed");
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let count = stopped.clone();
+        scope.on_cancel(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let failed = s.subscription_handle("relay", "feed");
+
+        failed.close();
+
+        assert!(scope.is_cancelled(), "failed generation retained its work");
+        assert!(snapshot.sub_work("relay", "feed").is_cancelled());
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        failed.close();
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        assert!(!s.work().is_cancelled(), "failure cancelled the session");
+    }
+
+    #[test]
+    fn ending_generations_cancels_only_their_own_work_across_snapshots() {
+        let mut s = session(&["relay", "outbox"]);
+        s.subscribe("feed", vec![]).unwrap();
+        s.subscribe_in("outbox", "feed", vec![]).unwrap();
+        s.subscribe("other", vec![]).unwrap();
+        let snapshot = s.clone();
+        let old = s.sub_work("relay", "feed");
+        let stale = s.subscription_handle("relay", "feed");
+        let outbox = s.sub_work("outbox", "feed");
+        let other = s.sub_work("relay", "other");
+
+        s.subscribe("feed", vec![]).unwrap();
+        assert!(
+            old.is_cancelled(),
+            "replacement retained the old generation"
+        );
+        let replacement_snapshot = s.clone();
+        let replacement = s.sub_work("relay", "feed");
+        stale.close();
+        assert!(
+            !replacement.is_cancelled(),
+            "old failure stopped its replacement"
+        );
+        assert!(
+            !outbox.is_cancelled(),
+            "same id in another domain was stopped"
+        );
+        assert!(!other.is_cancelled());
+
+        s.unsubscribe("feed");
+        assert!(
+            replacement.is_cancelled(),
+            "unsubscribe retained snapshot work"
+        );
+        assert!(replacement_snapshot
+            .sub_work("relay", "feed")
+            .is_cancelled());
+        assert!(!outbox.is_cancelled());
+        assert!(!other.is_cancelled());
+        s.end_subscriptions();
+        assert!(outbox.is_cancelled() && other.is_cancelled());
+        assert!(snapshot.sub_work("outbox", "feed").is_cancelled());
+        assert!(!s.work().is_cancelled());
+    }
+
+    #[test]
+    fn a_backlog_handle_does_not_keep_work_alive_after_session_drop() {
+        let mut s = session(&["relay"]);
+        s.subscribe("feed", vec![]).unwrap();
+        let work = s.sub_work("relay", "feed");
+        let handle = s.subscription_handle("relay", "feed");
+        drop(s);
+        assert!(work.is_cancelled());
+        handle.close();
+    }
+
+    #[test]
+    fn generation_cancellation_callbacks_run_outside_subscription_locks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for operation in ["failure", "replace", "unsubscribe", "end-all"] {
+            let mut s = session(&["relay"]);
+            s.subscribe("feed", vec![]).unwrap();
+            let snapshot = s.clone();
+            let handle = s.subscription_handle("relay", "feed");
+            let generation = handle.generation.clone();
+            let seen = s.seen.clone();
+            let unlocked = Arc::new(AtomicBool::new(false));
+            let flag = unlocked.clone();
+            s.sub_work("relay", "feed").on_cancel(move || {
+                flag.store(
+                    generation.try_lock().is_ok() && seen.try_lock().is_ok(),
+                    Ordering::SeqCst,
+                );
+            });
+            match operation {
+                "failure" => handle.close(),
+                "replace" => s.subscribe("feed", vec![]).unwrap(),
+                "unsubscribe" => s.unsubscribe("feed"),
+                _ => s.end_subscriptions(),
+            }
+            assert!(
+                unlocked.load(Ordering::SeqCst),
+                "{operation} cancelled under subscription locks"
+            );
+            drop(snapshot);
+        }
     }
 
     #[test]

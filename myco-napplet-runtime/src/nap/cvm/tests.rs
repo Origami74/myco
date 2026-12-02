@@ -41,6 +41,35 @@ struct Net {
     /// No relay takes a message with this method (to the auto-initializing
     /// server): published nowhere.
     refuse_method: Mutex<Option<String>>,
+    discovery_gate: Mutex<Option<Arc<StartupGate>>>,
+    listen_gate: Mutex<Option<Arc<StartupGate>>>,
+}
+
+struct StartupGate {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl StartupGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    async fn pause(&self) {
+        self.entered.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+    }
+
+    async fn wait(&self) {
+        tokio::time::timeout(Duration::from_secs(1), self.entered.acquire())
+            .await
+            .expect("startup did not reach the gate")
+            .unwrap()
+            .forget();
+    }
 }
 
 impl Net {
@@ -145,6 +174,10 @@ impl CvmRelays for Net {
         vec![RELAY.to_string()]
     }
     async fn discovery_relays(&self) -> Vec<String> {
+        let gate = self.discovery_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
         let mut out = self.default_relays();
         out.extend(self.user_relays.lock().unwrap().iter().cloned());
         out
@@ -212,7 +245,14 @@ impl CvmRelays for Net {
             .lock()
             .unwrap()
             .push((filters, deliver, alive.clone()));
-        CvmListen::new(alive)
+        // Only this seam's owned handle is cancellation-safe; this does not
+        // assert anything about resources allocated by PoolCvmRelays.
+        let listen = CvmListen::new(alive);
+        let gate = self.listen_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
+        listen
     }
 }
 
@@ -293,6 +333,142 @@ fn tools_call(id: Value) -> Value {
 }
 
 #[tokio::test]
+async fn closing_a_window_cancels_discovery_before_startup_is_released() {
+    let net = Net::new();
+    let gate = StartupGate::new();
+    *net.discovery_gate.lock().unwrap() = Some(gate.clone());
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let pending = spawn_call(
+        &ctx,
+        &s,
+        req("starting", &Keys::generate(), tools_call(json!(1)), None),
+    );
+    gate.wait().await;
+
+    ctx.cvm.end_window(s.work().session().id().unwrap());
+    let result = tokio::time::timeout(Duration::from_millis(250), pending)
+        .await
+        .expect("window close must cancel discovery without releasing startup")
+        .unwrap();
+    assert_eq!(result["error"], SESSION_CLOSED);
+    assert_eq!(ctx.cvm.open_windows(), 0);
+    assert!(net.published.lock().unwrap().is_empty());
+    assert_eq!(net.live_listeners(), 0);
+
+    gate.release.add_permits(1);
+    tokio::task::yield_now().await;
+    assert!(net.queried_on.lock().unwrap().is_empty());
+    assert!(net.published.lock().unwrap().is_empty());
+    assert_eq!(net.live_listeners(), 0);
+}
+
+#[tokio::test]
+async fn closing_an_endpoint_drops_concurrent_listen_startups() {
+    let net = Net::new();
+    let gate = StartupGate::new();
+    *net.listen_gate.lock().unwrap() = Some(gate.clone());
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let server = Keys::generate();
+    let first = spawn_call(&ctx, &s, req("first", &server, tools_call(json!(1)), None));
+    let second = spawn_call(&ctx, &s, req("second", &server, tools_call(json!(2)), None));
+    gate.wait().await;
+    gate.wait().await;
+    assert_eq!(net.live_listeners(), 2);
+    let endpoint = ctx.cvm.existing_endpoint(&s).unwrap();
+
+    endpoint.shutdown();
+    endpoint.shutdown();
+    for pending in [first, second] {
+        let result = tokio::time::timeout(Duration::from_millis(250), pending)
+            .await
+            .expect("endpoint close must drop listen startup without releasing it")
+            .unwrap();
+        assert_eq!(result["error"], SESSION_CLOSED);
+    }
+    assert_eq!(net.live_listeners(), 0);
+    assert!(net.published.lock().unwrap().is_empty());
+    assert!(endpoint.servers.lock().unwrap().is_empty());
+
+    // Closure is retained even for a subscriber created after shutdown.
+    assert!(matches!(
+        open(
+            &ctx.cvm,
+            &endpoint,
+            &ServerRef {
+                pubkey: server.public_key(),
+                relays: vec![]
+            }
+        )
+        .await,
+        Err(SESSION_CLOSED)
+    ));
+    gate.release.add_permits(2);
+    tokio::task::yield_now().await;
+    assert_eq!(net.live_listeners(), 0);
+    assert!(net.published.lock().unwrap().is_empty());
+    assert!(endpoint.servers.lock().unwrap().is_empty());
+    let id = s.work().session().id().unwrap();
+    ctx.cvm.end_window(id);
+    ctx.cvm.end_window(id);
+    assert_eq!(ctx.cvm.open_windows(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_opens_keep_one_session_and_closing_preserves_other_windows() {
+    let net = Net::new();
+    let gate = StartupGate::new();
+    *net.listen_gate.lock().unwrap() = Some(gate.clone());
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let (other, _) = window();
+    let server = Keys::generate();
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/test"});
+    let first = spawn_call(&ctx, &s, req("first", &server, notification.clone(), None));
+    let second = spawn_call(&ctx, &s, req("second", &server, notification.clone(), None));
+    gate.wait().await;
+    gate.wait().await;
+    gate.release.add_permits(2);
+    for pending in [first, second] {
+        assert!(pending.await.unwrap().get("error").is_none());
+    }
+    assert_eq!(net.live_listeners(), 1);
+    let messages = net.sent_to(&server);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].0.pubkey, messages[1].0.pubkey);
+
+    *net.listen_gate.lock().unwrap() = None;
+    let waiting = spawn_call(
+        &ctx,
+        &other,
+        req(
+            "other",
+            &server,
+            tools_call(json!(3)),
+            Some(json!({"initialize": false})),
+        ),
+    );
+    let messages = sent(&net, &server, 3).await;
+    assert_eq!(net.live_listeners(), 2);
+    let id = s.work().session().id().unwrap();
+    ctx.cvm.end_window(id);
+    ctx.cvm.end_window(id);
+    assert_eq!(ctx.cvm.open_windows(), 1);
+    assert_eq!(net.live_listeners(), 1);
+    net.reply(
+        &server,
+        &messages[2].0,
+        json!({"jsonrpc": "2.0", "id": 3, "result": {}}),
+        vec![],
+    );
+    assert!(waiting.await.unwrap().get("error").is_none());
+    assert_eq!(net.live_listeners(), 1);
+    ctx.cvm.end_window(other.work().session().id().unwrap());
+    assert_eq!(net.live_listeners(), 0);
+}
+
+#[tokio::test]
 async fn a_tool_call_initializes_once_and_keeps_the_napplets_id() {
     let net = Net::new();
     let server = Keys::generate();
@@ -352,6 +528,89 @@ async fn a_tool_call_initializes_once_and_keeps_the_napplets_id() {
     .await;
     assert_eq!(r["error"], INVALID_MESSAGE);
     assert_eq!(net.sent_to(&server).len(), 4);
+}
+
+#[tokio::test]
+async fn outbound_nested_payloads_are_preserved_without_mutating_the_envelope() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, pushed) = window();
+    let payload = json!({
+        "text": "borrowed 🦀\n\"payload\"".repeat(4096),
+        "nested": [{"enabled": true, "missing": null}, [1, -2, 3.5]]
+    });
+    let mcp = json!({"jsonrpc": "2.0", "id": "request", "method": "tools/call", "params": payload});
+    let envelope = req(
+        "r",
+        &server,
+        mcp.clone(),
+        Some(json!({"initialize": false})),
+    );
+    let before = serde_json::to_value(&envelope).unwrap();
+    let reply = json!({"jsonrpc": "2.0", "id": "request", "result": {"accepted": true}});
+    // Keep the original envelope alive across the actual remote wait.
+    let (result, ()) = tokio::join!(call(&ctx, &mut s, &envelope), async {
+        let messages = sent(&net, &server, 1).await;
+        assert_eq!(messages[0].1, mcp);
+        net.reply(&server, &messages[0].0, reply.clone(), vec![]);
+    });
+    assert_eq!(result["message"], reply);
+    assert_eq!(serde_json::to_value(&envelope).unwrap(), before);
+
+    let notification =
+        json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": payload});
+    let envelope = req("n", &server, notification.clone(), None);
+    let before = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(
+        call(&ctx, &mut s, &envelope).await,
+        json!({"type": "cvm.request.result", "id": "n"})
+    );
+    assert_eq!(serde_json::to_value(&envelope).unwrap(), before);
+    let messages = net.sent_to(&server);
+    assert_eq!(messages[1].1, notification);
+    let client = messages[0].0.pubkey;
+
+    for (id, answer) in [
+        (
+            "result",
+            json!({"jsonrpc": "2.0", "id": "result", "result": payload}),
+        ),
+        (
+            "error",
+            json!({"jsonrpc": "2.0", "id": "error", "error": {"code": -1, "message": "failed", "data": payload}}),
+        ),
+    ] {
+        net.push(
+            &server,
+            client,
+            json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+        );
+        let envelope = req(id, &server, answer.clone(), None);
+        let before = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(
+            call(&ctx, &mut s, &envelope).await,
+            json!({"type": "cvm.request.result", "id": id})
+        );
+        assert_eq!(serde_json::to_value(&envelope).unwrap(), before);
+        let messages = net.sent_to(&server);
+        assert_eq!(messages.last().unwrap().1, answer);
+        assert_eq!(
+            pushed
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .field("message")
+                .unwrap()["id"],
+            id
+        );
+        // The response remains one-shot, including when its payload is large.
+        assert_eq!(
+            call(&ctx, &mut s, &envelope).await["error"],
+            INVALID_MESSAGE
+        );
+    }
 }
 
 #[tokio::test]
@@ -547,6 +806,255 @@ async fn notifications_and_responses_are_acknowledged_without_a_message() {
     )
     .await;
     assert_eq!(r["error"], INVALID_MESSAGE);
+}
+
+#[tokio::test]
+async fn inbound_replay_notification_is_delivered_once() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, pushed) = window();
+    let r = call(&ctx, &mut s, &req("open", &server, notify(), None)).await;
+    assert!(r.get("error").is_none());
+    let client = net.sent_to(&server)[0].0.pubkey;
+    let event = announcement(
+        &server,
+        KIND_MESSAGE,
+        json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+        vec![Tag::public_key(client)],
+    );
+    net.deliver(event.clone());
+    assert_eq!(pushed.lock().unwrap().len(), 1);
+    net.deliver(event);
+    assert_eq!(
+        pushed.lock().unwrap().len(),
+        1,
+        "relay replay must not redeliver"
+    );
+}
+
+#[tokio::test]
+async fn inbound_replay_answered_request_does_not_recreate_an_answer_slot() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, pushed) = window();
+    call(&ctx, &mut s, &req("open", &server, notify(), None)).await;
+    let client = net.sent_to(&server)[0].0.pubkey;
+    let event = announcement(
+        &server,
+        KIND_MESSAGE,
+        json!({"jsonrpc": "2.0", "id": "ping", "method": "ping"}),
+        vec![Tag::public_key(client)],
+    );
+    net.deliver(event.clone());
+    net.deliver(event.clone());
+    assert_eq!(pushed.lock().unwrap().len(), 1, "pending request replay");
+    let answer = json!({"jsonrpc": "2.0", "id": "ping", "result": {}});
+    let r = call(&ctx, &mut s, &req("answer", &server, answer.clone(), None)).await;
+    assert!(r.get("error").is_none());
+    let published = net.published.lock().unwrap().len();
+    net.deliver(event);
+    let r = call(&ctx, &mut s, &req("reanswer", &server, answer, None)).await;
+    assert_eq!(
+        r["error"], INVALID_MESSAGE,
+        "answered replay has no answer slot"
+    );
+    assert_eq!(net.published.lock().unwrap().len(), published);
+    assert_eq!(pushed.lock().unwrap().len(), 1);
+}
+
+fn wrap_for(client: PublicKey, inner: &Event, kind: u16) -> Event {
+    let ephemeral = Keys::generate();
+    EventBuilder::new(
+        Kind::Custom(kind),
+        nip44::encrypt(
+            ephemeral.secret_key(),
+            &client,
+            inner.as_json(),
+            nip44::Version::V2,
+        )
+        .unwrap(),
+    )
+    .tags([Tag::public_key(client)])
+    .sign_with_keys(&ephemeral)
+    .unwrap()
+}
+
+#[tokio::test]
+async fn inbound_replay_same_inner_in_different_wraps_is_delivered_once() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, pushed) = window();
+    call(&ctx, &mut s, &req("open", &server, notify(), None)).await;
+    let client = net.sent_to(&server)[0].0.pubkey;
+    let inner = announcement(
+        &server,
+        KIND_MESSAGE,
+        json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+        vec![Tag::public_key(client)],
+    );
+    let first = wrap_for(client, &inner, KIND_GIFT_WRAP);
+    let second = wrap_for(client, &inner, KIND_GIFT_WRAP_EPHEMERAL);
+    assert_ne!(first.id, second.id);
+    // A forged inner must not reserve the valid inner's id.
+    let mut forged = inner.clone();
+    forged.content = notify().to_string();
+    net.deliver(wrap_for(client, &forged, KIND_GIFT_WRAP));
+    assert!(pushed.lock().unwrap().is_empty());
+    net.deliver(first.clone());
+    net.deliver(first);
+    net.deliver(second);
+    net.deliver(inner);
+    assert_eq!(pushed.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn inbound_replay_window_evicts_oldest_without_refreshing_duplicates() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, pushed) = window();
+    call(&ctx, &mut s, &req("open", &server, notify(), None)).await;
+    let client = net.sent_to(&server)[0].0.pubkey;
+    let events: Vec<_> = (0..=1024)
+        .map(|n| announcement(
+            &server,
+            KIND_MESSAGE,
+            json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": n}}),
+            vec![Tag::public_key(client)],
+        ))
+        .collect();
+    for event in &events[..1024] {
+        net.deliver(event.clone());
+    }
+    assert_eq!(
+        pushed.lock().unwrap().len(),
+        1024,
+        "distinct events survive"
+    );
+    for _ in 0..1024 {
+        net.deliver(events[0].clone());
+    }
+    net.deliver(events[1].clone());
+    assert_eq!(
+        pushed.lock().unwrap().len(),
+        1024,
+        "duplicates do not evict entries"
+    );
+    net.deliver(events[1024].clone());
+    net.deliver(events[1].clone());
+    assert_eq!(
+        pushed.lock().unwrap().len(),
+        1025,
+        "newer entry is still remembered"
+    );
+    net.deliver(events[0].clone());
+    assert_eq!(
+        pushed.lock().unwrap().len(),
+        1026,
+        "oldest entry was evicted, not refreshed"
+    );
+}
+
+#[tokio::test]
+async fn inbound_replay_identical_messages_in_distinct_events_are_delivered() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, pushed) = window();
+    call(&ctx, &mut s, &req("open", &server, notify(), None)).await;
+    let client = net.sent_to(&server)[0].0.pubkey;
+    let first = announcement(
+        &server,
+        KIND_MESSAGE,
+        notify(),
+        vec![Tag::public_key(client)],
+    );
+    let second = announcement(
+        &server,
+        KIND_MESSAGE,
+        notify(),
+        vec![
+            Tag::public_key(client),
+            Tag::parse(["nonce", "distinct"]).unwrap(),
+        ],
+    );
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.content, second.content);
+    for event in [first.clone(), second.clone(), first, second] {
+        net.deliver(event);
+    }
+    assert_eq!(pushed.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn inbound_replay_memory_is_isolated_per_window_session() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut a, a_pushed) = window();
+    let (mut b, b_pushed) = window();
+    call(&ctx, &mut a, &req("a", &server, notify(), None)).await;
+    call(&ctx, &mut b, &req("b", &server, notify(), None)).await;
+    let msgs = net.sent_to(&server);
+    let (a_key, b_key) = (msgs[0].0.pubkey, msgs[1].0.pubkey);
+    let inner = announcement(
+        &server,
+        KIND_MESSAGE,
+        notify(),
+        vec![Tag::public_key(a_key), Tag::public_key(b_key)],
+    );
+    net.deliver(wrap_for(a_key, &inner, KIND_GIFT_WRAP));
+    assert_eq!(a_pushed.lock().unwrap().len(), 1);
+    assert!(b_pushed.lock().unwrap().is_empty());
+    net.deliver(wrap_for(b_key, &inner, KIND_GIFT_WRAP));
+    assert_eq!(b_pushed.lock().unwrap().len(), 1, "same inner is new to B");
+    net.deliver(inner.clone());
+    assert_eq!(a_pushed.lock().unwrap().len(), 1);
+    assert_eq!(b_pushed.lock().unwrap().len(), 1);
+    // Filling A's replay window must not evict B's entry.
+    for n in 0..1024 {
+        net.deliver(announcement(
+            &server, KIND_MESSAGE,
+            json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": n}}),
+            vec![Tag::public_key(a_key)],
+        ));
+    }
+    net.deliver(inner);
+    assert_eq!(
+        a_pushed.lock().unwrap().len(),
+        1026,
+        "A's oldest was evicted"
+    );
+    assert_eq!(b_pushed.lock().unwrap().len(), 1, "B's window is untouched");
+}
+
+#[tokio::test]
+async fn inbound_replay_valid_wrap_still_upgrades_encryption() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, pushed) = window();
+    call(&ctx, &mut s, &req("open", &server, notify(), None)).await;
+    let client = net.sent_to(&server)[0].0.pubkey;
+    let inner = announcement(
+        &server,
+        KIND_MESSAGE,
+        notify(),
+        vec![Tag::public_key(client)],
+    );
+    net.deliver(inner.clone());
+    net.deliver(wrap_for(client, &inner, KIND_GIFT_WRAP));
+    assert_eq!(pushed.lock().unwrap().len(), 1);
+    let r = call(&ctx, &mut s, &req("next", &server, notify(), None)).await;
+    assert!(r.get("error").is_none());
+    assert_eq!(
+        net.published.lock().unwrap().last().unwrap().kind.as_u16(),
+        KIND_GIFT_WRAP,
+        "valid wrap advertises encryption even if its inner was already seen"
+    );
 }
 
 #[tokio::test]

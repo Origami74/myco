@@ -101,10 +101,9 @@ pub async fn newest_in_slot(
     if let Some(d) = d_tag {
         filter = filter.identifier(d);
     }
-    let mut found = relay.query(&[filter]).await?;
-    // Ordering is not guaranteed, so pick the newest here rather than trusting
-    // the first row.
-    found.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    let found = relay.query(&[filter]).await?;
+    // Ordering is not guaranteed. Select in one pass rather than sorting the
+    // whole answer (and allocating stable-sort scratch space) for a single row.
     // `identifier()` matches a `#d` tag, which for a root manifest is absent
     // entirely — filter that out, or a named site could answer for the root slot.
     //
@@ -115,15 +114,24 @@ pub async fn newest_in_slot(
     // cost correctness (`reference/thinning-custom-relay.md`, D3).
     Ok(found
         .into_iter()
-        .find(|e| event_d_tag(e).as_deref() == d_tag))
+        .filter(|e| event_d_tag(e) == d_tag)
+        .reduce(|newest, event| {
+            // Strict comparison preserves the old stable sort's first-in-answer
+            // tie break; Iterator::max_by_key would instead keep the last tie.
+            if event.created_at > newest.created_at {
+                event
+            } else {
+                newest
+            }
+        }))
 }
 
 /// The `d` tag value of an event, if it has one.
-fn event_d_tag(event: &Event) -> Option<String> {
+fn event_d_tag(event: &Event) -> Option<&str> {
     event.tags.iter().find_map(|t| {
         let s = t.as_slice();
         (s.first().map(String::as_str) == Some("d"))
-            .then(|| s.get(1).cloned())
+            .then(|| s.get(1).map(String::as_str))
             .flatten()
     })
 }
@@ -140,6 +148,29 @@ pub trait BlobStore: Send + Sync {
     /// Fetch a blob by its sha256 hex; `None` if absent. Implementations verify
     /// the bytes hash to `sha256_hex` and treat a mismatch as absent/corrupt.
     async fn get(&self, sha256_hex: &str) -> anyhow::Result<Option<Vec<u8>>>;
+
+    /// Fetch exactly `length` bytes starting at `offset`. `None` means the blob
+    /// is absent or no longer contains the entire requested interval. Invalid
+    /// (overflowing or unrepresentable) intervals return an error. A zero-length
+    /// interval is allowed at EOF. The default keeps existing backends compatible
+    /// by reading the full blob; disk/remote backends should override this to bound
+    /// I/O and allocation. Like `get`, this reads immutable, verified-on-write data.
+    async fn get_range(
+        &self,
+        sha256_hex: &str,
+        offset: u64,
+        length: u64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| anyhow::anyhow!("blob range overflow"))?;
+        let start = usize::try_from(offset)?;
+        let end = usize::try_from(end)?;
+        let Some(bytes) = self.get(sha256_hex).await? else {
+            return Ok(None);
+        };
+        Ok(bytes.get(start..end).map(<[u8]>::to_vec))
+    }
 
     /// The size in bytes of a stored blob; `None` if absent.
     ///

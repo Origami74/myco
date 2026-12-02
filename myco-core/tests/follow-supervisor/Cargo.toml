@@ -1,0 +1,15 @@
+[package]
+name = "follow-supervisor-regression"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+tokio = { version = "=1.52.3", features = ["rt", "sync", "time", "macros", "test-util"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = 0
+incremental = false

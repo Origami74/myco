@@ -754,13 +754,15 @@ fn try_read(session: &Session, message: &Envelope) -> Result<Value, &'static str
     // The size now, not before: a file that grew under the read is not at
     // its end yet.
     let size = entry.bytes.size().unwrap_or(size);
-    Ok(json!({
-        "data": base64::engine::general_purpose::STANDARD.encode(&buf),
+    let mut result = json!({
         "offset": offset,
         "bytesRead": got,
         "eof": offset + got as u64 >= size,
         "size": size,
-    }))
+    });
+    // Move the encoded String: json! would serialize it by reference and copy it.
+    result["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(&buf));
+    Ok(result)
 }
 
 /// How a write lands.
@@ -813,14 +815,14 @@ fn try_write(session: &Session, message: &Envelope) -> Result<Value, &'static st
     if b64.len() as u64 > MAX_WRITE_BYTES.div_ceil(3) * 4 {
         return Err(TOO_LARGE);
     }
-    // STANDARD: the RFC 4648 alphabet, padding required, no whitespace, and
-    // non-canonical trailing bits refused — the spec's rules exactly.
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|_| INVALID_DATA)?;
-    if data.len() as u64 > MAX_WRITE_BYTES {
+    let decoded_len = canonical_base64_len(b64).ok_or(INVALID_DATA)?;
+    if decoded_len > MAX_WRITE_BYTES {
         return Err(TOO_LARGE);
     }
+    // Reserve before allocating or waiting for another writer. Defer a failed
+    // admission until the locked permission/precondition checks below, keeping
+    // their error precedence (and the save target's atomic create semantics).
+    let held = session.picked().reserve(decoded_len);
 
     // Writing an existing file needs `write`; filling an absent save target
     // is creating it, which `create` covers too.
@@ -833,10 +835,10 @@ fn try_write(session: &Session, message: &Envelope) -> Result<Value, &'static st
     if if_absent && !absent {
         return Err(CONFLICT);
     }
-    let _held = session
-        .picked()
-        .reserve(data.len() as u64)
-        .ok_or(POLICY_DENIED)?;
+    let _held = held.ok_or(POLICY_DENIED)?;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| INVALID_DATA)?;
 
     let bytes = &entry.bytes;
     let size = bytes.size().map_err(io_error)?;
@@ -856,6 +858,41 @@ fn try_write(session: &Session, message: &Envelope) -> Result<Value, &'static st
     Ok(json!({ "bytesWritten": data.len(), "size": size }))
 }
 
+/// Validate STANDARD's padded RFC 4648 encoding without decoding or allocating.
+/// The exact length, not the rounded decode-buffer estimate, is the budget cost.
+fn canonical_base64_len(encoded: &str) -> Option<u64> {
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let mut last = 0;
+    for &byte in &bytes[..bytes.len() - padding] {
+        last = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+    }
+    // Unused low bits must be zero for a canonical final sextet.
+    if (padding == 2 && last & 15 != 0) || (padding == 1 && last & 3 != 0) {
+        return None;
+    }
+    Some((bytes.len() / 4 * 3 - padding) as u64)
+}
+
 /// The spec's error for a backing-store failure: `quota-exceeded` when the
 /// storage is full, `io-error` otherwise. The detail goes to the log only.
 fn io_error(e: std::io::Error) -> &'static str {
@@ -869,7 +906,7 @@ fn io_error(e: std::io::Error) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dispatch::dispatch;
     use crate::session::NappletIdentity;
@@ -1385,6 +1422,264 @@ mod tests {
         assert!(weak.upgrade().is_some());
         drop(s);
         assert!(weak.upgrade().is_none(), "the handle outlived its session");
+    }
+
+    // Count only allocations on the calling thread, so parallel runtime tests
+    // cannot affect the rejected-write allocation regression.
+    pub(crate) struct CountingAllocator;
+    thread_local! {
+        static ALLOCATED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    pub(crate) static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = ALLOCATED.try_with(|n| {
+                if let Some(bytes) = n.get() {
+                    n.set(Some(bytes + layout.size()));
+                }
+            });
+            unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            let _ = ALLOCATED.try_with(|n| {
+                if let Some(bytes) = n.get() {
+                    n.set(Some(bytes + size));
+                }
+            });
+            unsafe { std::alloc::GlobalAlloc::realloc(&std::alloc::System, ptr, layout, size) }
+        }
+    }
+
+    #[test]
+    fn exhausted_write_budget_does_not_allocate_decoded_payload() {
+        let s = session(&["fs"]);
+        let f = Arc::new(MemFile::new(b"keep"));
+        let entry = s
+            .picked()
+            .register(file("a", &f, true), vec!["write"], false);
+        let small = write_msg(&entry.path, &b64(b"x"), Value::Null);
+        let large = write_msg(
+            &entry.path,
+            &b64(&vec![0; MAX_WRITE_BYTES as usize]),
+            Value::Null,
+        );
+        let held = s.picked().reserve(MAX_IN_FLIGHT_BYTES).unwrap();
+        let measure = |message: &Envelope| {
+            ALLOCATED.with(|n| n.set(Some(0)));
+            let result = try_write(&s, message);
+            let allocated = ALLOCATED.with(|n| n.replace(None).unwrap());
+            assert_eq!(result, Err(POLICY_DENIED));
+            allocated
+        };
+        // The first rejection pays a small one-time setup cost (64 B); warm
+        // it so only payload-sized storage can differ between the two.
+        measure(&small);
+        let small_bytes = measure(&small);
+        let large_bytes = measure(&large);
+        assert_eq!(f.contents(), b"keep");
+        assert_eq!(
+            large_bytes, small_bytes,
+            "rejected write allocated payload-sized storage"
+        );
+        drop(held);
+        assert_eq!(try_write(&s, &small).unwrap()["bytesWritten"], 1);
+        assert_eq!(f.contents(), b"x");
+        assert_eq!(s.picked().in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn waiting_writes_count_toward_the_budget() {
+        use std::time::{Duration, Instant};
+
+        let s = session(&["fs"]);
+        let f = Arc::new(MemFile::new(b""));
+        let entry = s
+            .picked()
+            .register(file("busy", &f, true), vec!["write"], false);
+        let other_file = Arc::new(MemFile::new(b""));
+        let other = s
+            .picked()
+            .register(file("other", &other_file, true), vec!["write"], false);
+        let message = write_msg(
+            &entry.path,
+            &b64(&vec![0; MAX_WRITE_BYTES as usize]),
+            Value::Null,
+        );
+        let locked = entry.write_lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| try_write(&s, &message)))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while s.picked().in_flight.load(Ordering::Acquire) != MAX_IN_FLIGHT_BYTES
+                && Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            let held = s.picked().in_flight.load(Ordering::Acquire);
+            // This file is not locked: denial is caused by the waiting writes,
+            // not by waiting for their entry's lock or by a manual reservation.
+            let result = try_write(&s, &write_msg(&other.path, "eA==", Value::Null));
+            let untouched = f.contents().is_empty();
+            drop(locked);
+            for writer in writers {
+                assert_eq!(
+                    writer.join().unwrap().unwrap()["bytesWritten"],
+                    MAX_WRITE_BYTES
+                );
+            }
+            assert!(untouched, "a waiting writer touched storage");
+            assert_eq!(held, MAX_IN_FLIGHT_BYTES, "waiting writes were unaccounted");
+            assert_eq!(result, Err(POLICY_DENIED));
+        });
+        assert_eq!(s.picked().in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn base64_admission_matches_standard_validation() {
+        let check = |input: &str| {
+            let expected = base64::engine::general_purpose::STANDARD
+                .decode(input)
+                .ok()
+                .map(|bytes| bytes.len() as u64);
+            assert_eq!(canonical_base64_len(input), expected, "{input:?}");
+        };
+        for len in 0..=12 {
+            let encoded = b64(&(0..len).map(|n| (n * 23) as u8).collect::<Vec<_>>());
+            check(&encoded);
+            for at in 0..encoded.len() {
+                for byte in 0..=127 {
+                    let mut changed = encoded.as_bytes().to_vec();
+                    changed[at] = byte;
+                    check(std::str::from_utf8(&changed).unwrap());
+                }
+                check(&encoded[..at]);
+            }
+        }
+        for input in [
+            "=", "====", "A===", "AA=A", "AA==AAAA", "eA==\n", "-_8=", "é==",
+        ] {
+            check(input);
+        }
+    }
+
+    #[test]
+    fn writes_use_exact_decoded_lengths_at_padding_boundaries() {
+        let s = session(&["fs"]);
+        let f = Arc::new(MemFile::new(b""));
+        let entry = s
+            .picked()
+            .register(file("a", &f, true), vec!["write"], false);
+        for n in (0..=8).chain(MAX_WRITE_BYTES - 2..=MAX_WRITE_BYTES + 2) {
+            let message = write_msg(&entry.path, &b64(&vec![7; n as usize]), Value::Null);
+            let held = s.picked().reserve(MAX_IN_FLIGHT_BYTES - n).unwrap();
+            let result = try_write(&s, &message);
+            if n <= MAX_WRITE_BYTES {
+                assert_eq!(result.unwrap()["bytesWritten"], n, "length {n}");
+                assert_eq!(f.contents().len() as u64, n);
+            } else {
+                assert_eq!(result, Err(TOO_LARGE), "length {n}");
+            }
+            assert_eq!(
+                s.picked().in_flight.load(Ordering::Acquire),
+                MAX_IN_FLIGHT_BYTES - n
+            );
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn write_admission_preserves_errors_and_releases_reservations() {
+        let s = session(&["fs"]);
+        let f = Arc::new(MemFile::new(b"keep"));
+        let writable = s
+            .picked()
+            .register(file("write", &f, true), vec!["write"], false);
+        let readonly = s
+            .picked()
+            .register(file("read", &f, false), vec!["read"], false);
+        let held = s.picked().reserve(MAX_IN_FLIGHT_BYTES).unwrap();
+        for (entry, data, options, error) in [
+            (&readonly, "eB==", Value::Null, INVALID_DATA),
+            (&readonly, "eA==", Value::Null, PERMISSION_DENIED),
+            (
+                &readonly,
+                "eA==",
+                json!({"ifAbsent": true}),
+                PERMISSION_DENIED,
+            ),
+            (&writable, "eB==", json!({"ifAbsent": true}), INVALID_DATA),
+            (&writable, "eA==", json!({"ifAbsent": true}), CONFLICT),
+            (&writable, "eA==", json!({"ifRevision": "x"}), UNSUPPORTED),
+            (&writable, "eA==", json!({"mode": "patch"}), INVALID_DATA),
+            (&writable, "eA==", Value::Null, POLICY_DENIED),
+        ] {
+            assert_eq!(
+                try_write(&s, &write_msg(&entry.path, data, options)),
+                Err(error)
+            );
+            assert_eq!(
+                s.picked().in_flight.load(Ordering::Acquire),
+                MAX_IN_FLIGHT_BYTES
+            );
+        }
+        drop(held);
+        let broken = Arc::new(MemFile::failing_writes(5));
+        let entry = s
+            .picked()
+            .register(file("broken", &broken, true), vec!["write"], false);
+        assert_eq!(
+            try_write(&s, &write_msg(&entry.path, "eA==", Value::Null)),
+            Err(IO_ERROR)
+        );
+        assert_eq!(
+            try_write(
+                &s,
+                &write_msg(
+                    &writable.path,
+                    "eA==",
+                    json!({"mode": "patch", "offset": 99})
+                )
+            ),
+            Err(UNSUPPORTED)
+        );
+        assert_eq!(s.picked().in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(f.contents(), b"keep");
+    }
+
+    #[test]
+    fn concurrent_create_only_writes_check_if_absent_under_the_lock() {
+        let s = session(&["fs"]);
+        let f = Arc::new(MemFile::new(b""));
+        let entry = s
+            .picked()
+            .register(file("save", &f, true), vec!["create"], true);
+        let message = write_msg(&entry.path, "eA==", json!({"ifAbsent": true}));
+        let locked = entry.write_lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| try_write(&s, &message));
+            let b = scope.spawn(|| try_write(&s, &message));
+            drop(locked);
+            let results = [a.join().unwrap(), b.join().unwrap()];
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+            // Once created, this entry has no write permission: permission
+            // still precedes the ifAbsent conflict, even for the losing call.
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| **r == Err(PERMISSION_DENIED))
+                    .count(),
+                1
+            );
+        });
+        assert_eq!(f.contents(), b"x");
+        assert_eq!(s.picked().in_flight.load(Ordering::Acquire), 0);
     }
 
     /// The in-flight cap: bytes held by running reads and writes, counted

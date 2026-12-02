@@ -69,6 +69,257 @@ fn at(addr: Ipv6Addr, port: u16) -> SocketAddrV6 {
 
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Poll the actual driver, not a model of its scheduling policy. `start` uses
+/// an undriven runtime so this is the only driver of each stack.
+fn observed_driver(stack: &Netstack) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use std::future::Future;
+    let polls = Arc::new(AtomicUsize::new(0));
+    let observed = polls.clone();
+    let mut driver = Box::pin(drive(stack.shared.clone()));
+    let task = tokio::spawn(poll_fn(move |cx| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        driver.as_mut().poll(cx)
+    }));
+    (polls, task)
+}
+
+#[test]
+fn established_idle_drivers_wait_for_work_not_one_second_ticks() {
+    let dormant = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let a_to_b = Arc::new(Mutex::new(None::<Netstack>));
+        let b_to_a = Arc::new(Mutex::new(None::<Netstack>));
+        let a = Netstack::start(
+            config(A),
+            Box::new({
+                let to = a_to_b.clone();
+                move |p| {
+                    to.lock().unwrap().as_ref().unwrap().offer(p).unwrap();
+                }
+            }),
+            dormant.handle(),
+        );
+        let b = Netstack::start(
+            config(B),
+            Box::new({
+                let to = b_to_a.clone();
+                move |p| {
+                    to.lock().unwrap().as_ref().unwrap().offer(p).unwrap();
+                }
+            }),
+            dormant.handle(),
+        );
+        *a_to_b.lock().unwrap() = Some(b.clone());
+        *b_to_a.lock().unwrap() = Some(a.clone());
+        let (a_polls, a_driver) = observed_driver(&a);
+        let (b_polls, b_driver) = observed_driver(&b);
+        let listener = b.bind(4870).unwrap();
+        let (client, accepted) = tokio::join!(a.connect(at(B, 4870)), listener.accept());
+        let mut client = client.unwrap();
+        let (mut server, _) = accepted.unwrap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let before = (
+            a_polls.load(Ordering::Relaxed),
+            b_polls.load(Ordering::Relaxed),
+        );
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let after = (
+            a_polls.load(Ordering::Relaxed),
+            b_polls.load(Ordering::Relaxed),
+        );
+        println!("established idle driver polls: before={before:?}, after 5s={after:?}");
+        assert_eq!(
+            after, before,
+            "established idle TCP must not poll once per second"
+        );
+        // Both local writes and peer ingress must interrupt the long sleep.
+        tokio::time::timeout(Duration::from_millis(250), async {
+            client.write_all(b"ping").await.unwrap();
+            let mut buf = [0; 4];
+            server.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            server.write_all(b"pong").await.unwrap();
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"pong");
+        })
+        .await
+        .expect("notification failed to wake a connected idle driver");
+        drop(client);
+        drop(server);
+        drop(listener);
+        *a_to_b.lock().unwrap() = None;
+        *b_to_a.lock().unwrap() = None;
+        drop(a);
+        drop(b);
+        a_driver.await.unwrap();
+        b_driver.await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn close_linger_backstop_sends_reset_before_freeing_socket() {
+    use std::sync::atomic::AtomicBool;
+    let cut = Arc::new(AtomicBool::new(false));
+    let (a, mut from_a) = stack(A);
+    let (b, mut from_b) = stack(B);
+    let (resets, mut reset_rx) = tokio::sync::mpsc::unbounded_channel();
+    let forward_a = tokio::spawn({
+        let b = b.clone();
+        let cut = cut.clone();
+        async move {
+            while let Some(packet) = from_a.recv().await {
+                if packet.get(53).is_some_and(|flags| flags & 0x04 != 0) {
+                    resets.send(()).unwrap();
+                }
+                if !cut.load(Ordering::Relaxed) {
+                    b.offer(packet).unwrap();
+                }
+            }
+        }
+    });
+    let forward_b = tokio::spawn({
+        let a = a.clone();
+        let cut = cut.clone();
+        async move {
+            while let Some(packet) = from_b.recv().await {
+                if !cut.load(Ordering::Relaxed) {
+                    a.offer(packet).unwrap();
+                }
+            }
+        }
+    });
+    let listener = b.bind(4870).unwrap();
+    let (client, accepted) = tokio::join!(a.connect(at(B, 4870)), listener.accept());
+    let client = client.unwrap();
+    let (_server, _) = accepted.unwrap();
+    let handle = client.handle;
+    cut.store(true, Ordering::Relaxed);
+    drop(client);
+    // Age only our wrapper's linger clock: smoltcp's retransmission deadline
+    // remains real. Its next timer cannot replace this separate backstop.
+    {
+        let mut state = a.shared.lock();
+        let (_, since) = state
+            .closing
+            .iter_mut()
+            .find(|(h, _)| *h == handle)
+            .unwrap();
+        *since = std::time::Instant::now() - CLOSE_LINGER + Duration::from_millis(100);
+    }
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        reset_rx
+            .recv()
+            .await
+            .expect("linger must emit the queued reset");
+        while a.socket_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("linger backstop must reset and free the socket within one tick");
+    forward_a.abort();
+    forward_b.abort();
+}
+
+#[tokio::test]
+async fn listener_backlog_refills_after_last_close_without_ingress() {
+    let (a, mut from_a) = stack(A);
+    let (b, mut from_b) = stack_with(Config {
+        max_sockets: 2,
+        dial_reserve: 1,
+        backlog: 1,
+        ..config(B)
+    });
+    let forward_a = tokio::spawn({
+        let b = b.clone();
+        async move {
+            while let Some(packet) = from_a.recv().await {
+                b.offer(packet).unwrap();
+            }
+        }
+    });
+    let forward_b = tokio::spawn({
+        let a = a.clone();
+        async move {
+            while let Some(packet) = from_b.recv().await {
+                a.offer(packet).unwrap();
+            }
+        }
+    });
+    let listener = b.bind(4870).unwrap();
+    let (client, accepted) = tokio::time::timeout(WAIT, async {
+        tokio::join!(a.connect(at(B, 4870)), listener.accept())
+    })
+    .await
+    .unwrap();
+    let _client = client.unwrap();
+    let (server, _) = accepted.unwrap();
+    {
+        let state = b.shared.lock();
+        assert_eq!(
+            state.count,
+            state.limits.max_sockets - state.limits.dial_reserve
+        );
+        assert!(state.listeners[&4870].backlog.is_empty());
+    }
+    // No packet may supply a coincidental wake after the final reclaim.
+    forward_a.abort();
+    forward_b.abort();
+    assert!(forward_a.await.unwrap_err().is_cancelled());
+    assert!(forward_b.await.unwrap_err().is_cancelled());
+    drop(server);
+    {
+        let mut state = b.shared.lock();
+        assert_eq!(state.closing.len(), 1);
+        // Advance only the wrapper's linger age, not smoltcp's TCP clock.
+        state.closing[0].1 = std::time::Instant::now() - CLOSE_LINGER - Duration::from_secs(1);
+    }
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        while !b.shared.lock().closing.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the final closing socket must be reclaimed");
+    // Allow even the former one-second housekeeping interval, with no ingress
+    // or API calls that notify the driver. Observing state does not wake it.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let state = b.shared.lock();
+    let backlog = &state.listeners[&4870].backlog;
+    println!(
+        "after final close without ingress: count={}, backlog={}",
+        state.count,
+        backlog.len()
+    );
+    assert_eq!(
+        backlog.len(),
+        state.limits.backlog,
+        "reclaimed listener capacity must restore the backlog without ingress"
+    );
+    for &handle in backlog {
+        assert_eq!(
+            state.sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Listen
+        );
+    }
+    assert_eq!(state.count, 1, "the dial reserve must remain unused");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_accept_and_talk_both_ways() {
     let (a, b) = pair(lossless);

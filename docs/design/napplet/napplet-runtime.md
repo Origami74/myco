@@ -633,6 +633,13 @@ What the specs allow shapes how:
   event once: its backlog and its live deliveries share one seen-set (at most 4096 ids). A
   subscription closed, or replaced under the same id, while its backlog is being read gets
   nothing more from that read — the task delivers through its own generation, never by id.
+  Ending a generation also explicitly cancels its `WorkScope`: a failed streamed backlog
+  stops its lanes and releases registered work immediately, even if session read snapshots
+  still retain the scope owner. Replacements have independent scopes; a late failure from
+  an old generation cannot cancel the new one, another id, or the same id in another domain.
+  The generation holds only a weak reference to its owner, so a backlog handle cannot keep
+  work alive after the last session snapshot is dropped. Cancellation callbacks and wakeups
+  run after releasing the generation and subscription-map locks.
   A host without a streamer answers the backlog in the reply, as before. Each remote lane — planned, or
   named by the napplet in `options.relays` (at most 10) — then gets a `REQ` held open for
   the subscription's life: its stored events and then every new one land in the local
@@ -1318,6 +1325,38 @@ One correction worth carrying upstream: the NAP registry README describes a napp
 the parent's kind; napplet manifests are `5129` / `15129` / `35129` under NIP-5D, as every
 implementation and the build tooling agree.
 
+### Shared request deadlines
+
+All three request implementations in Myco's supplement (`outbox.publish`,
+NAP-NEIGHBOR's request router, and the generic requester used by identity,
+file pickers, upload, CVM and the other Myco extensions) share one deadline
+queue per napplet document. An indexed min-heap stores only live requests;
+answers and send failures remove their entries immediately. The queue arms
+one timer for the earliest deadline, rearms only when that deadline changes,
+and has no timer when empty. A delayed WebView callback expires all overdue
+requests before arming the next timer. Deadlines use `performance.now()` so
+wall-clock corrections cannot change a request's wait.
+
+This consolidates pending-request timers, not a periodic idle poll: a settled
+supplement was already timer-free. It preserves the existing 30-second request
+and five-minute signing/picker backstops, CVM's caller-specific timeout, result
+shapes and message-source checks. Replies still settle directly in the message
+handler, without waiting for the deadline timer. The vendored shim, host mesh
+loops, shell WebView warming and controller scheduling are unchanged. No
+battery or physical-device wakeup saving is implied by the timer count alone.
+
+Run the supplement's deterministic scheduler tests (no package dependencies):
+
+```sh
+node --test myco-napplet-runtime/tests/browser/request-deadlines.mjs
+node myco-napplet-runtime/tests/browser/intent.mjs
+```
+
+They evaluate the shipped supplement with a controlled monotonic clock and
+native-timer boundary, covering mixed-domain bursts, cancellation, expiry,
+late/duplicate replies, send failures, delayed callbacks and a randomized
+reference-model check. Device WebView throttling still needs on-device testing.
+
 ### The publish-timeout override
 
 The vendored `outbox.publish` rejects with "outbox.publish timed out" after 30 s. A
@@ -1388,8 +1427,12 @@ The trusted shell owns one native reader per WebView and sends snapshots directl
 to its napplet using structured clone. Values never make a per-frame JNI round
 trip. Native input remains denied to napplet frames, including nested frames.
 Snapshots are deduplicated and sampled once per animation frame only while there
-is live input: a connected controller and focus. Otherwise the reader sleeps, and
-focus, visibility and connection events wake it for an immediate check, so a
+is live input: a connected controller and focus. The reader compares bounded,
+normalized native fields directly against its last detached snapshot before
+allocating snapshot objects or arrays. Unchanged connected frames do not serialize
+state or copy axes/buttons; same-object native mutations and timestamp-only
+changes still publish a new snapshot. With no controller or focus, the reader
+sleeps, and focus, visibility and connection events wake it for an immediate check, so a
 window with no controller costs nothing per frame. A failing reader keeps
 polling so its recovery is seen. Slots are capped at
 8, axes at 16 and buttons at 32, with bounded identifiers and clamped values.

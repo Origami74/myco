@@ -1,0 +1,20 @@
+# Exact-source focused tests without the unrelated local FIPS dependency.
+[package]
+name = "keep-seen-admission-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+nostr = { version = "0.44", default-features = false, features = ["std", "nip44", "nip59"] }
+nsite-deck = { path = "../../../nsite-deck" }
+myco-napplet-runtime = { path = "../../../myco-napplet-runtime" }
+myco-relay = { path = "../../../myco-relay" }
+myco-cache = { path = "../../../myco-cache" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+
+[lib]
+path = "tests.rs"

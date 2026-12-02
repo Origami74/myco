@@ -236,6 +236,296 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp.body).contains("Not in your Library"));
     }
 
+    type BlobRequest = (String, Vec<String>);
+
+    #[derive(Default)]
+    struct CountingSource {
+        author_calls: std::sync::atomic::AtomicUsize,
+        manifest: Option<nostr::Event>,
+        blobs: Vec<(String, Vec<u8>)>,
+        servers: Vec<String>,
+        requests: std::sync::Mutex<Vec<BlobRequest>>,
+        // Consume scripted failures before returning the real blob bytes.
+        failures: std::sync::Mutex<std::collections::VecDeque<anyhow::Result<Option<Vec<u8>>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerSource for CountingSource {
+        async fn fetch_manifest(
+            &self,
+            _author: &nostr::PublicKey,
+            _d_tag: Option<&str>,
+        ) -> anyhow::Result<Option<nostr::Event>> {
+            Ok(self.manifest.clone())
+        }
+
+        async fn fetch_blob(
+            &self,
+            hash: &str,
+            servers: &[String],
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((hash.into(), servers.to_vec()));
+            if let Some(result) = self.failures.lock().unwrap().pop_front() {
+                return result;
+            }
+            Ok(self
+                .blobs
+                .iter()
+                .find(|(h, _)| h == hash)
+                .map(|(_, b)| b.clone()))
+        }
+
+        async fn author_servers(&self, _author: &nostr::PublicKey) -> Vec<String> {
+            self.author_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.servers.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_stage_skips_author_discovery() {
+        let site = build_test_site(
+            &[("/index.html", b"cached"), ("/alias.html", b"cached")],
+            None,
+            None,
+        );
+        let manifest = Manifest::from_event(site.manifest).unwrap();
+        let blobs = MemBlobs::new();
+        blobs.put(b"cached").await.unwrap();
+        let source = CountingSource::default();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let outcome = sync::stage_blobs(&blobs, &source, &manifest, &|n, total| {
+            progress.lock().unwrap().push((n, total));
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, SyncOutcome::Ready);
+        assert_eq!(*progress.lock().unwrap(), vec![(0, 1), (1, 1)]);
+        assert_eq!(
+            source
+                .author_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "fully cached staging must not discover author servers"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_sync_skips_discovery_and_activates_manifest() {
+        let site = build_test_site(&[("/index.html", b"cached")], None, None);
+        let source = CountingSource {
+            manifest: Some(site.manifest.clone()),
+            ..Default::default()
+        };
+        let (relay, blobs) = (MemRelay::new(), MemBlobs::new());
+        blobs.put(b"cached").await.unwrap();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let outcome = sync_site(
+            &relay,
+            &blobs,
+            &source,
+            &SiteAddr {
+                author: site.author,
+                d_tag: None,
+            },
+            &|n, total| {
+                progress.lock().unwrap().push((n, total));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, SyncOutcome::Ready);
+        assert_eq!(
+            source
+                .author_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(source.requests.lock().unwrap().is_empty());
+        assert_eq!(*progress.lock().unwrap(), vec![(0, 1), (1, 1)]);
+        assert_eq!(relay.len(), 1);
+        assert_eq!(
+            serve(&relay, &blobs, &host_for(&site.author), "/", None)
+                .await
+                .body,
+            b"cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_manifest_skips_discovery_for_stage_and_sync() {
+        let site = build_test_site(&[], None, None);
+        let manifest = Manifest::from_event(site.manifest.clone()).unwrap();
+        let source = CountingSource {
+            manifest: Some(site.manifest),
+            ..Default::default()
+        };
+        let (relay, blobs) = (MemRelay::new(), MemBlobs::new());
+        let progress = std::sync::Mutex::new(Vec::new());
+        assert_eq!(
+            sync::stage_blobs(&blobs, &source, &manifest, &|n, total| {
+                progress.lock().unwrap().push((n, total));
+            })
+            .await
+            .unwrap(),
+            SyncOutcome::Ready
+        );
+        assert_eq!(*progress.lock().unwrap(), vec![(0, 0)]);
+        progress.lock().unwrap().clear();
+        assert_eq!(
+            sync_site(
+                &relay,
+                &blobs,
+                &source,
+                &SiteAddr {
+                    author: site.author,
+                    d_tag: None
+                },
+                &|n, total| {
+                    progress.lock().unwrap().push((n, total));
+                }
+            )
+            .await
+            .unwrap(),
+            SyncOutcome::Ready
+        );
+        assert_eq!(*progress.lock().unwrap(), vec![(0, 0)]);
+        assert_eq!(relay.len(), 1);
+        assert_eq!(
+            source
+                .author_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(source.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cache_misses_discover_once_preserving_priority_hints_and_retries() {
+        // Also pin an empty discovery result: it must not trigger rediscovery.
+        for author_hints in [
+            vec![],
+            vec![
+                "https://author.example".into(),
+                "https://shared.example".into(),
+                "https://author.example".into(),
+            ],
+        ] {
+            let site = build_test_site(
+                &[
+                    ("/app.js", b"script"),
+                    ("/index.html", b"landing"),
+                    ("/favicon.ico", b"cached icon"),
+                    ("/alias.js", b"script"),
+                ],
+                None,
+                None,
+            );
+            let mut manifest = Manifest::from_event(site.manifest).unwrap();
+            manifest.servers = vec!["https://shared.example".into()];
+            let source = CountingSource {
+                blobs: site.blobs,
+                servers: author_hints.clone(),
+                failures: std::sync::Mutex::new(std::collections::VecDeque::from([
+                    Err(anyhow::anyhow!("transient transport failure")),
+                    Ok(None),
+                    Ok(Some(b"wrong hash".to_vec())),
+                ])),
+                ..Default::default()
+            };
+            let blobs = MemBlobs::new();
+            blobs.put(b"cached icon").await.unwrap();
+            let progress = std::sync::Mutex::new(Vec::new());
+            let outcome = sync::stage_blobs(&blobs, &source, &manifest, &|n, total| {
+                // Cached icon progress must occur before any discovery.
+                if n == 1 {
+                    assert_eq!(
+                        source
+                            .author_calls
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                        0
+                    );
+                }
+                progress.lock().unwrap().push((n, total));
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome, SyncOutcome::Ready);
+            assert_eq!(
+                source
+                    .author_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                *progress.lock().unwrap(),
+                vec![(0, 3), (1, 3), (2, 3), (3, 3)]
+            );
+            let mut hints = vec!["https://shared.example".to_string()];
+            if !author_hints.is_empty() {
+                hints.push("https://author.example".into());
+            }
+            let mut expected = vec![(sha256_hex(b"landing"), hints.clone()); 4];
+            expected.push((sha256_hex(b"script"), hints));
+            assert_eq!(*source.requests.lock().unwrap(), expected);
+            assert!(blobs.has(&sha256_hex(b"landing")).await);
+            assert!(blobs.has(&sha256_hex(b"script")).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_retries_leave_manifest_inactive_and_cached_progress_intact() {
+        let site = build_test_site(
+            &[("/favicon.ico", b"icon"), ("/index.html", b"missing")],
+            None,
+            None,
+        );
+        let source = CountingSource {
+            manifest: Some(site.manifest),
+            ..Default::default()
+        };
+        let (relay, blobs) = (MemRelay::new(), MemBlobs::new());
+        blobs.put(b"icon").await.unwrap();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let outcome = sync_site(
+            &relay,
+            &blobs,
+            &source,
+            &SiteAddr {
+                author: site.author,
+                d_tag: None,
+            },
+            &|n, total| {
+                progress.lock().unwrap().push((n, total));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            SyncOutcome::Incomplete {
+                present: 1,
+                total: 2
+            }
+        );
+        assert_eq!(relay.len(), 0);
+        assert_eq!(
+            source
+                .author_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            *source.requests.lock().unwrap(),
+            vec![(sha256_hex(b"missing"), vec![]); 4]
+        );
+        assert_eq!(*progress.lock().unwrap(), vec![(0, 2), (1, 2)]);
+        assert!(!blobs.has(&sha256_hex(b"missing")).await);
+    }
+
     /// A sync asks for each blob with the manifest's `server` hints and then
     /// the servers the source says the author lists (BUD-03): an app hosted
     /// only on its author's own Blossom is reachable.

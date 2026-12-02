@@ -701,18 +701,16 @@ impl PublicNodes {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let now_secs = now_ms / 1000;
-        let recommended = recommended();
-        let known: HashSet<&str> = inner
-            .directory
-            .keys()
-            .map(String::as_str)
-            .chain(recommended.iter().map(|r| r.npub.as_str()))
-            .chain(inner.settings.added.iter().map(String::as_str))
-            .chain(inner.settings.preselected.keys().map(String::as_str))
-            .collect();
         let public_connected: Vec<&String> = connected
             .iter()
-            .filter(|n| known.contains(n.as_str()))
+            .filter(|n| {
+                inner.directory.contains_key(n.as_str())
+                    || SHIPPED_RECOMMENDED
+                        .iter()
+                        .any(|(_, npub)| *npub == n.as_str())
+                    || inner.settings.added.contains(n.as_str())
+                    || inner.settings.preselected.contains_key(n.as_str())
+            })
             .collect();
 
         // A dial that has come up is a success: its backoff resets.
@@ -782,7 +780,7 @@ impl PublicNodes {
 
         // Candidates: selected, advertised now, not connected, and due. The
         // recommended ones first in their published order, then the newest.
-        let rank = |npub: &str| recommended.iter().position(|r| r.npub == npub);
+        let rank = |npub: &str| SHIPPED_RECOMMENDED.iter().position(|(_, key)| *key == npub);
         let mut candidates: Vec<&PublicNode> = inner
             .directory
             .values()
@@ -1756,6 +1754,91 @@ mod tests {
         assert!(nodes.set_selected("not-an-npub", true).is_err());
         // Apart from settings.json, which the reducer rewrites on its own.
         assert!(!dir.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn connected_membership_uses_all_sources_without_claiming_unknown_peers() {
+        let nodes = PublicNodes::new(PathBuf::new(), PublicNodeSettings::default());
+        let recommended = SHIPPED_RECOMMENDED[0].1;
+        let names = [
+            "directory",
+            recommended,
+            "added",
+            "preselected",
+            "unknown",
+            "overlap",
+        ];
+        {
+            let mut inner = nodes.lock();
+            for name in ["directory", "overlap"] {
+                inner.directory.insert(
+                    name.into(),
+                    PublicNode {
+                        npub: name.into(),
+                        udp: Vec::new(),
+                        created_at: 0,
+                        valid_until: 0,
+                    },
+                );
+            }
+            inner
+                .settings
+                .added
+                .extend(["added".into(), "overlap".into()]);
+            inner
+                .settings
+                .preselected
+                .extend([("preselected".into(), 0), ("overlap".into(), 0)]);
+            inner.settings.removed.insert("preselected".into());
+            for name in names {
+                inner.dials.insert(
+                    name.into(),
+                    DialState {
+                        last_attempt_ms: 1,
+                        failures: 5,
+                        last_error: "old".into(),
+                    },
+                );
+            }
+        }
+        let connected = names.into_iter().map(str::to_string).collect();
+        let gate = Gate {
+            offline_only: true,
+            internet_down: false,
+            node_live: true,
+        };
+        let plan = nodes.plan(1_000_000, gate, &connected);
+        let mut expected: Vec<String> = names
+            .iter()
+            .filter(|n| **n != "unknown")
+            .map(|n| n.to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(plan.disconnect, expected);
+        assert!(!plan.fetch && plan.connect.is_empty());
+        for name in names {
+            let inner = nodes.lock();
+            let dial = &inner.dials[name];
+            assert_eq!(dial.failures, if name == "unknown" { 5 } else { 0 });
+            assert_eq!(dial.last_error, if name == "unknown" { "old" } else { "" });
+        }
+        // Classification does not grant ownership of a link made elsewhere.
+        nodes.lock().dials.remove("directory");
+        assert!(!nodes
+            .plan(1_000_000, gate, &connected)
+            .disconnect
+            .contains(&"directory".into()));
+        assert!(nodes
+            .plan(
+                1_000_000,
+                Gate {
+                    node_live: false,
+                    ..gate
+                },
+                &connected
+            )
+            .disconnect
+            .is_empty());
     }
 
     /// A throwaway directory, removed on drop.

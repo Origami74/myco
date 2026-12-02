@@ -465,6 +465,11 @@ impl ScopeOwner {
         Self(ScopeInner::new())
     }
 
+    /// Stop this scope even while session snapshots retain its owner.
+    pub(crate) fn cancel(&self) {
+        self.0.cancel();
+    }
+
     /// The scope this owns.
     pub fn scope(&self) -> WorkScope {
         WorkScope {
@@ -601,7 +606,9 @@ impl BlobFetcher for NoFetcher {
 #[async_trait]
 pub trait HttpsFetcher: Send + Sync {
     /// The body `url` answered with, at most `max_bytes` of it, or why not.
-    async fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, HttpsError>;
+    /// Shared so overlapping callers can read one allocation without copying it.
+    async fn get(&self, url: &str, max_bytes: usize)
+        -> Result<std::sync::Arc<Vec<u8>>, HttpsError>;
 }
 
 /// Why an `https:` fetch delivered nothing, in NAP-RESOURCE's error
@@ -666,7 +673,11 @@ pub struct NoHttps;
 
 #[async_trait]
 impl HttpsFetcher for NoHttps {
-    async fn get(&self, _url: &str, _max_bytes: usize) -> Result<Vec<u8>, HttpsError> {
+    async fn get(
+        &self,
+        _url: &str,
+        _max_bytes: usize,
+    ) -> Result<std::sync::Arc<Vec<u8>>, HttpsError> {
         Err(HttpsError::new(
             HttpsErrorCode::BlockedByPolicy,
             "this device fetches no https: resources",

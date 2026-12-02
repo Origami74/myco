@@ -58,6 +58,27 @@ The ephemeral range sits above the kernel's `ip_local_port_range`
 (32768–60999, or 32768–61000 on older kernels). The kernel's own mesh
 connections, made by other apps through the VPN, never land in it.
 
+## Native VPN reader lifecycle
+
+The optional `tun_pump` reader waits for both the non-blocking TUN fd and a
+private Unix-stream cancellation endpoint with no timeout. Stop or replacement
+sets that generation's stop flag and closes the peer endpoint. Its hangup is
+persistent, so cancellation is not lost if it precedes the next poll. Cancellation
+wins over simultaneous TUN readiness, and the drain loop checks the flag between
+packets: a continuously readable old tunnel cannot keep its reader alive.
+Packets already queued are still drained without a poll per packet.
+
+If creating the socket pair fails, startup logs a warning and retains the old
+250 ms timed reader wait rather than changing the JNI startup contract or losing
+forwarding. The writer and bridge are unchanged: the receive timeout is 250 ms,
+but receiver-mutex contention, scheduling and writes can extend retirement beyond
+that interval. A writer checks its stop flag before queue acquisition, not again
+before delivering a received packet, so an obsolete writer can still consume a
+packet after stop. There is no fixed full-descriptor-retirement bound.
+Start/stop serialize generation publication but never join threads or
+wait for packets on the calling thread. This does not alter the in-app mesh
+stack, WebView path, routing, or wire format.
+
 ## Servers
 
 The mesh server — the link service, the only one — listens on the stack,

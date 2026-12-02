@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use nostr::{Event, Filter};
+use serde::Deserialize as _;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -137,25 +138,53 @@ fn client_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig 
     }
 }
 
+/// The immutable NIP-01 payload shared by every peer in one fan-out. URL,
+/// neighborhood, TTL and authentication belong to each exchange, not this body.
+/// The transport still needs an owned text frame per socket, but no peer
+/// rebuilds the event's JSON tree or re-encodes it.
+pub struct PreparedEvent {
+    id: String,
+    frame: String,
+}
+
+impl PreparedEvent {
+    pub fn new(event: &Event) -> Self {
+        #[cfg(test)]
+        EVENT_ENCODINGS.with(|count| count.set(count.get() + 1));
+        Self {
+            id: event.id.to_hex(),
+            // Serialize straight to the frame, without an intermediate JSON tree.
+            frame: serde_json::to_string(&("EVENT", event)).expect("a signed event serializes"),
+        }
+    }
+}
+
 /// Send one event into `n` over `link`, with `ttl` hops left for the peer to
 /// pass it on. `Ok(true)` when the peer took it. One socket per event:
 /// the tests' probe; the data plane sends through [`push`].
 #[cfg(test)]
 pub async fn send(link: &Link, n: NeighborhoodId, ttl: u8, event: &Event) -> anyhow::Result<bool> {
+    send_prepared(link, n, ttl, &PreparedEvent::new(event)).await
+}
+
+#[cfg(test)]
+pub(super) async fn send_prepared(
+    link: &Link,
+    n: NeighborhoodId,
+    ttl: u8,
+    event: &PreparedEvent,
+) -> anyhow::Result<bool> {
     let mut last = anyhow::anyhow!("the peer offers no relay");
     for url in relay_urls(link) {
         let attempt = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
             let mut ws = open(link, &scoped(&url, n, ttl)).await?;
-            ws.send(Message::text(
-                serde_json::json!(["EVENT", event]).to_string(),
-            ))
-            .await?;
+            ws.send(Message::Text(event.frame.clone())).await?;
             while let Some(frame) = ws.next().await {
                 let Message::Text(text) = frame? else {
                     continue;
                 };
                 let v: serde_json::Value = serde_json::from_str(&text)?;
-                if v[0] == "OK" && v[1] == event.id.to_hex() {
+                if v[0] == "OK" && v[1] == event.id {
                     let _ = ws.close(None).await;
                     return Ok(v[2].as_bool().unwrap_or(false));
                 }
@@ -202,7 +231,7 @@ pub fn push(
     link: &Link,
     n: NeighborhoodId,
     ttl: u8,
-    event: Event,
+    event: std::sync::Arc<PreparedEvent>,
     within: Duration,
     done: impl FnOnce(anyhow::Result<bool>) + Send + 'static,
 ) {
@@ -225,7 +254,6 @@ mod pusher {
     use std::sync::{Arc, LazyLock, Mutex};
 
     use futures_util::{SinkExt as _, StreamExt as _};
-    use nostr::Event;
     use tokio::sync::mpsc;
     use tokio::time::Instant;
     use tokio_tungstenite::tungstenite::Message;
@@ -236,7 +264,7 @@ mod pusher {
     use super::{open, relay_urls, scoped, Pushed, Socket, PUSH_IDLE, PUSH_QUEUE, PUSH_WINDOW};
 
     pub(super) struct Item {
-        pub(super) event: Event,
+        pub(super) event: Arc<super::PreparedEvent>,
         /// Hops left for the peer to pass it on.
         pub(super) ttl: u8,
         pub(super) deadline: Instant,
@@ -469,7 +497,7 @@ mod pusher {
                         if v[0] != "OK" {
                             continue;
                         }
-                        let Some(at) = unacked.iter().position(|i| v[1] == i.event.id.to_hex()) else { continue };
+                        let Some(at) = unacked.iter().position(|i| v[1] == i.event.id.as_str()) else { continue };
                         if let Some(item) = unacked.remove(at) {
                             item.finish(Ok(v[2].as_bool().unwrap_or(false)));
                         }
@@ -491,7 +519,7 @@ mod pusher {
                         continue;
                     };
                     pace.take();
-                    let frame = Message::text(serde_json::json!(["EVENT", item.event]).to_string());
+                    let frame = Message::text(item.event.frame.clone());
                     match socket.send(frame).await {
                         Ok(()) => unacked.push_back(item),
                         Err(e) => {
@@ -568,7 +596,7 @@ pub async fn pull_into(
                             tracing::debug!(url, "pull cut at {MAX_PULL_EVENTS} events");
                             break;
                         }
-                        if let Ok(e) = serde_json::from_value::<Event>(v[2].clone()) {
+                        if let Ok(e) = Event::deserialize(&v[2]) {
                             if e.verify().is_ok() && tx.send(e).is_ok() {
                                 sent += 1;
                             }
@@ -690,6 +718,7 @@ mod shared {
     use super::super::id::NeighborhoodId;
     use super::super::link::Link;
     use super::{open, relay_urls, scoped, EXCHANGE_TIMEOUT, SUBS_PER_SOCKET, SUB_BEHIND};
+    use serde::Deserialize as _;
 
     pub(super) enum Cmd {
         Add {
@@ -949,7 +978,7 @@ mod shared {
                     match v[0].as_str() {
                         Some("EVENT") => {
                             let Some(sub) = subs.get(key) else { continue };
-                            let Ok(event) = serde_json::from_value::<Event>(v[2].clone()) else { continue };
+                            let Ok(event) = Event::deserialize(&v[2]) else { continue };
                             if event.verify().is_err() {
                                 continue;
                             }
@@ -996,8 +1025,113 @@ mod shared {
 }
 
 #[cfg(test)]
+thread_local! {
+    pub(super) static EVENT_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    // tungstenite's handshake callback fixes the closure's large Err type.
+    #[allow(clippy::result_large_err)]
+    async fn fallback_reuses_payload_but_authenticates_each_url_and_matches_ack_id() {
+        use super::super::link::{sign_offer, Links, OfferContent, Service};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}", listener.local_addr().unwrap());
+        let dir = std::env::temp_dir().join(format!("myco-wire-{}", super::super::id::token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let links = Links::open(&dir);
+        let peer = nostr::Keys::generate();
+        let content = OfferContent {
+            services: ["first", "fallback"]
+                .into_iter()
+                .map(|path| Service {
+                    kind: "relay".into(),
+                    url: format!("{base}/{path}"),
+                    read: true,
+                    write: true,
+                    own: false,
+                })
+                .collect(),
+        };
+        let link = links
+            .add_ephemeral(
+                &nostr::Keys::generate(),
+                sign_offer(&peer, &content, None),
+                Default::default(),
+                "device",
+            )
+            .unwrap();
+        let n = NeighborhoodId::from_name("fallback");
+        let event = nostr::EventBuilder::text_note("escaped \" \\ \n🦀")
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        let id = event.id.to_hex();
+        let server = tokio::spawn(async move {
+            let mut payloads = Vec::new();
+            let mut auths = Vec::new();
+            for path in ["first", "fallback"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        assert_eq!(
+                            request.uri().to_string(),
+                            format!("/{path}?n={}&ttl=2", n.to_hex())
+                        );
+                        auths.push(
+                            request.headers()["authorization"]
+                                .to_str()
+                                .unwrap()
+                                .to_owned(),
+                        );
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                let Message::Text(payload) = ws.next().await.unwrap().unwrap() else {
+                    panic!("text EVENT expected")
+                };
+                payloads.push(payload);
+                if path == "first" {
+                    ws.send(Message::text("invalid JSON")).await.unwrap();
+                } else {
+                    ws.send(Message::text(
+                        serde_json::json!(["OK", "wrong-id", true, ""]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::text(
+                        serde_json::json!(["OK", id, false, "denied"]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+            (payloads, auths)
+        });
+        EVENT_ENCODINGS.with(|count| count.set(0));
+        assert!(
+            !send(&link, n, 2, &event).await.unwrap(),
+            "only the matching negative ACK counts"
+        );
+        let (payloads, auths) = server.await.unwrap();
+        assert_eq!(payloads[0], payloads[1]);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payloads[0]).unwrap(),
+            serde_json::json!(["EVENT", event])
+        );
+        assert_ne!(
+            auths[0], auths[1],
+            "fallback must get fresh URL-bound link authentication"
+        );
+        assert_eq!(EVENT_ENCODINGS.with(|count| count.get()), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn urls_are_scoped_and_signed_in_http_form() {

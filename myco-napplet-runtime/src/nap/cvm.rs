@@ -94,6 +94,9 @@ const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Request events one session remembers as expired, so what still arrives
 /// for them is dropped rather than delivered as an event.
 const EXPIRED_MEMORY: usize = 256;
+/// Inner event ids remembered per window/server session. Best-effort replay
+/// window, not a forever guarantee: an evicted event may be admitted again.
+const RECEIVED_MEMORY: usize = 1024;
 /// Server requests one session holds for the napplet to answer. What a
 /// server sends beyond that is dropped, not delivered: the server picks the
 /// pace, so the bound is the runtime's.
@@ -195,6 +198,7 @@ impl Cvm {
         let endpoint = Arc::new(Endpoint {
             push: session.streamer().map(|s| s.push.clone()),
             servers: Mutex::new(HashMap::new()),
+            closed: tokio::sync::watch::channel(false).0,
             pending: Arc::new(AtomicU64::new(0)),
         });
         endpoints.insert(id, endpoint.clone());
@@ -240,13 +244,19 @@ impl Cvm {
 struct Endpoint {
     push: Option<Push>,
     servers: Mutex<HashMap<PublicKey, Arc<ServerSession>>>,
+    /// Retained cancellation for startup, synchronized with server admission.
+    closed: tokio::sync::watch::Sender<bool>,
     /// Requests waiting, across this window's servers.
     pending: Arc<AtomicU64>,
 }
 
 impl Endpoint {
     fn shutdown(&self) {
-        let servers: Vec<_> = self.servers.lock().unwrap().drain().collect();
+        let servers: Vec<_> = {
+            let mut servers = self.servers.lock().unwrap();
+            self.closed.send_replace(true);
+            servers.drain().collect()
+        };
         for (_, server) in servers {
             server.shutdown();
         }
@@ -305,6 +315,10 @@ struct State {
     /// Requests that timed out or were closed: what still arrives for them
     /// is dropped.
     expired: VecDeque<EventId>,
+    /// Inbound inner events already admitted in this server session.
+    received: HashSet<EventId>,
+    /// Admission order; duplicates do not refresh their place in the window.
+    received_order: VecDeque<EventId>,
     /// Whether to gift-wrap what is sent (CEP-4).
     encrypt: bool,
     /// Whether anything was sent yet — the first message carries the
@@ -383,6 +397,19 @@ impl ServerSession {
         if wrapped || supports_encryption {
             state.encrypt = true;
         }
+        if !state.received.insert(inner.id) {
+            return;
+        }
+        // Plaintext signatures are checked by the transport; wrapped inner
+        // signatures by unwrap. Admit only after those checks and JSON-RPC
+        // parsing, atomically with the state changes below. Outer wrap ids
+        // cannot identify replays of the same inner event in fresh wraps.
+        if state.received_order.len() >= RECEIVED_MEMORY {
+            if let Some(oldest) = state.received_order.pop_front() {
+                state.received.remove(&oldest);
+            }
+        }
+        state.received_order.push_back(inner.id);
         let has_id = message.get("id").is_some_and(|id| !id.is_null());
         let method = message.get("method").and_then(Value::as_str);
         match (method, has_id) {
@@ -799,7 +826,10 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
         Ok(f) => f,
         Err(e) => return message.to_error(e),
     };
-    let mcp = message.field("message").cloned().unwrap_or_default();
+    let mcp = match message.field("message") {
+        Some(mcp) => mcp,
+        None => return message.to_error(INVALID_MESSAGE),
+    };
 
     let work = async {
         let Some(endpoint) = cvm.endpoint(session) else {
@@ -826,7 +856,7 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
                     cvm,
                     &endpoint,
                     &server_session,
-                    &mcp,
+                    mcp,
                     owner,
                     Some(&claim.sent),
                 )
@@ -852,7 +882,7 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
                 if options.initialize == Some(true) {
                     initialize(cvm, &endpoint, &server_session).await?;
                 }
-                publish(cvm, &server_session, &mcp, None).await?;
+                publish(cvm, &server_session, mcp, None).await?;
                 Ok(None)
             }
             Form::Response => {
@@ -867,7 +897,7 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
                     return Err(INVALID_MESSAGE);
                 };
                 // The server matches the answer by the event it answers.
-                if let Err(e) = publish(cvm, &server_session, &mcp, Some(request)).await {
+                if let Err(e) = publish(cvm, &server_session, mcp, Some(request)).await {
                     // Not delivered: still the napplet's to answer.
                     let mut state = server_session.state.lock().unwrap();
                     if !state.closed {
@@ -890,6 +920,19 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
 /// The window's session with `server`, opened — key made, listen live — if
 /// it has none.
 async fn open(
+    cvm: &Arc<Cvm>,
+    endpoint: &Arc<Endpoint>,
+    server: &ServerRef,
+) -> Result<Arc<ServerSession>, &'static str> {
+    let mut closed = endpoint.closed.subscribe();
+    tokio::select! {
+        biased;
+        _ = closed.wait_for(|closed| *closed) => Err(SESSION_CLOSED),
+        result = open_session(cvm, endpoint, server) => result,
+    }
+}
+
+async fn open_session(
     cvm: &Arc<Cvm>,
     endpoint: &Arc<Endpoint>,
     server: &ServerRef,
@@ -953,6 +996,11 @@ async fn open(
     *session.listen.lock().unwrap() = Some(listen);
 
     let mut servers = endpoint.servers.lock().unwrap();
+    // Shutdown and admission use the same lock: no late session can escape
+    // the drain, even if the listen finishes while cancellation is signalled.
+    if *endpoint.closed.borrow() {
+        return Err(SESSION_CLOSED);
+    }
     // Opened twice at once: the first one in wins, the other is dropped.
     if let Some(existing) = servers.get(&server.pubkey) {
         return Ok(existing.clone());
@@ -1414,11 +1462,15 @@ fn servers_of(kinds: &[u16], events: Vec<Event>) -> Vec<Found> {
         if !kinds.contains(&k) {
             continue;
         }
-        let slot = newest
-            .entry((event.pubkey, k))
-            .or_insert_with(|| event.clone());
-        if event.created_at > slot.created_at {
-            *slot = event;
+        match newest.entry((event.pubkey, k)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(event);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if event.created_at > slot.get().created_at {
+                    slot.insert(event);
+                }
+            }
         }
     }
     for ((pubkey, kind), event) in newest {
@@ -1435,9 +1487,9 @@ fn servers_of(kinds: &[u16], events: Vec<Event>) -> Vec<Found> {
         });
         found.newest = found.newest.max(event.created_at);
         found.priced |= priced(&event);
-        let content: Value = serde_json::from_str(&event.content).unwrap_or(Value::Null);
         match kind {
             KIND_SERVER => {
+                let content: Value = serde_json::from_str(&event.content).unwrap_or(Value::Null);
                 let supports = event
                     .tags
                     .iter()

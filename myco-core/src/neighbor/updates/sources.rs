@@ -45,8 +45,8 @@ impl nsite_deck::PeerSource for NeighborhoodSource {
 }
 
 /// A [`nsite_deck::PeerSource`] over every neighborhood where this device
-/// gets `extension`: each one's scope here, then its links, until one has
-/// it. How Myco finds an app that is not here yet (opening a Library site,
+/// gets `extension`: all eligible scopes here before any links, until one
+/// has it. How Myco finds an app that is not here yet (opening a Library site,
 /// a share link, installing a napplet) and the release APK, before the
 /// public internet.
 pub struct ExtensionSource {
@@ -123,12 +123,18 @@ impl nsite_deck::PeerSource for ExtensionSource {
         let Some(neighbors) = self.neighbors.upgrade() else {
             return Ok(None);
         };
-        for record in neighbors.records() {
+        let records = neighbors.records();
+        for record in &records {
             if !record.policy.gets(self.extension) {
                 continue;
             }
             if let Some(bytes) = neighbors.link_blob(record.id, sha256_hex).await {
                 return Ok(Some(bytes));
+            }
+        }
+        for record in &records {
+            if !record.policy.gets(self.extension) {
+                continue;
             }
             if let Some(bytes) = neighbors.blob_from_links(record.id, sha256_hex, None).await {
                 return Ok(Some(bytes));

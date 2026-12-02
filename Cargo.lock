@@ -2733,6 +2733,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "futures-util",
  "hex",
  "nsite-deck",
  "reqwest",
@@ -2740,6 +2741,7 @@ dependencies = [
  "sha2 0.10.9",
  "socket2",
  "tokio",
+ "tokio-util",
  "tracing",
  "zstd",
 ]
@@ -2758,6 +2760,7 @@ dependencies = [
  "nostr-lmdb",
  "nsite-deck",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tracing",

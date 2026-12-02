@@ -47,6 +47,9 @@ with no signal. Once you have it, you can hand it on to the next person.
 All of this is tested with every phone in airplane mode and Bluetooth on
 ([the runbook](docs/how-to/run-two-device-demo.md)).
 
+Once installed, media byte-range requests read only the requested part of a
+local nsite file, avoiding a whole-file load when seeking.
+
 What Myco does not do yet:
 
 - It is **Android only** (Android 10 or newer, 64-bit ARM phones).
@@ -264,6 +267,9 @@ phones in Bluetooth reach.
 
 The reusable content layer (relay, Blossom, gateway, sync) is the
 `nsite-deck` crate. `myco-core` wires it to FIPS and the Android app.
+Public-node planning checks the stored directory and choices directly and
+borrows the shipped recommendation list, avoiding a temporary membership
+index on each tick; connection policy and retry timing are unchanged.
 
 Read on:
 

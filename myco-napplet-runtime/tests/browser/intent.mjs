@@ -17,7 +17,7 @@ function harness() {
   };
   const context = vm.createContext({
     window, crypto, TextDecoder, Uint8Array, Promise, Set, Map, Object, Error,
-    JSON, clearTimeout, decodeURIComponent, Array, navigator: {},
+    JSON, clearTimeout, decodeURIComponent, Array, navigator: {}, performance,
     // Unanswered calls must not keep the test process alive.
     setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t.unref(); return t; },
     Navigator: function () {},

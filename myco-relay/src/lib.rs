@@ -29,6 +29,8 @@
 //!
 //! [`RelayBackend`]: nsite_deck::seams::RelayBackend
 
+mod expiry_log;
+
 use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -256,13 +258,8 @@ impl RelayStore {
     /// and be lost with it. It is a few lines per live chat message.
     fn rewrite_expiring_log(&self) {
         let path = self.dir.join(EXPIRING_LOG);
-        let tmp = path.with_extension("log.tmp");
         let expiring = self.expiring.lock().unwrap();
-        let body: String = expiring
-            .iter()
-            .map(|(exp, id)| format!("{exp} {}\n", hex::encode(id)))
-            .collect();
-        if let Err(e) = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path)) {
+        if let Err(e) = expiry_log::rewrite(&path, &expiring) {
             tracing::warn!(error = %e, "relay store: could not rewrite the expiry log");
         }
     }
@@ -295,8 +292,10 @@ impl RelayStore {
             .unwrap()
             .retain(|(_, id)| keep.contains(id));
         self.rewrite_expiring_log();
-        let all = match self.db.query(Filter::new()).await {
-            Ok(events) => events,
+        // Retention only needs IDs; do not materialize every event's content
+        // and tags just to discard them while selecting deletions.
+        let all = match self.db.negentropy_items(Filter::new()).await {
+            Ok(items) => items,
             Err(e) => {
                 tracing::error!(error = %e, "relay store: retain could not list events");
                 return;
@@ -304,8 +303,8 @@ impl RelayStore {
         };
         let drop: Vec<nostr::EventId> = all
             .into_iter()
-            .filter(|e| !keep.contains(&e.id.to_bytes()))
-            .map(|e| e.id)
+            .filter(|(id, _)| !keep.contains(&id.to_bytes()))
+            .map(|(id, _)| id)
             .collect();
         if drop.is_empty() {
             return;

@@ -197,9 +197,22 @@ fn filters_in(filters: Vec<serde_json::Value>) -> anyhow::Result<Vec<rustic_appl
 /// process, so callers downstream need not check. See
 /// `reference/thinning-custom-relay.md` (D7).
 fn event_out(event: rustic_applesauce::Event) -> Option<Event> {
-    let event: Event = serde_json::to_value(event)
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())?;
+    let tags = event
+        .tags
+        .into_iter()
+        .map(nostr::Tag::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let event = Event::new(
+        nostr::EventId::parse(&event.id).ok()?,
+        nostr::PublicKey::parse(&event.pubkey).ok()?,
+        nostr::Timestamp::from(event.created_at),
+        // Match Kind's serde_json::Value deserializer, including u16 truncation.
+        nostr::Kind::from(event.kind as u16),
+        tags,
+        event.content,
+        event.sig.parse().ok()?,
+    );
     event.verify().is_ok().then_some(event)
 }
 

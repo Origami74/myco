@@ -59,7 +59,7 @@ pub async fn import_site(
     manifest_event
         .verify()
         .map_err(|e| anyhow::anyhow!("manifest verification failed: {e}"))?;
-    let manifest = Manifest::from_event(manifest_event.clone())?;
+    let manifest = Manifest::from_event(manifest_event)?;
 
     let mut lookup = std::collections::HashMap::new();
     for (hash, bytes) in blobs_by_hash {
@@ -85,7 +85,7 @@ pub async fn import_site(
         present += 1;
     }
 
-    relay.publish(manifest_event).await?;
+    relay.publish(manifest.event).await?;
     Ok(SyncOutcome::Ready)
 }
 
@@ -110,12 +110,12 @@ pub async fn sync_site(
     manifest_event
         .verify()
         .map_err(|e| anyhow::anyhow!("fetched manifest verification failed: {e}"))?;
-    let manifest = Manifest::from_event(manifest_event.clone())?;
+    let manifest = Manifest::from_event(manifest_event)?;
 
     match fetch_blobs(blobs, source, &manifest, progress).await? {
         // All blobs verified+stored → activate by storing the signed manifest.
         SyncOutcome::Ready => {
-            relay.publish(manifest_event).await?;
+            relay.publish(manifest.event).await?;
             Ok(SyncOutcome::Ready)
         }
         other => Ok(other),
@@ -154,38 +154,42 @@ async fn fetch_blobs(
         "/apple-touch-icon.png",
         "/index.html",
     ];
-    let mut needed: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut needed: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for p in PRIORITY_PATHS {
         if let Some(hash) = manifest.paths.get(*p) {
-            if seen.insert(hash.clone()) {
-                needed.push(hash.clone());
+            if seen.insert(hash.as_str()) {
+                needed.push(hash.as_str());
             }
         }
     }
     for hash in manifest.blob_hashes() {
-        if seen.insert(hash.to_string()) {
-            needed.push(hash.to_string());
+        if seen.insert(hash) {
+            needed.push(hash);
         }
     }
     let total = needed.len();
     let mut present = 0usize;
     progress(present, total);
 
-    // Where to look online: the manifest's own hints, then the servers the
-    // author lists — an app published only to its author's Blossom is found.
     let mut servers = manifest.servers.clone();
-    for server in source.author_servers(&manifest.author).await {
-        if !servers.contains(&server) {
-            servers.push(server);
-        }
-    }
+    let mut discovered_author_servers = false;
 
     for hash in &needed {
         if blobs.has(hash).await {
             present += 1;
             progress(present, total);
             continue;
+        }
+        // Discover only on the first cache miss, once per sync (even if the
+        // author lists no servers). Keep manifest hints ahead of author hints.
+        if !discovered_author_servers {
+            for server in source.author_servers(&manifest.author).await {
+                if !servers.contains(&server) {
+                    servers.push(server);
+                }
+            }
+            discovered_author_servers = true;
         }
         // Retry each blob — a constrained mesh (BLE) link drops transiently, and
         // aborting the whole site on one hiccup is what made syncs read

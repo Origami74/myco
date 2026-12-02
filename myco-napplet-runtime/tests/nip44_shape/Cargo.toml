@@ -1,0 +1,13 @@
+[package]
+name = "nip44-shape-exact-source"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "harness.rs"
+
+[dependencies]
+base64 = "=0.22.1"
+
+[workspace]

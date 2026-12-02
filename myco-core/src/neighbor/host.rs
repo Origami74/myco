@@ -69,6 +69,8 @@ impl Asker for NoAsker {
 pub struct Neighbors {
     file: PathBuf,
     store: Mutex<Store>,
+    /// Every in-memory neighborhood mutation, even if it cannot be persisted.
+    pub(super) neighborhood_changes: tokio::sync::watch::Sender<()>,
     peers: Arc<dyn PeerDirectory>,
     asker: Arc<dyn Asker>,
     /// Neighborhood events and blobs, each in its scope.
@@ -125,6 +127,7 @@ impl Neighbors {
             file,
             writable,
             store: Mutex::new(s),
+            neighborhood_changes: tokio::sync::watch::channel(()).0,
             peers: seams.peers,
             asker: seams.asker,
             scoped: super::data::Scoped::open(data_dir, seams.scoped_stores, seams.scoped_blobs),
@@ -145,12 +148,32 @@ impl Neighbors {
     fn change<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
         let mut s = self.store.lock().unwrap();
         let out = f(&mut s);
+        // Publish under the store lock, before any persistence-only early
+        // return. A receiver that snapshots after subscribing cannot miss a
+        // change, including one made while it is reconciling.
+        self.neighborhood_changes.send_replace(());
+        self.save(&s);
+        out
+    }
+
+    /// Save under the store lock, honoring recovery's read-only protection.
+    fn save(&self, s: &Store) {
         if !self.writable {
             tracing::warn!("neighborhoods.json was not set aside; not saving over it");
-            return out;
+            return;
         }
-        if let Err(e) = store::save(&self.file, &s) {
+        if let Err(e) = store::save(&self.file, s) {
             tracing::warn!(error = %e, "could not save neighborhoods");
+        }
+    }
+
+    /// Mint one call's tokens together, saving only if at least one is new.
+    /// Keep directory callbacks and view construction outside this lock.
+    fn token_batch<T>(&self, napplet: &str, f: impl FnOnce(&mut store::Tokens) -> (T, bool)) -> T {
+        let mut s = self.store.lock().unwrap();
+        let (out, minted) = f(s.tokens.entry(napplet.to_string()).or_default());
+        if minted {
+            self.save(&s);
         }
         out
     }
@@ -170,8 +193,12 @@ impl Neighbors {
 
     /// `record` as `napplet` sees it, minting its tokens.
     fn view(&self, napplet: &str, record: &Record) -> Neighborhood {
-        let peers = self.peers.peers(record);
         let token = self.token_for(napplet, record.id);
+        self.view_with_token(record, token)
+    }
+
+    fn view_with_token(&self, record: &Record, token: String) -> Neighborhood {
+        let peers = self.peers.peers(record);
         Neighborhood {
             address: Some(address::format(&token, None)),
             id: token,
@@ -190,20 +217,6 @@ impl Neighbors {
                 .entry(napplet.to_string())
                 .or_default()
                 .neighborhood(id)
-        };
-        if minted {
-            self.change(|_| ());
-        }
-        token
-    }
-
-    fn peer_token_for(&self, napplet: &str, id: NeighborhoodId, peer: &str) -> String {
-        let (token, minted) = {
-            let mut s = self.store.lock().unwrap();
-            s.tokens
-                .entry(napplet.to_string())
-                .or_default()
-                .peer(id, peer)
         };
         if minted {
             self.change(|_| ());
@@ -391,6 +404,11 @@ impl Neighbors {
         });
     }
 
+    /// One carried neighborhood, without cloning unrelated records.
+    pub(super) fn record(&self, n: NeighborhoodId) -> Option<Record> {
+        self.store.lock().unwrap().get(n).cloned()
+    }
+
     /// The neighborhoods on this device, for the shell's own UI.
     pub fn records(&self) -> Vec<Record> {
         self.store.lock().unwrap().neighborhoods.clone()
@@ -472,7 +490,26 @@ impl NeighborHost for Neighbors {
     async fn list(&self, napplet: &NappletIdentity) -> Vec<Neighborhood> {
         let key = napplet_key(napplet);
         let records: Vec<Record> = self.store.lock().unwrap().neighborhoods.clone();
-        records.iter().map(|r| self.view(&key, r)).collect()
+        if records.is_empty() {
+            return Vec::new();
+        }
+        let tokens = self.token_batch(&key, |tokens| {
+            let mut minted = false;
+            let ids: Vec<_> = records
+                .iter()
+                .map(|r| {
+                    let (token, new) = tokens.neighborhood(r.id);
+                    minted |= new;
+                    token
+                })
+                .collect();
+            (ids, minted)
+        });
+        records
+            .iter()
+            .zip(tokens)
+            .map(|(r, token)| self.view_with_token(r, token))
+            .collect()
     }
 
     async fn peers(
@@ -482,21 +519,29 @@ impl NeighborHost for Neighbors {
     ) -> Result<Vec<Peer>, NeighborError> {
         let key = napplet_key(napplet);
         let record = self.granted(&key, neighborhood)?;
-        let nb_token = self.token_for(&key, record.id);
-        Ok(self
-            .peers
-            .peers(&record)
+        let peers = self.peers.peers(&record);
+        let (nb_token, peer_tokens) = self.token_batch(&key, |tokens| {
+            let (nb_token, mut minted) = tokens.neighborhood(record.id);
+            let ids: Vec<_> = peers
+                .iter()
+                .map(|p| {
+                    let (token, new) = tokens.peer(record.id, &p.key);
+                    minted |= new;
+                    token
+                })
+                .collect();
+            ((nb_token, ids), minted)
+        });
+        Ok(peers
             .into_iter()
-            .map(|p| {
-                let t = self.peer_token_for(&key, record.id, &p.key);
-                Peer {
-                    address: Some(address::format(&nb_token, Some(&t))),
-                    id: t,
-                    name: p.name,
-                    reachable: p.reachable,
-                    link: p.link,
-                    services: services(&record.offer),
-                }
+            .zip(peer_tokens)
+            .map(|(p, t)| Peer {
+                address: Some(address::format(&nb_token, Some(&t))),
+                id: t,
+                name: p.name,
+                reachable: p.reachable,
+                link: p.link,
+                services: services(&record.offer),
             })
             .collect())
     }
@@ -646,15 +691,15 @@ impl PeerDirectory for LinkPeers {
         };
         // Reachable when the link was in contact lately.
         links
-            .carrying(neighborhood.id)
+            .directory_peers(neighborhood.id)
             .into_iter()
             .map(|l| PeerView {
                 reachable: links.reachable(&l.id),
                 // A nearby peer's path is how it was last in reach.
                 link: l
                     .ephemeral
-                    .as_ref()
-                    .and_then(|_| links.last_direct(&l.id))
+                    .then(|| links.last_direct(&l.id))
+                    .flatten()
                     .map(|(_, reach)| reach.link_class()),
                 key: l.peer,
                 name: l.name,
@@ -743,6 +788,333 @@ mod tests {
         let nb = n.create(&app(napplet), new(name, false)).await.unwrap();
         asker.1.lock().unwrap().clear();
         nb
+    }
+
+    #[tokio::test]
+    async fn neighborhood_changes_survive_snapshots_bursts_and_failed_persistence() {
+        use super::super::extensions::NAPPLET_UPDATES;
+
+        let (mut n, _, _) = open(true);
+        let mut updates = n.neighborhood_changes.subscribe();
+        // A quarantined/read-only store still changes in memory. Its listeners
+        // must not depend on a successful write to neighborhoods.json.
+        n.writable = false;
+        let record = n.create_local("Club", false);
+        let _snapshot = n.records();
+        assert!(
+            updates.has_changed().unwrap(),
+            "snapshot must not consume changes"
+        );
+        updates.changed().await.unwrap();
+
+        // A burst may coalesce, but the final state and its version survive.
+        n.set_extension(record.id, NAPPLET_UPDATES, false, false);
+        n.set_extension(record.id, NAPPLET_UPDATES, false, true);
+        assert!(updates.has_changed().unwrap());
+        updates.changed().await.unwrap();
+        assert!(n
+            .records()
+            .into_iter()
+            .find(|r| r.id == record.id)
+            .expect("the mutated Club still exists")
+            .policy
+            .gets(NAPPLET_UPDATES));
+
+        // A write after a version was consumed and a snapshot taken must
+        // remain pending, even when a previous changed() wait was cancelled.
+        let _snapshot = n.records();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1), updates.changed(),)
+                .await
+                .is_err()
+        );
+        n.set_policy(record.id, 2, 2, false);
+        assert!(updates.has_changed().unwrap());
+        updates.changed().await.unwrap();
+        n.set_nearby(true);
+        assert!(updates.has_changed().unwrap());
+        updates.changed().await.unwrap();
+        n.adopt(&super::super::link::Shared {
+            id: NeighborhoodId::random(),
+            name: "Adopted".into(),
+        });
+        assert!(updates.has_changed().unwrap());
+        updates.changed().await.unwrap();
+        assert!(n.forget(record.id));
+        assert!(updates.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn list_batches_cold_tokens_and_keeps_warm_tokens_on_disk() {
+        let (n, asker, d) = open(true);
+        let records: Vec<_> = ["Third", "First", "Second"]
+            .map(|name| n.create_local(name, false))
+            .into_iter()
+            .collect();
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let cold = n.list(&app("chat")).await;
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        assert_eq!(
+            cold.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["Third", "First", "Second"]
+        );
+        assert!(cold.iter().all(|r| (r.peers, r.reachable) == (2, 1)));
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        assert_eq!(n.list(&app("chat")).await, cold);
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        let again = Neighbors::open(&d, seams(n.peers.clone(), asker));
+        assert_eq!(again.list(&app("chat")).await, cold);
+        for (listed, record) in cold.iter().zip(&records) {
+            let addr = listed.address.as_deref().unwrap();
+            assert_eq!(
+                again.resolve(&app("chat"), addr),
+                Some(Target {
+                    neighborhood: record.id,
+                    peer: None,
+                })
+            );
+            assert!(again.resolve(&app("map"), addr).is_none());
+        }
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn peers_batch_cold_tokens_and_resolve_after_reopen() {
+        let (n, asker, d) = open(true);
+        let nb = club(&n, &asker, "chat", "Club").await;
+        let id = n.records()[0].id;
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let cold = n.peers(&app("chat"), &nb.id).await.unwrap();
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        assert_eq!(cold.len(), 2);
+        assert_eq!(cold[0].name.as_deref(), Some("Bob"));
+        assert!(cold[0].reachable);
+        assert_eq!(cold[1].name, None);
+        assert!(!cold[1].reachable);
+        assert!(cold
+            .iter()
+            .all(|p| p.services == ["relay", "blossom"] && p.link.is_none()));
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        assert_eq!(n.peers(&app("chat"), &nb.id).await.unwrap(), cold);
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        let again = Neighbors::open(&d, seams(n.peers.clone(), asker));
+        assert_eq!(again.peers(&app("chat"), &nb.id).await.unwrap(), cold);
+        for (peer, key) in cold.iter().zip(["npub1bob", "npub1carol"]) {
+            let addr = peer.address.as_deref().unwrap();
+            assert_eq!(
+                again.resolve(&app("chat"), addr),
+                Some(Target {
+                    neighborhood: id,
+                    peer: Some(key.into()),
+                })
+            );
+            assert!(again.resolve(&app("map"), addr).is_none());
+        }
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    // A minimal thread-local subscriber keeps failure warnings observable without
+    // introducing another dev dependency. These tokio tests use current_thread.
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message<'a>(&'a mut Vec<String>);
+            impl tracing::field::Visit for Message<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0.push(format!("{value:?}"));
+                    }
+                }
+            }
+            if *event.metadata().level() == tracing::Level::WARN {
+                event.record(&mut Message(&mut self.0.lock().unwrap()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_failures_warn_once_and_keep_tokens_stable_in_memory() {
+        let (n, _, d) = open(true);
+        for name in ["First", "Second", "Third"] {
+            n.create_local(name, false);
+        }
+        let before = std::fs::read(&n.file).unwrap();
+        // A directory at the temp-file path deterministically fails real save I/O.
+        std::fs::create_dir(n.file.with_extension("json.tmp")).unwrap();
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(Warnings(warnings.clone()));
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let list = n.list(&app("chat")).await;
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        assert_eq!(*warnings.lock().unwrap(), ["could not save neighborhoods"]);
+        warnings.lock().unwrap().clear();
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let peers = n.peers(&app("chat"), &list[0].id).await.unwrap();
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        assert_eq!(*warnings.lock().unwrap(), ["could not save neighborhoods"]);
+        warnings.lock().unwrap().clear();
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        assert_eq!(n.list(&app("chat")).await, list);
+        assert_eq!(n.peers(&app("chat"), &list[0].id).await.unwrap(), peers);
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        assert!(warnings.lock().unwrap().is_empty());
+        assert!(n
+            .resolve(&app("chat"), peers[0].address.as_deref().unwrap())
+            .is_some());
+        assert_eq!(std::fs::read(&n.file).unwrap(), before);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_minting_respects_failed_recovery_readonly_protection() {
+        let d = dir();
+        let file = store::path(&d);
+        std::fs::write(&file, b"{not json").unwrap();
+        std::fs::create_dir_all(file.with_extension("json.bad").join("keep")).unwrap();
+        let asker = Arc::new(Answer(AtomicBool::new(true), Mutex::new(Vec::new())));
+        let peers = Arc::new(Fixed(vec![PeerView {
+            key: "npub1bob".into(),
+            name: None,
+            reachable: true,
+            link: None,
+        }]));
+        let n = Neighbors::open(&d, seams(peers, asker));
+        assert!(!n.writable);
+        for name in ["First", "Second"] {
+            n.create_local(name, false);
+        }
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(Warnings(warnings.clone()));
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let list = n.list(&app("chat")).await;
+        assert_eq!(
+            *warnings.lock().unwrap(),
+            ["neighborhoods.json was not set aside; not saving over it"]
+        );
+        warnings.lock().unwrap().clear();
+        let peers = n.peers(&app("chat"), &list[0].id).await.unwrap();
+        assert_eq!(
+            *warnings.lock().unwrap(),
+            ["neighborhoods.json was not set aside; not saving over it"]
+        );
+        warnings.lock().unwrap().clear();
+        assert_eq!(n.list(&app("chat")).await, list);
+        assert_eq!(n.peers(&app("chat"), &list[0].id).await.unwrap(), peers);
+        assert!(warnings.lock().unwrap().is_empty());
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"{not json");
+        assert!(file.with_extension("json.bad").join("keep").exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_enumerations_and_invalid_scopes_do_not_save() {
+        let (mut n, _, d) = open(true);
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        assert!(n.list(&app("chat")).await.is_empty());
+        assert!(
+            n.store.lock().unwrap().tokens.is_empty(),
+            "empty lists must not add napplet state"
+        );
+        assert_eq!(
+            n.peers(&app("chat"), "unknown").await,
+            Err(NeighborError::NotFound)
+        );
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        let record = n.create_local("Club", false);
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let token = n.token_for(&napplet_key(&app("chat")), record.id);
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        n.peers = Arc::new(Fixed(Vec::new()));
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        assert!(n.peers(&app("chat"), &token).await.unwrap().is_empty());
+        assert_eq!(n.token_for(&napplet_key(&app("chat")), record.id), token);
+        assert_eq!(
+            n.peers(&app("map"), &token).await,
+            Err(NeighborError::NotFound)
+        );
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_batches_keep_existing_tokens_and_scope_peers_to_neighborhoods() {
+        let (mut n, _, d) = open(true);
+        let first = n.create_local("First", false);
+        n.create_local("Second", false);
+        n.create_local("Third", false);
+        let key = napplet_key(&app("chat"));
+        let seed = n.token_for(&key, first.id);
+        let peer_seed = n.change(|s| s.tokens.get_mut(&key).unwrap().peer(first.id, "npub1bob").0);
+        let bob = PeerView {
+            key: "npub1bob".into(),
+            name: Some("Bob".into()),
+            reachable: true,
+            link: Some(LinkClass::Local),
+        };
+        n.peers = Arc::new(Fixed(vec![
+            bob.clone(),
+            bob,
+            PeerView {
+                key: "npub1carol".into(),
+                name: None,
+                reachable: false,
+                link: None,
+            },
+        ]));
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let list = n.list(&app("chat")).await;
+        assert_eq!(list[0].id, seed);
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let peers = n.peers(&app("chat"), &seed).await.unwrap();
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[0].id, peer_seed);
+        assert_eq!(peers[0], peers[1]);
+        assert_eq!(peers[0].link, Some(LinkClass::Local));
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        let second = n.peers(&app("chat"), &list[1].id).await.unwrap();
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        assert_ne!(second[0].id, peer_seed);
+        let forged = address::format(&list[1].id, Some(&peer_seed));
+        assert!(n.resolve(&app("chat"), &forged).is_none());
+        let mut upgraded = app("chat");
+        upgraded.identity_hash = "new-hash".into();
+        store::SAVE_ATTEMPTS.with(|count| count.set(0));
+        assert_eq!(n.list(&upgraded).await, list);
+        assert_eq!(n.peers(&upgraded, &seed).await.unwrap(), peers);
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 0);
+        let mut other_author = app("chat");
+        other_author.author = "b".repeat(64);
+        assert!(n
+            .resolve(&other_author, peers[0].address.as_deref().unwrap())
+            .is_none());
+        assert_eq!(
+            n.peers(&other_author, &seed).await,
+            Err(NeighborError::NotFound)
+        );
+        let others = n.list(&other_author).await;
+        assert!(others.iter().zip(&list).all(|(a, b)| a.id != b.id));
+        assert_eq!(store::SAVE_ATTEMPTS.with(|count| count.get()), 1);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[tokio::test]

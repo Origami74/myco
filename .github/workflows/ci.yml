@@ -84,6 +84,9 @@ jobs:
           npm install playwright@1
           npx playwright install --with-deps chromium
 
+      - name: Gamepad scheduling
+        run: node --test myco-napplet-runtime/tests/browser/gamepad-scheduling.mjs
+
       - name: Gamepad binding and projection
         run: node myco-napplet-runtime/tests/browser/gamepad.mjs "$RUNNER_TEMP/pw/node_modules/playwright/index.mjs"
 

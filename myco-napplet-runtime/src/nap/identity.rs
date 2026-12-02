@@ -79,18 +79,24 @@ async fn get_p_tags(ctx: &NapContext, message: &Envelope, kind: Kind) -> Envelop
         .await
         .ok()
         .and_then(|events| events.into_iter().max_by_key(|e| e.created_at));
-    let mut seen = std::collections::HashSet::new();
+    // Store normalized keys inline rather than allocating two strings per tag.
+    // Keep the existing byte-length/ASCII-only rules, including non-hex values.
+    let mut seen = std::collections::HashSet::<[u8; 64]>::new();
     let pubkeys: Vec<serde_json::Value> = newest
         .map(|event| {
             event
                 .tags
                 .iter()
                 .filter_map(|t| match t.as_slice() {
-                    [k, v, ..] if k == "p" && v.len() == 64 => Some(v.to_ascii_lowercase()),
+                    [k, v, ..] if k == "p" && v.len() == 64 => {
+                        let mut key = [0; 64];
+                        key.copy_from_slice(v.as_bytes());
+                        key.make_ascii_lowercase();
+                        seen.insert(key)
+                            .then(|| serde_json::Value::String(v.to_ascii_lowercase()))
+                    }
                     _ => None,
                 })
-                .filter(|v| seen.insert(v.clone()))
-                .map(serde_json::Value::String)
                 .collect()
         })
         .unwrap_or_default();

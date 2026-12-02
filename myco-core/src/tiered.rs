@@ -221,6 +221,18 @@ impl BlobStore for TieredBlobs {
         self.kept.get(sha256_hex).await
     }
 
+    async fn get_range(
+        &self,
+        sha256_hex: &str,
+        offset: u64,
+        length: u64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self.cache.get_range(sha256_hex, offset, length).await? {
+            return Ok(Some(bytes));
+        }
+        self.kept.get_range(sha256_hex, offset, length).await
+    }
+
     async fn size(&self, sha256_hex: &str) -> anyhow::Result<Option<u64>> {
         if let Some(size) = self.cache.size(sha256_hex).await? {
             return Ok(Some(size));
@@ -256,6 +268,46 @@ mod tests {
             .custom_created_at(Timestamp::from(t))
             .sign_with_keys(keys)
             .unwrap()
+    }
+
+    struct RangeOnly(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl BlobStore for RangeOnly {
+        async fn has(&self, _: &str) -> bool {
+            true
+        }
+        async fn get(&self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            anyhow::bail!("full read must not be used for a range")
+        }
+        async fn get_range(
+            &self,
+            _: &str,
+            offset: u64,
+            length: u64,
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            assert_eq!((offset, length), (2, 3));
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(b"234".to_vec()))
+        }
+        async fn put(&self, _: &[u8]) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        async fn wipe(&self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_reads_forward_to_kept_without_full_reads() {
+        let kept = Arc::new(RangeOnly(std::sync::atomic::AtomicUsize::new(0)));
+        let cache = Arc::new(BlobCache::scratch(8_000));
+        let view = TieredBlobs::new(kept.clone(), cache, Tier::Kept);
+        assert_eq!(
+            view.get_range(&"a".repeat(64), 2, 3).await.unwrap(),
+            Some(b"234".to_vec())
+        );
+        assert_eq!(kept.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     fn views() -> (Arc<RelayStore>, Arc<EventCache>, TieredRelay, TieredRelay) {

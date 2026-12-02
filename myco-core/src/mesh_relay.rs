@@ -315,17 +315,49 @@ async fn handle_ws(socket: WebSocket, hub: Arc<RelayHub>) {
     }
 }
 
-/// Handle one client frame, mutating `subs` and returning the frames to send back.
+/// Owned replies: retain queried events, but encode only the next frame the
+/// socket is ready to send. Dropping this iterator after a failed send leaves
+/// the remaining backlog (and EOSE) unencoded.
+enum ReplyFrames {
+    Single(Option<String>),
+    Backlog {
+        sub_id: Option<String>,
+        events: std::vec::IntoIter<Event>,
+    },
+}
+
+impl Iterator for ReplyFrames {
+    type Item = String;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(frame) => frame.take(),
+            Self::Backlog { sub_id, events } => {
+                let id = sub_id.as_ref()?;
+                if let Some(event) = events.next() {
+                    Some(serde_json::json!(["EVENT", id, event]).to_string())
+                } else {
+                    sub_id
+                        .take()
+                        .map(|id| serde_json::json!(["EOSE", id]).to_string())
+                }
+            }
+        }
+    }
+}
+
+/// Handle one client frame, registering subscriptions before returning lazy
+/// frames to send back. Replies own their data and borrow no connection state.
 async fn handle_client_frame(
     text: &str,
     hub: &Arc<RelayHub>,
     subs: &mut HashMap<String, Vec<Filter>>,
-) -> Vec<String> {
+) -> ReplyFrames {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return Vec::new();
+        return ReplyFrames::Single(None);
     };
     let Some(array) = value.as_array() else {
-        return Vec::new();
+        return ReplyFrames::Single(None);
     };
     match array.first().and_then(|v| v.as_str()) {
         Some("REQ") => {
@@ -350,45 +382,46 @@ async fn handle_client_frame(
             // Keep the subscription open so matching new events stream live.
             subs.insert(sub_id.clone(), filters);
 
-            let mut replies: Vec<String> = events
-                .iter()
-                .map(|e| serde_json::json!(["EVENT", sub_id, e]).to_string())
-                .collect();
-            replies.push(serde_json::json!(["EOSE", sub_id]).to_string());
-            replies
+            ReplyFrames::Backlog {
+                sub_id: Some(sub_id),
+                events: events.into_iter(),
+            }
         }
         Some("EVENT") => {
             let Some(event_value) = array.get(1) else {
-                return Vec::new();
+                return ReplyFrames::Single(None);
             };
             let Ok(event) = serde_json::from_value::<Event>(event_value.clone()) else {
-                return Vec::new();
+                return ReplyFrames::Single(None);
             };
             let id = event.id.to_hex();
             if event.verify().is_err() {
-                return vec![
+                return ReplyFrames::Single(Some(
                     serde_json::json!(["OK", id, false, "invalid: bad signature"]).to_string(),
-                ];
+                ));
             }
             // An in-app client's publish is this device's own and is kept.
-            match hub.accept_unforwarded(event).await {
-                Ok(true) => vec![serde_json::json!(["OK", id, true, ""]).to_string()],
+            let reply = match hub.accept_unforwarded(event).await {
+                Ok(true) => serde_json::json!(["OK", id, true, ""]).to_string(),
                 // Duplicate: still an accepted outcome per NIP-01.
-                Ok(false) => vec![serde_json::json!(["OK", id, true, "duplicate:"]).to_string()],
-                Err(e) => {
-                    vec![serde_json::json!(["OK", id, false, format!("error: {e}")]).to_string()]
-                }
-            }
+                Ok(false) => serde_json::json!(["OK", id, true, "duplicate:"]).to_string(),
+                Err(e) => serde_json::json!(["OK", id, false, format!("error: {e}")]).to_string(),
+            };
+            ReplyFrames::Single(Some(reply))
         }
         Some("CLOSE") => {
             if let Some(sub_id) = array.get(1).and_then(|v| v.as_str()) {
                 subs.remove(sub_id);
             }
-            Vec::new()
+            ReplyFrames::Single(None)
         }
-        _ => Vec::new(),
+        _ => ReplyFrames::Single(None),
     }
 }
+
+#[cfg(test)]
+#[path = "mesh_relay_backlog_tests.rs"]
+pub(crate) mod backlog_tests;
 
 #[cfg(test)]
 mod tests {

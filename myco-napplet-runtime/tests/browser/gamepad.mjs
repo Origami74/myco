@@ -135,6 +135,37 @@ try {
     const pads = napplet.gamepad.getGamepads(); pads[1].axes[0] = 123;
     return napplet.gamepad.getGamepads()[1].axes[0];
   }), 0.75);
+  // Connected idle still samples every frame, but does not build/serialize snapshots.
+  const connectedIdle = await page.evaluate(async () => {
+    const stringify = JSON.stringify, from = Array.from;
+    const native = Object.getOwnPropertyDescriptor(navigator, 'getGamepads');
+    let serializations = 0, conversions = 0, reads = 0;
+    JSON.stringify = function (...args) { serializations++; return stringify.apply(this, args); };
+    Array.from = function (...args) { conversions++; return from.apply(this, args); };
+    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value() {
+      reads++; return native.value.call(this);
+    } });
+    try {
+      for (let i = 0; i < 10; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+      return { serializations, conversions, reads };
+    } finally {
+      JSON.stringify = stringify; Array.from = from;
+      Object.defineProperty(navigator, 'getGamepads', native);
+    }
+  });
+  assert.equal(connectedIdle.serializations, 0);
+  assert.equal(connectedIdle.conversions, 0);
+  assert.ok(connectedIdle.reads >= 9, 'connected controller remains sampled every display frame');
+  console.log('Connected idle:', connectedIdle);
+  const beforeMutation = await child.evaluate(() => states.length);
+  await page.evaluate(() => { testPads[1].timestamp = 43; });
+  await child.waitForFunction(() => napplet.gamepad.getGamepads()[1].timestamp === 43);
+  assert.equal(await child.evaluate(() => states.length), beforeMutation + 1);
+  await page.evaluate(() => { testPads[1].axes[0] = -0.25; testPads[1].buttons[0].value = 0.5; });
+  await child.waitForFunction(() => napplet.gamepad.getGamepads()[1].axes[0] === -0.25 &&
+    napplet.gamepad.getGamepads()[1].buttons[0].value === 0.5);
+  assert.equal(pads[1].timestamp, 42);
+  assert.equal(pads[1].axes[0], 0.75, 'earlier snapshot stays detached');
   // Repeated subscription must force a fresh snapshot even with no input change.
   const beforeRepeat = await child.evaluate(() => states.length);
   await child.evaluate(() => parent.postMessage({ type: 'gamepad.subscribe' }, '*'));

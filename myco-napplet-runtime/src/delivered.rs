@@ -82,15 +82,15 @@ impl Filter {
         }
     }
 
-    fn indexes(&self, item: &[u8; 32]) -> impl Iterator<Item = u64> + '_ {
+    fn indexes(&self, item: &[u8; 32]) -> impl Iterator<Item = u64> + 'static {
         let h1 = self.keys.0.hash_one(item);
         let h2 = self.keys.1.hash_one(item) | 1;
-        (0..self.hashes as u64).map(move |i| h1.wrapping_add(i.wrapping_mul(h2)) % self.num_bits)
+        let num_bits = self.num_bits;
+        (0..self.hashes as u64).map(move |i| h1.wrapping_add(i.wrapping_mul(h2)) % num_bits)
     }
 
     fn insert(&mut self, item: &[u8; 32]) {
-        let idx: Vec<u64> = self.indexes(item).collect();
-        for i in idx {
+        for i in self.indexes(item) {
             self.bits[(i / 64) as usize] |= 1 << (i % 64);
         }
         self.count += 1;

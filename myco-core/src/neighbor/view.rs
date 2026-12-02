@@ -94,7 +94,8 @@ pub struct PendingView {
 }
 
 pub fn build(records: &[Record], links: &Links, nearby_on: bool) -> NeighborhoodsView {
-    let all = links.all();
+    // Owned snapshot: the saved-store mutex is released before reachable().
+    let all = links.shell_links();
     let nearby_id = super::nearby::id();
     let peers = all
         .iter()
@@ -107,7 +108,7 @@ pub fn build(records: &[Record], links: &Links, nearby_on: bool) -> Neighborhood
             reachable: links.reachable(&l.id),
             neighborhoods: l.neighborhoods.iter().map(|id| id.to_hex()).collect(),
             link_id: Some(l.id.clone()),
-            nearby: l.ephemeral.is_some(),
+            nearby: l.ephemeral,
         })
         .collect();
     NeighborhoodsView {
@@ -148,13 +149,13 @@ pub fn build(records: &[Record], links: &Links, nearby_on: bool) -> Neighborhood
                         name: p.name.clone(),
                     })
                     .collect(),
-                ephemeral: l.ephemeral.is_some(),
+                ephemeral: l.ephemeral,
             })
             .collect(),
         nearby: NearbyView {
             on: nearby_on,
             id: nearby_id.to_hex(),
-            peers: all.iter().filter(|l| l.ephemeral.is_some()).count(),
+            peers: all.iter().filter(|l| l.ephemeral).count(),
             // Filled in by the runtime, which holds it.
             secret: String::new(),
         },

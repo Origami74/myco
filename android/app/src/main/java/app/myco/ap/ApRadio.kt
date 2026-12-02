@@ -136,6 +136,8 @@ class ApRadio private constructor(private val context: Context) {
     private var enabled = true
     private var browseListener: NsdManager.DiscoveryListener? = null
     private var advert: NsdManager.RegistrationListener? = null
+    /** One owned retry, cancelled when discovery is disabled or Wi-Fi is lost. */
+    private val advertRetry = Runnable { startAdvert() }
     private var ssid: String? = null
 
     /** Pins this lane's UDP transport socket to the current Wi-Fi [Network] —
@@ -346,10 +348,11 @@ class ApRadio private constructor(private val context: Context) {
      *  registration time, before mesh is necessarily on. A dial that lands on
      *  a closed port simply goes unanswered until the node is up. */
     private fun startAdvert() {
-        if (advert != null || wifiNets.isEmpty()) return
+        handler.removeCallbacks(advertRetry)
+        if (!enabled || advert != null || wifiNets.isEmpty()) return
         val npub = ownNpub()
         if (npub.isEmpty()) {
-            handler.postDelayed({ startAdvert() }, ADVERT_RETRY_MS)
+            scheduleAdvertRetry()
             return
         }
         val info = NsdServiceInfo().apply {
@@ -362,14 +365,20 @@ class ApRadio private constructor(private val context: Context) {
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(registered: NsdServiceInfo) {
-                Log.i(TAG, "advert up: ${registered.serviceName} $SERVICE_TYPE:$LAN_UDP_PORT")
+                handler.post {
+                    if (advert !== this) return@post
+                    Log.i(TAG, "advert up: ${registered.serviceName} $SERVICE_TYPE:$LAN_UDP_PORT")
+                }
             }
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                Log.w(TAG, "advert failed ($errorCode); retrying")
                 handler.post {
-                    if (advert === this) advert = null
-                    handler.postDelayed({ startAdvert() }, ADVERT_RETRY_MS)
+                    // Listener identity is this registration's generation. An old
+                    // callback must not affect a newer advert or its retry timer.
+                    if (advert !== this) return@post
+                    Log.w(TAG, "advert failed ($errorCode); retrying")
+                    advert = null
+                    scheduleAdvertRetry()
                 }
             }
 
@@ -384,11 +393,19 @@ class ApRadio private constructor(private val context: Context) {
             .onFailure {
                 Log.w(TAG, "advert registration threw", it)
                 advert = null
-                handler.postDelayed({ startAdvert() }, ADVERT_RETRY_MS)
+                scheduleAdvertRetry()
             }
     }
 
+    private fun scheduleAdvertRetry() {
+        handler.removeCallbacks(advertRetry)
+        if (enabled && wifiNets.isNotEmpty()) {
+            handler.postDelayed(advertRetry, ADVERT_RETRY_MS)
+        }
+    }
+
     private fun stopAdvert() {
+        handler.removeCallbacks(advertRetry)
         advert?.let { runCatching { nsd.unregisterService(it) } }
         advert = null
     }

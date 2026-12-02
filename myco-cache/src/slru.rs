@@ -47,7 +47,10 @@ struct Meta {
 /// The index. Not thread-safe on its own; the caches hold it in a mutex.
 #[derive(Default)]
 pub struct Slru {
+    #[cfg(not(test))]
     entries: HashMap<[u8; 32], Meta>,
+    #[cfg(test)]
+    entries: HashMap<[u8; 32], Meta, tests::CountingBuildHasher>,
     probation: BTreeMap<u64, [u8; 32]>,
     protected: BTreeMap<u64, [u8; 32]>,
     /// Entries that expire, by `(expiry, key)`, so the sweep and the "anything
@@ -130,12 +133,20 @@ impl Slru {
 
     /// Record an access. A probation entry's first access moves it to the
     /// young end of probation; its second promotes it to protected. A
-    /// protected entry moves to the young end. Returns whether `key` is held.
+    /// protected entry moves to the young end. Reading that end again is a
+    /// no-op: its order is unchanged, so it need not dirty a full snapshot.
+    /// Returns whether `key` is held.
     pub fn touch(&mut self, key: &[u8; 32]) -> bool {
-        let Some(meta) = self.entries.get(key).copied() else {
+        let Some(meta) = self.entries.get_mut(key) else {
             return false;
         };
-        let tick = self.tick();
+        if meta.segment == Segment::Protected
+            && self.protected.last_key_value().map(|(_, key)| key) == Some(key)
+        {
+            return true;
+        }
+        self.next_tick += 1;
+        let tick = self.next_tick;
         let promote = match meta.segment {
             Segment::Probation => {
                 self.probation.remove(&meta.tick);
@@ -157,15 +168,9 @@ impl Slru {
             self.probation.insert(tick, *key);
             Segment::Probation
         };
-        self.entries.insert(
-            *key,
-            Meta {
-                tick,
-                segment,
-                hits: meta.hits.saturating_add(1),
-                ..meta
-            },
-        );
+        meta.tick = tick;
+        meta.segment = segment;
+        meta.hits = meta.hits.saturating_add(1);
         self.dirty = true;
         if promote {
             self.rebalance();
@@ -240,6 +245,12 @@ impl Slru {
             out.push(key);
         }
         out
+    }
+
+    /// Count keys whose expiry is at or before `now`, without allocating or
+    /// changing the index. Visits only the due entries in the expiry index.
+    pub fn expired_count(&self, now: u64) -> usize {
+        self.expiring.range(..=(now, [u8::MAX; 32])).count()
     }
 
     /// Keys whose expiry is at or before `now`. Not removed; the caller
@@ -378,9 +389,292 @@ pub fn write_snapshot(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::collections::hash_map::{DefaultHasher, RandomState};
+    use std::hash::{BuildHasher, Hasher};
+
+    // Count completed hashes, not elapsed time or collision-dependent probes.
+    // Thread-local accounting isolates tests running on different threads. The
+    // wrapper delegates hashing to RandomState and exists only in test builds.
+    thread_local! {
+        static HASHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Default)]
+    pub(super) struct CountingBuildHasher(RandomState);
+
+    pub(super) struct CountingHasher(DefaultHasher);
+
+    impl BuildHasher for CountingBuildHasher {
+        type Hasher = CountingHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            CountingHasher(self.0.build_hasher())
+        }
+    }
+
+    impl Hasher for CountingHasher {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.write(bytes);
+        }
+
+        fn finish(&self) -> u64 {
+            HASHES.with(|count| count.set(count.get() + 1));
+            self.0.finish()
+        }
+    }
+
+    #[test]
+    fn touch_hashes_a_held_key_once() {
+        let mut s = Slru::new(1000);
+        assert!(s.insert(k(7), 10, Some(100)));
+        // First probation hit, promotion, then two older protected refreshes.
+        // The budget deliberately avoids demotion, which needs its own lookup.
+        for expected_segment in [
+            Segment::Probation,
+            Segment::Protected,
+            Segment::Protected,
+            Segment::Protected,
+        ] {
+            if expected_segment == Segment::Protected
+                && s.entries[&k(7)].segment == Segment::Protected
+            {
+                // Make k(7) older so this access must still reorder and dirty.
+                s.insert(k(9), 10, None);
+                s.touch(&k(9));
+                s.touch(&k(9));
+            }
+            s.take_dirty();
+            let tick = s.next_tick;
+            HASHES.with(|count| count.set(0));
+            assert!(s.touch(&k(7)));
+            assert_eq!(
+                HASHES.with(Cell::get),
+                1,
+                "a non-demoting hit should not rehash to update metadata"
+            );
+            assert_eq!(s.entries[&k(7)].segment, expected_segment);
+            assert_eq!(s.next_tick, tick + 1);
+            assert!(s.take_dirty());
+            assert_eq!(s.bytes(), s.len() as u64 * 10);
+            assert_eq!(s.expired(100), vec![k(7)]);
+        }
+        let before = s.encode();
+        let tick = s.next_tick;
+        HASHES.with(|count| count.set(0));
+        assert!(!s.touch(&k(8)));
+        assert_eq!(HASHES.with(Cell::get), 1);
+        assert_eq!(s.next_tick, tick);
+        assert_eq!(s.encode(), before);
+        assert!(!s.take_dirty());
+    }
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    thread_local! {
+        // Only count this test thread, and only while the query runs.
+        static ALLOCATION_REQUESTS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct CountingAllocator;
+
+    fn count_allocation() {
+        ALLOCATION_REQUESTS.with(|requests| {
+            if let Some(count) = requests.get() {
+                requests.set(Some(count + 1));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count_allocation();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count_allocation();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            count_allocation();
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
 
     fn k(n: u8) -> [u8; 32] {
         [n; 32]
+    }
+
+    #[test]
+    fn repeated_newest_protected_reads_do_not_dirty_snapshots() {
+        let mut s = Slru::new(1_000_000);
+        for n in 1..=200 {
+            s.insert(k(n), 10, Some(500));
+        }
+        // Both probation hits remain meaningful, even for the newest entry.
+        s.take_dirty();
+        assert!(s.touch(&k(200)));
+        assert!(s.take_dirty(), "first access must persist its hit count");
+        assert!(s.touch(&k(200)));
+        assert!(s.take_dirty(), "second access must persist promotion");
+        let snapshot = s.encode();
+        let tick = s.next_tick;
+        for _ in 0..1_000 {
+            HASHES.with(|count| count.set(0));
+            assert!(s.touch(&k(200)));
+            assert_eq!(HASHES.with(Cell::get), 1, "MRU reads still use one lookup");
+            assert!(
+                !s.take_dirty(),
+                "reading the newest protected entry must not schedule a full snapshot write"
+            );
+        }
+        assert_eq!(s.encode(), snapshot);
+        assert_eq!(s.next_tick, tick, "a no-op must not consume recency ticks");
+        assert_eq!(s.bytes(), 2_000);
+        assert_eq!(s.expired(500).len(), 200);
+    }
+
+    #[test]
+    fn protected_refresh_still_changes_eviction_order() {
+        let mut s = Slru::new(100);
+        for n in 1..=3 {
+            s.insert(k(n), 10, None);
+            s.touch(&k(n));
+            s.touch(&k(n));
+        }
+        s.take_dirty();
+        assert!(s.touch(&k(1)), "refresh an older protected entry");
+        assert!(s.take_dirty());
+        assert_eq!(
+            s.protected.values().copied().collect::<Vec<_>>(),
+            vec![k(2), k(3), k(1)]
+        );
+        assert!(s.touch(&k(1)));
+        assert!(!s.take_dirty());
+        // A new probation entry must not make the protected MRU meaningful.
+        s.insert(k(4), 10, None);
+        s.take_dirty();
+        assert!(s.touch(&k(1)));
+        assert!(!s.take_dirty());
+        assert!(!s.touch(&k(99)));
+        assert!(!s.take_dirty());
+        // Lowering the cap still demotes the oldest protected entries.
+        s.set_limit(30);
+        assert_eq!(s.evict_over_limit(), vec![k(4)]);
+        assert_eq!(s.evict_to(10), vec![k(2), k(3)]);
+        assert!(s.contains(&k(1)));
+    }
+
+    #[test]
+    fn snapshot_reload_keeps_hot_protected_reads_clean() {
+        let dir = std::env::temp_dir().join(format!("myco-slru-hot-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.bin");
+        let mut s = Slru::new(1_000);
+        s.insert(k(1), 10, Some(500));
+        s.touch(&k(1));
+        s.touch(&k(1));
+        write_snapshot(&path, &s.encode()).unwrap();
+        let mut back = Slru::load(&path, 1_000).unwrap();
+        assert!(back.touch(&k(1)));
+        assert!(!back.take_dirty());
+        assert_eq!(back.encode(), s.encode());
+        assert_eq!(back.expired(500), vec![k(1)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expired_count_does_not_allocate_for_many_due_entries() {
+        let mut s = Slru::new(u64::MAX);
+        for n in 0..4096u64 {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&n.to_le_bytes());
+            s.insert(key, 1, Some(50));
+        }
+        s.insert([255; 32], 1, Some(51));
+        s.take_dirty();
+
+        ALLOCATION_REQUESTS.with(|requests| requests.set(Some(0)));
+        let count = std::hint::black_box(s.expired_count(std::hint::black_box(50)));
+        let requests = ALLOCATION_REQUESTS.with(|requests| requests.replace(None).unwrap());
+
+        assert_eq!(count, 4096);
+        assert_eq!(
+            requests, 0,
+            "counting expiry must not allocate or reallocate"
+        );
+        assert_eq!(s.len(), 4097, "counting must not remove entries");
+        assert!(!s.take_dirty(), "counting must not dirty the index");
+    }
+
+    #[test]
+    fn expired_count_includes_boundary_keys_and_max_timestamp() {
+        let mut s = Slru::new(100);
+        assert_eq!(s.expired_count(u64::MAX), 0);
+        s.insert(k(1), 1, Some(0));
+        s.insert(k(0), 1, Some(50));
+        s.insert(k(255), 1, Some(50));
+        s.insert(k(2), 1, Some(51));
+        s.insert(k(3), 1, None);
+        s.insert(k(4), 1, Some(u64::MAX));
+        s.insert(k(254), 1, Some(u64::MAX));
+
+        for now in [0, 49, 50, 51, u64::MAX - 1] {
+            assert_eq!(s.expired_count(now), s.expired(now).len(), "at {now}");
+        }
+        assert_eq!(s.expired_count(0), 1);
+        assert_eq!(s.expired_count(49), 1);
+        assert_eq!(s.expired_count(50), 3);
+        // Unlike expired(), counting does not need to add one to `now`.
+        assert_eq!(s.expired_count(u64::MAX), 6);
+    }
+
+    #[test]
+    fn expired_count_tracks_remove_clear_and_eviction() {
+        let mut s = Slru::new(100);
+        s.insert(k(1), 10, Some(50));
+        s.insert(k(2), 10, Some(50));
+        s.insert(k(3), 10, None);
+        assert_eq!(s.expired_count(50), 2);
+        assert_eq!(s.remove(&k(1)), Some(10));
+        assert_eq!(s.expired_count(50), 1);
+        assert_eq!(s.remove(&k(1)), None);
+        assert_eq!(s.expired_count(50), 1);
+        assert_eq!(s.evict_to(10), vec![k(2)]);
+        assert_eq!(s.expired_count(u64::MAX), 0);
+        s.insert(k(4), 10, Some(50));
+        assert_eq!(s.expired_count(50), 1);
+        s.clear();
+        assert_eq!(s.expired_count(u64::MAX), 0);
+    }
+
+    #[test]
+    fn expired_count_tracks_absorb_without_duplicating_or_replacing_expiry() {
+        let mut snap = Slru::new(100);
+        snap.insert(k(1), 10, Some(50));
+        let mut newer = Slru::new(100);
+        newer.insert(k(1), 10, Some(500));
+        newer.insert(k(2), 10, Some(50));
+        newer.insert(k(3), 10, Some(500));
+        newer.insert(k(4), 10, None);
+        // Include an entry in the newer protected segment as well.
+        newer.touch(&k(2));
+        newer.touch(&k(2));
+        snap.absorb(&newer);
+        assert_eq!(snap.expired_count(50), 2);
+        assert_eq!(snap.expired_count(500), 3);
+        assert_eq!(snap.expired_count(u64::MAX), 3);
+        assert_eq!(snap.expired_count(50), snap.expired(50).len());
+        assert_eq!(newer.expired_count(50), 1, "absorb leaves its source alone");
     }
 
     #[test]

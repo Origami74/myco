@@ -70,6 +70,7 @@ object NearbyBeacon {
 
         val poll = object : Runnable {
             override fun run() {
+                if (!BleRadio.running) return
                 var next = EVERY_MS
                 // No radio, no advert: nothing to read. A radio built later
                 // gets the current secret within one interval; the one it
@@ -87,7 +88,15 @@ object NearbyBeacon {
                 handler.postDelayed(this, next)
             }
         }
-        handler.post(poll)
+        // Serialize wake-ups and timer cancellation on the beacon thread. Read
+        // the live state there: a radio may have been replaced since the signal.
+        val refresh = Runnable {
+            handler.removeCallbacks(poll)
+            if (BleRadio.running) handler.post(poll)
+        }
+        BleRadio.onRunningChanged = { handler.post(refresh) }
+        // Subscribe before checking, so startup cannot miss a new radio.
+        handler.post(refresh)
 
         // Lifecycle observers are added on the main thread; registration
         // replays the current state.
@@ -96,8 +105,7 @@ object NearbyBeacon {
                 override fun onStart(owner: LifecycleOwner) {
                     foreground = true
                     // Back on screen: read now rather than after a slow wait.
-                    handler.removeCallbacks(poll)
-                    handler.post(poll)
+                    handler.post(refresh)
                 }
 
                 override fun onStop(owner: LifecycleOwner) {

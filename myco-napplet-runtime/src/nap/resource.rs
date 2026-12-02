@@ -161,31 +161,38 @@ async fn bytes(ctx: &NapContext, session: &Session, message: &Envelope) -> Envel
     }
 }
 
+/// Validate before borrowing the strings for processing. Scan types before
+/// the size cap: even an oversized batch must report a non-string first.
+fn batch_urls<'a>(
+    message: &'a Envelope,
+    missing: &'static str,
+) -> Result<impl ExactSizeIterator<Item = &'a str>, Failure> {
+    let items = message
+        .field("urls")
+        .and_then(|v| v.as_array())
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| Failure::new("invalid-request", missing))?;
+    if items.iter().any(|item| !item.is_string()) {
+        return Err(Failure::new("invalid-request", "urls must be strings"));
+    }
+    if items.len() > MAX_URLS {
+        return Err(Failure::new(
+            "too-large",
+            format!("at most {MAX_URLS} urls per request"),
+        ));
+    }
+    Ok(items
+        .iter()
+        .map(|item| item.as_str().expect("validated URL string")))
+}
+
 /// `resource.bytesMany` — each URL as if it were its own `bytes`, in order;
 /// one failure never discards its siblings.
 async fn bytes_many(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
-    let urls: Vec<String> = match message.field("urls").and_then(|v| v.as_array()) {
-        Some(items) if !items.is_empty() => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item.as_str() {
-                    Some(url) => out.push(url.to_string()),
-                    None => {
-                        return error_for(message, "invalid-request", Some("urls must be strings"))
-                    }
-                }
-            }
-            out
-        }
-        _ => return error_for(message, "invalid-request", Some("bytesMany needs urls")),
+    let urls = match batch_urls(message, "bytesMany needs urls") {
+        Ok(urls) => urls,
+        Err(e) => return error_for(message, e.code, e.message.as_deref()),
     };
-    if urls.len() > MAX_URLS {
-        return error_for(
-            message,
-            "too-large",
-            Some(&format!("at most {MAX_URLS} urls per request")),
-        );
-    }
 
     let mut items = Vec::with_capacity(urls.len());
     let mut total = 0usize;
@@ -197,7 +204,7 @@ async fn bytes_many(ctx: &NapContext, session: &Session, message: &Envelope) -> 
             }));
             continue;
         }
-        let item = match fetch(ctx, session, &url).await {
+        let item = match fetch(ctx, session, url).await {
             Ok(Fetched { mime, len, sha }) => {
                 record(session, &sha);
                 total += len;
@@ -224,31 +231,13 @@ async fn bytes_many(ctx: &NapContext, session: &Session, message: &Envelope) -> 
 /// `bytes` would refuse. Nothing is transferred, stored, or marked kept.
 /// `available` is `"yes"`, `"no"` or `"unknown"`, a report at this moment.
 async fn check(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelope {
-    let urls: Vec<String> = match message.field("urls").and_then(|v| v.as_array()) {
-        Some(items) if !items.is_empty() => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item.as_str() {
-                    Some(url) => out.push(url.to_string()),
-                    None => {
-                        return error_for(message, "invalid-request", Some("urls must be strings"))
-                    }
-                }
-            }
-            out
-        }
-        _ => return error_for(message, "invalid-request", Some("check needs urls")),
+    let urls = match batch_urls(message, "check needs urls") {
+        Ok(urls) => urls,
+        Err(e) => return error_for(message, e.code, e.message.as_deref()),
     };
-    if urls.len() > MAX_URLS {
-        return error_for(
-            message,
-            "too-large",
-            Some(&format!("at most {MAX_URLS} urls per request")),
-        );
-    }
     let mut items = Vec::with_capacity(urls.len());
     for url in urls {
-        let item = match check_one(ctx, session, &url).await {
+        let item = match check_one(ctx, session, url).await {
             Ok((available, size)) => {
                 let mut item = serde_json::json!({ "url": url, "available": available });
                 if let Some(size) = size {
@@ -297,7 +286,7 @@ async fn check_one(
         }
         // Held here: what `bytes` would sniff and refuse, refused here too.
         if let Ok(Some(raw)) = ctx.blobs.get(&sha).await {
-            if sniff_mime(&raw) == "image/svg+xml" {
+            if sniff_before_text(&raw) == "image/svg+xml" {
                 return Err(Failure::new(
                     "blocked-by-policy",
                     "SVG is not delivered raw by this runtime",
@@ -367,7 +356,7 @@ async fn keep(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelo
                 message,
                 "invalid-request",
                 Some("keep needs a url or sha256"),
-            )
+            );
         }
     };
     // Keeping is NAP-LOCAL's power, not NAP-RESOURCE's: switching `local` off
@@ -399,7 +388,7 @@ async fn keep(ctx: &NapContext, session: &Session, message: &Envelope) -> Envelo
                 message,
                 "not-found",
                 Some("no longer held here; fetch it again first"),
-            )
+            );
         }
         Err(e) => return error_for(message, "network-error", Some(&e.to_string())),
     };
@@ -1031,6 +1020,31 @@ fn scheme_of(url: &str) -> &str {
 /// Enough of the magic numbers for what napplets actually load — pictures,
 /// sound, documents, text — with `application/octet-stream` for the rest.
 pub fn sniff_mime(bytes: &[u8]) -> &'static str {
+    let mime = sniff_before_text(bytes);
+    if mime != "application/octet-stream" {
+        return mime;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("<?xml") {
+            return "application/xml";
+        }
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && serde_json::from_str::<serde_json::Value>(text).is_ok()
+        {
+            return "application/json";
+        }
+        if trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html") {
+            return "text/html";
+        }
+        return "text/plain";
+    }
+    "application/octet-stream"
+}
+
+/// Classify binary magic and the HTML/SVG policy before text MIME parsing.
+/// Availability checks need only the SVG verdict, not a discarded JSON tree.
+fn sniff_before_text(bytes: &[u8]) -> &'static str {
     const fn starts(bytes: &[u8], magic: &[u8]) -> bool {
         bytes.len() >= magic.len() && {
             let mut i = 0;
@@ -1128,21 +1142,6 @@ pub fn sniff_mime(bytes: &[u8]) -> &'static str {
     }
     if head_is_text && bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg")) {
         return "image/svg+xml";
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with("<?xml") {
-            return "application/xml";
-        }
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && serde_json::from_str::<serde_json::Value>(text).is_ok()
-        {
-            return "application/json";
-        }
-        if trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html") {
-            return "text/html";
-        }
-        return "text/plain";
     }
     "application/octet-stream"
 }

@@ -99,7 +99,9 @@ mod tests {
         let page = shell_page();
         assert!(page.contains("'resource.bytes.result'"));
         assert!(page.contains("'resource.bytesMany.result'"));
-        assert!(page.contains("new Blob("));
+        // The response body becomes the Blob directly, retyped by slice().
+        assert!(page.contains("response.blob()"));
+        assert!(page.contains("blob.slice(0, blob.size, type)"));
         assert!(page.contains("blobRef"));
         assert!(!page.contains("atob("));
     }

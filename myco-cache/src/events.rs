@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use nostr::{Event, EventId, Filter, JsonUtil, Kind};
+use nostr::{Event, EventId, Filter, Kind};
 use nostr_database::{DatabaseEventStatus, NostrDatabase, SaveEventStatus};
 use nostr_lmdb::NostrLMDB;
 use nsite_deck::seams::RelayBackend;
@@ -55,7 +55,24 @@ pub fn disk_cost(event: &Event) -> u64 {
             s.len() >= 2 && s[0].len() == 1
         })
         .count() as u64;
-    BASE_COST + 2 * event.as_json().len() as u64 + TAG_COST * indexed_tags
+    // Serialize into a counter instead of retaining JSON proportional to the
+    // event payload. Event's serializer is infallible and this writer never fails.
+    let mut bytes = ByteCount(0);
+    serde_json::to_writer(&mut bytes, event).expect("event serialization into a byte counter");
+    BASE_COST + 2 * bytes.0 + TAG_COST * indexed_tags
+}
+
+struct ByteCount(u64);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The largest budget accepted; anything above is treated as this.
@@ -74,6 +91,8 @@ pub struct EventCache {
     /// Held across every write that changes what the store holds.
     writes: tokio::sync::Mutex<()>,
     scratch: bool,
+    #[cfg(test)]
+    displacement_work: Mutex<(usize, Vec<[u8; 32]>)>,
 }
 
 /// What one concurrent save of a batch came to.
@@ -129,6 +148,8 @@ impl EventCache {
             index: Mutex::new(Slru::new(budget_within(limit, map_size as u64))),
             writes: tokio::sync::Mutex::new(()),
             scratch: false,
+            #[cfg(test)]
+            displacement_work: Mutex::new((0, Vec::new())),
         })
     }
 
@@ -226,9 +247,10 @@ impl EventCache {
     /// together), index what landed, and forget whatever the saves displaced.
     /// The caller holds the write lock.
     async fn save_batch(&self, batch: &[&Event]) -> Saved {
-        let mut displaced: Vec<[u8; 32]> = Vec::new();
+        let mut displaced: HashSet<[u8; 32]> = HashSet::new();
+        let mut slots = HashSet::new();
         for event in batch {
-            displaced.extend(self.displaced_by(event).await);
+            displaced.extend(self.displaced_by(event, &mut slots).await);
         }
         let results =
             futures_util::future::join_all(batch.iter().map(|e| self.db.save_event(e))).await;
@@ -247,7 +269,7 @@ impl EventCache {
                         // A later event in the same batch may have replaced
                         // this one; checked with the rest below.
                         if event.kind.is_replaceable() || event.kind.is_addressable() {
-                            displaced.push(event.id.to_bytes());
+                            displaced.insert(event.id.to_bytes());
                         }
                         deletions |= event.kind == Kind::EventDeletion;
                     }
@@ -270,7 +292,7 @@ impl EventCache {
     }
 
     /// Ids an event could supersede or delete on save, among those cached.
-    async fn displaced_by(&self, event: &Event) -> Vec<[u8; 32]> {
+    async fn displaced_by(&self, event: &Event, slots: &mut HashSet<Filter>) -> Vec<[u8; 32]> {
         let kind = event.kind;
         if kind == Kind::EventDeletion {
             let mut out: Vec<[u8; 32]> = event
@@ -287,7 +309,7 @@ impl EventCache {
                 if coordinate.kind.is_addressable() {
                     slot = slot.identifier(coordinate.identifier.clone());
                 }
-                out.extend(self.slot_ids(slot).await);
+                out.extend(self.slot_ids(slot, slots).await);
             }
             return out;
         }
@@ -299,10 +321,19 @@ impl EventCache {
             let d = event.tags.identifier().unwrap_or_default().to_string();
             slot = slot.identifier(d);
         }
-        self.slot_ids(slot).await
+        self.slot_ids(slot, slots).await
     }
 
-    async fn slot_ids(&self, filter: Filter) -> Vec<[u8; 32]> {
+    async fn slot_ids(&self, filter: Filter, slots: &mut HashSet<Filter>) -> Vec<[u8; 32]> {
+        // All displacement lookups precede the saves under the write lock.
+        // Equal effective filters therefore see the same pre-batch contents.
+        if !slots.insert(filter.clone()) {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        {
+            self.displacement_work.lock().unwrap().0 += 1;
+        }
         match self.db.negentropy_items(filter).await {
             Ok(items) => items.into_iter().map(|(id, _)| id.to_bytes()).collect(),
             Err(_) => Vec::new(),
@@ -310,8 +341,10 @@ impl EventCache {
     }
 
     /// Drop from the index any of `ids` the store no longer holds.
-    async fn forget_if_gone(&self, ids: &[[u8; 32]]) {
+    async fn forget_if_gone(&self, ids: &HashSet<[u8; 32]>) {
         for id in ids {
+            #[cfg(test)]
+            self.displacement_work.lock().unwrap().1.push(*id);
             let status = self.db.check_id(&EventId::from_byte_array(*id)).await;
             if !matches!(status, Ok(DatabaseEventStatus::Saved)) {
                 self.index.lock().unwrap().remove(id);
@@ -327,7 +360,7 @@ impl EventCache {
         // Expired but not yet swept events are skipped below; ask for that
         // many more so they cannot take a live event's place under a `limit`.
         // Reads stay reads: deleting is the upkeep's job.
-        let due = self.index.lock().unwrap().expired(now).len();
+        let due = self.index.lock().unwrap().expired_count(now);
         let mut out: Vec<Event> = Vec::new();
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
         for filter in filters {
@@ -588,7 +621,7 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
     use nostr::nips::nip01::Coordinate;
-    use nostr::{EventBuilder, Keys, Tag, Timestamp};
+    use nostr::{EventBuilder, JsonUtil, Keys, Tag, Timestamp};
     use std::sync::Arc;
 
     fn note(keys: &Keys, body: &str, at: u64) -> Event {
@@ -596,6 +629,221 @@ mod tests {
             .custom_created_at(Timestamp::from(at))
             .sign_with_keys(keys)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn displacement_work_is_unique_across_deletions() {
+        let cache = EventCache::scratch(1_000_000);
+        let keys = Keys::generate();
+        let article = EventBuilder::new(Kind::LongFormTextNote, "text")
+            .tags([Tag::identifier("post")])
+            .custom_created_at(Timestamp::from(1))
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(cache.insert(std::slice::from_ref(&article)).await, 1);
+        *cache.displacement_work.lock().unwrap() = (0, Vec::new());
+        let address = format!("30023:{}:post", keys.public_key());
+        let deletions: Vec<_> = (2..4)
+            .map(|at| {
+                EventBuilder::new(Kind::EventDeletion, "")
+                    .tags([
+                        Tag::parse(["a", &address]).unwrap(),
+                        Tag::parse(["a", &address]).unwrap(),
+                        Tag::event(article.id),
+                    ])
+                    .custom_created_at(Timestamp::from(at))
+                    .sign_with_keys(&keys)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(cache.insert(&deletions).await, 2);
+        let held = cache.peek(&[Filter::new()]).await.unwrap();
+        assert_eq!(held.len(), 2);
+        assert!(!cache.contains(&article.id.to_bytes()));
+        assert_eq!(cache.stats().count, 2);
+        assert_eq!(
+            cache.stats().bytes,
+            deletions.iter().map(disk_cost).sum::<u64>()
+        );
+        let work = cache.displacement_work.lock().unwrap();
+        assert_eq!(work.0, 1, "one LMDB listing per effective slot");
+        assert_eq!(work.1.len(), 3, "one LMDB check per displaced or saved ID");
+        assert_eq!(work.1.iter().collect::<HashSet<_>>().len(), 3);
+    }
+
+    fn version(keys: &Keys, kind: Kind, identifier: Option<&str>, at: u64) -> Event {
+        EventBuilder::new(kind, at.to_string())
+            .tags(identifier.map(Tag::identifier))
+            .custom_created_at(Timestamp::from(at))
+            .sign_with_keys(keys)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn displacement_keeps_distinct_slots_and_all_incoming_versions() {
+        let cache = EventCache::scratch(1_000_000);
+        let keys = Keys::generate();
+        let other = Keys::generate();
+        let slots = [
+            (&keys, Kind::Metadata, None),
+            (&keys, Kind::LongFormTextNote, Some("post")),
+            (&keys, Kind::LongFormTextNote, Some("other")),
+            (&keys, Kind::LongFormTextNote, Some("")),
+            (&other, Kind::LongFormTextNote, Some("post")),
+            (&keys, Kind::from(30024), Some("post")),
+        ];
+        let old: Vec<_> = slots
+            .iter()
+            .map(|(k, kind, d)| version(k, *kind, *d, 1))
+            .collect();
+        assert_eq!(cache.insert(&old).await, slots.len());
+        *cache.displacement_work.lock().unwrap() = (0, Vec::new());
+        let mut batch = Vec::new();
+        for (k, kind, d) in slots {
+            batch.push(version(k, kind, d, 3));
+            // Descending timestamps ensure a stale incoming event must still
+            // be submitted to LMDB rather than replacing a chosen batch winner.
+            batch.push(version(k, kind, d, 2));
+        }
+        let newest: HashSet<_> = batch.iter().step_by(2).map(|e| e.id).collect();
+        assert_eq!(cache.insert(&batch).await, slots.len());
+        let held = cache.peek(&[Filter::new()]).await.unwrap();
+        assert_eq!(held.iter().map(|e| e.id).collect::<HashSet<_>>(), newest);
+        assert_eq!(cache.stats().count, slots.len() as u64);
+        assert_eq!(cache.stats().bytes, held.iter().map(disk_cost).sum::<u64>());
+        {
+            let work = cache.displacement_work.lock().unwrap();
+            assert_eq!(work.0, slots.len());
+            assert_eq!(work.1.len(), 2 * slots.len());
+            assert_eq!(work.1.iter().collect::<HashSet<_>>().len(), work.1.len());
+        }
+        // Rejected older replacements must not forget the still-held winners.
+        assert_eq!(cache.insert(&old).await, 0);
+        assert_eq!(cache.stats().bytes, held.iter().map(disk_cost).sum::<u64>());
+        assert_eq!(cache.peek(&[Filter::new()]).await.unwrap(), held);
+    }
+
+    #[tokio::test]
+    async fn displacement_shares_effective_filters_with_address_deletions() {
+        let cache = EventCache::scratch(1_000_000);
+        let keys = Keys::generate();
+        let other = Keys::generate();
+        let old = version(&keys, Kind::Metadata, None, 1);
+        let foreign = version(&other, Kind::Metadata, None, 1);
+        assert_eq!(cache.insert(&[old.clone(), foreign.clone()]).await, 2);
+        *cache.displacement_work.lock().unwrap() = (0, Vec::new());
+        let new = version(&keys, Kind::Metadata, None, 2);
+        let doomed = note(&keys, "same-batch", 1);
+        let deletion = EventBuilder::new(Kind::EventDeletion, "")
+            .tags([
+                Tag::parse(["a", &format!("0:{}:ignored-one", keys.public_key())]).unwrap(),
+                Tag::parse(["a", &format!("0:{}:ignored-two", keys.public_key())]).unwrap(),
+                Tag::event(old.id),
+                Tag::event(doomed.id),
+            ])
+            .custom_created_at(Timestamp::from(3))
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(
+            cache
+                .insert(&[new.clone(), doomed.clone(), deletion.clone()])
+                .await,
+            1
+        );
+        let held = cache.peek(&[Filter::new()]).await.unwrap();
+        assert_eq!(
+            held.iter().map(|e| e.id).collect::<HashSet<_>>(),
+            HashSet::from([foreign.id, deletion.id])
+        );
+        assert_eq!(cache.stats().count, 2);
+        assert_eq!(
+            cache.stats().bytes,
+            disk_cost(&foreign) + disk_cost(&deletion)
+        );
+        let work = cache.displacement_work.lock().unwrap();
+        assert_eq!(work.0, 1, "non-addressable coordinates ignore identifiers");
+        assert_eq!(work.1.len(), 4);
+        assert_eq!(work.1.iter().collect::<HashSet<_>>().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn displacement_does_not_coalesce_incoming_events_without_identifiers() {
+        let cache = EventCache::scratch(1_000_000);
+        let keys = Keys::generate();
+        // LMDB does not replace addressable events that lack a d tag. Equal
+        // displacement filters are not permission to discard incoming events.
+        let batch: Vec<_> = (1..4)
+            .map(|at| version(&keys, Kind::LongFormTextNote, None, at))
+            .collect();
+        assert_eq!(cache.insert(&batch).await, 3);
+        let held = cache.peek(&[Filter::new()]).await.unwrap();
+        assert_eq!(
+            held.iter().map(|e| e.id).collect::<HashSet<_>>(),
+            batch.iter().map(|e| e.id).collect()
+        );
+        assert_eq!(cache.stats().count, 3);
+        assert_eq!(
+            cache.stats().bytes,
+            batch.iter().map(disk_cost).sum::<u64>()
+        );
+        let work = cache.displacement_work.lock().unwrap();
+        assert_eq!(work.0, 1);
+        assert_eq!(work.1.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn displacement_preserves_rejected_foreign_address_deletions() {
+        let cache = EventCache::scratch(1_000_000);
+        let keys = Keys::generate();
+        let foreign = version(&Keys::generate(), Kind::LongFormTextNote, Some("post"), 1);
+        assert_eq!(cache.insert(std::slice::from_ref(&foreign)).await, 1);
+        *cache.displacement_work.lock().unwrap() = (0, Vec::new());
+        let address = format!("30023:{}:post", foreign.pubkey);
+        let deletion = EventBuilder::new(Kind::EventDeletion, "")
+            .tags([
+                Tag::parse(["a", &address]).unwrap(),
+                Tag::parse(["a", &address]).unwrap(),
+                Tag::event(foreign.id),
+            ])
+            .custom_created_at(Timestamp::from(2))
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(cache.insert(&[deletion]).await, 0);
+        assert_eq!(
+            cache.peek(&[Filter::new()]).await.unwrap(),
+            vec![foreign.clone()]
+        );
+        assert_eq!(cache.stats().count, 1);
+        assert_eq!(cache.stats().bytes, disk_cost(&foreign));
+        let work = cache.displacement_work.lock().unwrap();
+        assert_eq!(work.0, 1);
+        assert_eq!(work.1, vec![foreign.id.to_bytes()]);
+    }
+
+    #[tokio::test]
+    async fn displacement_lookups_are_refreshed_on_map_full_retry() {
+        let dir = crate::scratch_dir("displacement-map-full");
+        // A map of 32 pages where pages are 16 KiB (Apple Silicon), 128 at 4 KiB.
+        let mut cache = EventCache::open_with_map(&dir, 65_536, 512 * 1024).unwrap();
+        cache.scratch = true;
+        let keys = Keys::generate();
+        let old = version(&keys, Kind::Metadata, None, 1);
+        assert_eq!(cache.insert(std::slice::from_ref(&old)).await, 1);
+        *cache.displacement_work.lock().unwrap() = (0, Vec::new());
+        let huge = EventBuilder::new(Kind::Metadata, "x".repeat(1024 * 1024))
+            .custom_created_at(Timestamp::from(2))
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(cache.insert(&[huge]).await, 0);
+        assert_eq!(
+            cache.displacement_work.lock().unwrap().0,
+            2,
+            "retry uses a fresh pre-save view"
+        );
+        let held = cache.peek(&[Filter::new()]).await.unwrap();
+        assert_eq!(cache.stats().count, held.len() as u64);
+        assert_eq!(cache.stats().bytes, held.iter().map(disk_cost).sum::<u64>());
+        assert_eq!(cache.insert(&[note(&keys, "still accepts", 3)]).await, 1);
     }
 
     #[test]

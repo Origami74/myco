@@ -24,6 +24,9 @@
 //! `myco-napplet-runtime` depends on it rather than reimplementing it, since a
 //! NIP-5D napplet manifest *is* a NIP-5A manifest plus tags.
 
+use sha2::{Digest, Sha256};
+
+#[cfg(test)]
 use crate::sync::sha256_hex;
 
 /// One published file: its absolute path and the lowercase-hex sha256 of its
@@ -54,7 +57,12 @@ pub fn compute_aggregate_hash(entries: &[PathEntry]) -> String {
     // encoding — noted here so the divergence is found deliberately, not by a
     // napplet that silently refuses to load.
     lines.sort();
-    sha256_hex(lines.concat().as_bytes())
+    // Hash the exact same sorted bytes without allocating a second full copy.
+    let mut digest = Sha256::new();
+    for line in &lines {
+        digest.update(line.as_bytes());
+    }
+    hex::encode(digest.finalize())
 }
 
 /// Extract the well-formed `["path", "<abs-path>", "<sha256>"]` tags, in tag

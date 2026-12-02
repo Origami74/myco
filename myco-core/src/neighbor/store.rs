@@ -173,6 +173,75 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Only what the shell reads before the writable neighborhood host is built.
+/// Tokens are deliberately not retained, and this snapshot is never saved.
+pub(crate) struct ReadView {
+    pub records: Vec<Record>,
+    pub nearby_on: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum FileStamp {
+    Missing,
+    Present {
+        modified: std::time::SystemTime,
+        len: u64,
+        // Store writes replace the inode, even for equal-length files whose
+        // modification timestamps happen to match (Android/Linux/macOS).
+        #[cfg(unix)]
+        identity: (u64, u64, i64, i64),
+    },
+}
+
+fn file_stamp(file: &Path) -> Option<FileStamp> {
+    let meta = match std::fs::metadata(file) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(FileStamp::Missing),
+        Err(_) => return None,
+    };
+    Some(FileStamp::Present {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        },
+    })
+}
+
+/// Read-only cache for dormant shell/beacon reads. A metadata check preserves
+/// visibility of store replacements without reopening and decoding the file
+/// on every poll. Errors and a file changing during a load are not cached.
+/// The writable host must still open its own fresh store with `load_checked`.
+#[derive(Default)]
+pub(crate) struct ReadCache {
+    cached: Option<(PathBuf, FileStamp, std::sync::Arc<ReadView>)>,
+}
+
+impl ReadCache {
+    pub fn read(&mut self, file: &Path) -> std::sync::Arc<ReadView> {
+        let stamp = file_stamp(file);
+        if let Some((path, previous, view)) = &self.cached {
+            if path == file && stamp.as_ref() == Some(previous) {
+                return view.clone();
+            }
+        }
+        let (store, safe) = load_checked(file);
+        let view = std::sync::Arc::new(ReadView {
+            records: store.neighborhoods,
+            nearby_on: !store.nearby_off,
+        });
+        self.cached = match stamp {
+            Some(stamp) if safe && file_stamp(file).as_ref() == Some(&stamp) => {
+                Some((file.to_path_buf(), stamp, view.clone()))
+            }
+            _ => None,
+        };
+        view
+    }
+}
+
 impl Store {
     pub fn get(&self, id: NeighborhoodId) -> Option<&Record> {
         self.neighborhoods.iter().find(|r| r.id == id)
@@ -207,6 +276,11 @@ pub fn load(file: &Path) -> Store {
     load_checked(file).0
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Read the store, and whether it is safe to save over `file`.
 ///
 /// Missing: an empty store, safe. Unparseable or unreadable (a parse error,
@@ -215,6 +289,8 @@ pub fn load(file: &Path) -> Store {
 /// the user's neighborhoods; an empty store, safe once set aside. If even
 /// setting it aside fails, saving would overwrite it: not safe.
 pub fn load_checked(file: &Path) -> (Store, bool) {
+    #[cfg(test)]
+    LOADS.with(|n| n.set(n.get() + 1));
     let why = match std::fs::read(file) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(store) => return (store, true),
@@ -231,9 +307,17 @@ pub fn load_checked(file: &Path) -> (Store, bool) {
     (Store::default(), aside.is_ok())
 }
 
+#[cfg(test)]
+thread_local! {
+    // Current-thread host tests count attempted saves without replacing real I/O.
+    pub(super) static SAVE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Write the store: temp file, fsync, rename, so a kill or power loss
 /// leaves the old file or the new one, never a torn one.
 pub fn save(file: &Path, store: &Store) -> anyhow::Result<()> {
+    #[cfg(test)]
+    SAVE_ATTEMPTS.with(|count| count.set(count.get() + 1));
     use std::io::Write as _;
     let tmp = file.with_extension("json.tmp");
     let mut f = std::fs::File::create(&tmp)?;

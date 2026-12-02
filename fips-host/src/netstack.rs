@@ -81,8 +81,9 @@ pub type Egress = Box<dyn Fn(Vec<u8>) + Send + Sync>;
 /// before it is reset. A peer that vanished never acknowledges the FIN.
 const CLOSE_LINGER: Duration = Duration::from_secs(30);
 
-/// Longest the driver sleeps without looking at the sockets, whatever
-/// smoltcp's next timer says.
+/// Reap backstop while dropped streams finish closing. smoltcp does not own
+/// CLOSE_LINGER, so its next deadline alone cannot bound these sockets' lives.
+/// Established (and passive) sockets do not need this periodic housekeeping.
 const MAX_IDLE: Duration = Duration::from_secs(1);
 
 /// IPv6's minimum link MTU: the largest packet FIPS carries over every path.
@@ -526,6 +527,9 @@ impl Netstack {
                 ))),
                 _ => {
                     live(socket, &limits);
+                    // The driver may already be sleeping on the dial's old
+                    // timeout. Keep-alive/dead-peer timers can be earlier.
+                    self.shared.wake.notify_one();
                     Poll::Ready(Ok(()))
                 }
             }
@@ -773,26 +777,36 @@ async fn drive(shared: Arc<Shared>) {
             }
             let now = SmolInstant::now();
             state.iface.poll(now, &mut state.device, &mut state.sockets);
-            state.service_listeners();
             state.reap();
+            // Refill after reclaiming capacity; there may be no next timer.
+            state.service_listeners();
             let out = std::mem::take(&mut state.device.tx);
-            let delay = state.iface.poll_delay(now, &state.sockets);
+            let mut delay = state
+                .iface
+                .poll_delay(now, &state.sockets)
+                .map(|d| Duration::from_micros(d.total_micros()));
+            // Closing sockets still need the reap backstop until their own
+            // deadline is represented in the driver's wait.
+            if !state.closing.is_empty() {
+                delay = Some(delay.unwrap_or(MAX_IDLE).min(MAX_IDLE));
+            }
             (out, delay)
         };
         for packet in out {
             (shared.egress)(packet);
         }
-        let wait = delay
-            .map(|d| Duration::from_micros(d.total_micros()))
-            .unwrap_or(MAX_IDLE)
-            .min(MAX_IDLE);
-        if wait.is_zero() {
+        if delay.is_some_and(|wait| wait.is_zero()) {
             tokio::task::yield_now().await;
             continue;
         }
         tokio::select! {
             _ = shared.wake.notified() => {}
-            _ = tokio::time::sleep(wait) => {}
+            _ = async {
+                match delay {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
         }
     }
     // Stopped: wake everything still waiting so it sees the end.

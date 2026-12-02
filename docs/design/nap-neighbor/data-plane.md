@@ -34,6 +34,16 @@ neighborhoods it belongs to.
 - Each neighborhood keeps up to 10 000 events and 256 MiB of blobs; past
   that its oldest leave. Leaving a neighborhood deletes what only it held.
 
+## Live notifications
+
+Napplet feeds and link relay sessions listen on a neighborhood-local, 256-event
+broadcast buffer. Traffic in another neighborhood neither wakes these listeners
+nor consumes their buffer. The buffer is removed when its last listener drops;
+listeners do not keep the scoped store alive. The update receiver retains a
+separate, device-wide 256-event stream. Provenance upgrades still notify links
+and the update receiver, while ordinary napplet feeds suppress repeat events.
+Policy and authorization checks remain on the link relay's delivery path.
+
 ## Scoped relay
 
 ```text

@@ -21,6 +21,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * The **app-owned TUN**: a [VpnService] that owns the TUN fd and hands a duplicate
@@ -243,7 +245,7 @@ class MycoVpnService : VpnService() {
         curExit = exitProxy
         curClaimIpv6 = claimIpv6
         running.set(true)
-        tunnelUp = true
+        tunnelUp.value = true
         watchUnderlyingNetworks()
         // The core pumps a duplicate; `tun` stays ours, and closing it is what
         // takes the interface down.
@@ -380,6 +382,7 @@ class MycoVpnService : VpnService() {
         } catch (_: Exception) {
         }
         tun = null
+        tunnelUp.value = false
         relay?.close()
         relay = null
         NativeCore.setSocksExit("")
@@ -396,7 +399,6 @@ class MycoVpnService : VpnService() {
         unwatchUnderlyingNetworks()
         teardown()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        tunnelUp = false
         if (wasRunning) Log.i(TAG, "mesh TUN down")
     }
 
@@ -542,10 +544,12 @@ class MycoVpnService : VpnService() {
          *  mesh: after [onRevoke] the slot can come back to us silently — on
          *  Android 12+ `VpnService.prepare()` re-authorises a previously
          *  consented app without a dialog — and nothing else restarts us. */
-        @Volatile
-        private var tunnelUp = false
+        private val tunnelUp = MutableStateFlow(false)
 
-        fun isUp(): Boolean = tunnelUp
+        /** Observable counterpart of [isUp], with the same single source of truth. */
+        val tunnelState = tunnelUp.asStateFlow()
+
+        fun isUp(): Boolean = tunnelUp.value
 
         /** `elapsedRealtime` of the last `establish()` that failed; 0 if none has. */
         @Volatile

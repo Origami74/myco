@@ -134,6 +134,48 @@ impl BlobStore for RemoteBlobStore {
         }
     }
 
+    // A size preflight is metadata, not proof that the server holds the named
+    // content. Callers still fetch through get(), which verifies the hash and
+    // must enforce any limit against the actual bytes. Legacy servers without
+    // usable HEAD metadata retain the old verified-GET behavior.
+    async fn size(&self, want_hex: &str) -> anyhow::Result<Option<u64>> {
+        let want = want_hex.to_ascii_lowercase();
+        let request = self.http.head(&self.url_for(&want)).map_err(|e| {
+            self.note(Some(format!("Could not reach {}: {e}", self.base)));
+            e
+        })?;
+        let resp = match request.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                self.note(Some(format!("Could not reach {}: {e}", self.base)));
+                anyhow::bail!("blob store unreachable: {e}");
+            }
+        };
+        self.note(None);
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success()
+            && resp.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED
+            && resp.status() != reqwest::StatusCode::NOT_IMPLEMENTED
+        {
+            let error = format!("blob store returned {} on size lookup", resp.status());
+            self.note(Some(error.clone()));
+            anyhow::bail!(error);
+        }
+        if resp.status() == reqwest::StatusCode::OK {
+            if let Some(length) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+            {
+                return Ok(Some(length));
+            }
+        }
+        Ok(self.get(&want).await?.map(|bytes| bytes.len() as u64))
+    }
+
     async fn get(&self, want_hex: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let want = want_hex.to_ascii_lowercase();
         let resp = match self.http.get(&self.url_for(&want))?.send().await {
@@ -231,6 +273,150 @@ mod tests {
 
     fn keys() -> Arc<Mutex<Option<Keys>>> {
         Arc::new(Mutex::new(Some(Keys::generate())))
+    }
+
+    /// A wire-level server: unlike an axum body, a HEAD response's length
+    /// describes the representation, not its (empty) response body.
+    async fn size_server(
+        head_status: u16,
+        head_headers: &str,
+        body: &'static [u8],
+    ) -> (RemoteBlobStore, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let headers = head_headers.to_owned();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while socket.read_exact(&mut byte).await.is_ok() {
+                    request.push(byte[0]);
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                let first = request.lines().next().unwrap().to_owned();
+                seen.lock().unwrap().push(first.clone());
+                let response = if first.starts_with("HEAD ") {
+                    format!("HTTP/1.1 {head_status} Test\r\n{headers}Connection: close\r\n\r\n")
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                if !first.starts_with("HEAD ") {
+                    let _ = socket.write_all(body).await;
+                }
+            }
+        });
+        (
+            RemoteBlobStore::new(format!("http://{addr}"), keys()),
+            requests,
+        )
+    }
+
+    #[tokio::test]
+    async fn size_uses_head_length_without_downloading() {
+        let (store, requests) = size_server(200, "Content-Length: 12345\r\n", b"blob").await;
+        let hash = sha256_hex(b"blob");
+        assert_eq!(store.size(&hash).await.unwrap(), Some(12345));
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [format!("HEAD /{hash} HTTP/1.1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn size_metadata_does_not_authenticate_a_later_get() {
+        let (store, requests) = size_server(200, "Content-Length: 4\r\n", b"wrong").await;
+        let hash = sha256_hex(b"blob");
+        assert_eq!(store.size(&hash).await.unwrap(), Some(4));
+        assert_eq!(store.get(&hash).await.unwrap(), None);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn size_normalizes_uppercase_hash() {
+        let (store, requests) = size_server(200, "Content-Length: 4\r\n", b"blob").await;
+        let hash = sha256_hex(b"blob");
+        assert_eq!(store.size(&hash.to_uppercase()).await.unwrap(), Some(4));
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [format!("HEAD /{hash} HTTP/1.1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn size_does_not_treat_a_partial_head_as_the_full_blob() {
+        let (store, requests) = size_server(206, "Content-Length: 2\r\n", b"blob").await;
+        let hash = sha256_hex(b"blob");
+        assert_eq!(store.size(&hash).await.unwrap(), Some(4));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn size_zero_is_present() {
+        let (store, requests) = size_server(200, "Content-Length: 0\r\n", b"").await;
+        assert_eq!(store.size(&sha256_hex(b"")).await.unwrap(), Some(0));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn size_not_found_is_absent_without_get() {
+        let (store, requests) = size_server(404, "Content-Length: 25\r\n", b"blob").await;
+        store.note(Some("old failure".into()));
+        assert_eq!(store.size(&sha256_hex(b"blob")).await.unwrap(), None);
+        assert!(store.health().error.is_empty());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn size_falls_back_to_verified_get_for_legacy_servers() {
+        for (status, headers) in [(200, ""), (405, "Content-Length: 0\r\n"), (501, "")] {
+            let (store, requests) = size_server(status, headers, b"blob").await;
+            let hash = sha256_hex(b"blob");
+            assert_eq!(store.size(&hash).await.unwrap(), Some(4), "status {status}");
+            assert_eq!(
+                *requests.lock().unwrap(),
+                [
+                    format!("HEAD /{hash} HTTP/1.1"),
+                    format!("GET /{hash} HTTP/1.1")
+                ]
+            );
+            let (corrupt, _) = size_server(status, headers, b"wrong").await;
+            assert_eq!(corrupt.size(&hash).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn size_status_failures_do_not_fall_back() {
+        for status in [403, 500, 503] {
+            let (store, requests) = size_server(status, "Content-Length: 4\r\n", b"blob").await;
+            let error = store.size(&sha256_hex(b"blob")).await.unwrap_err();
+            assert!(error.to_string().contains(&status.to_string()));
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn size_failures_are_recorded_for_health() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        for base in [base, "not a URL".to_owned()] {
+            let store = RemoteBlobStore::new(base, keys());
+            assert!(store.size(&sha256_hex(b"blob")).await.is_err());
+            assert!(!store.health().error.is_empty());
+        }
+        let (store, _) = size_server(503, "", b"blob").await;
+        assert!(store.size(&sha256_hex(b"blob")).await.is_err());
+        assert!(store.health().error.contains("503"));
     }
 
     #[tokio::test]
