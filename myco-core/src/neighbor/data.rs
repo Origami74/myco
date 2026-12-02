@@ -1140,11 +1140,6 @@ impl Scoped {
         }
         self.orphaned(orphans);
         self.changed();
-        // One hop: a signal from a peer follows no other peer's `REQ`.
-        let provenance = Provenance {
-            hops: 0,
-            ..provenance
-        };
         self.announce(Kept {
             n,
             event,
