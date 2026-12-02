@@ -480,8 +480,19 @@ mod tests {
             unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
             0
         );
+        // Exhausted, not zero: the soft limit becomes the lowest free
+        // descriptor, so allocating any new one fails with EMFILE while the
+        // reader's one-descriptor poll stays legal. At zero, Linux's poll()
+        // itself fails with EINVAL (nfds above RLIMIT_NOFILE) whenever the
+        // reader polls before the limit is restored, and the reader takes the
+        // tunnel for gone.
+        // SAFETY: F_DUPFD on an fd we own returns a fresh descriptor, closed
+        // at once; only its number is kept.
+        let lowest_free = unsafe { libc::fcntl(ours.as_raw_fd(), libc::F_DUPFD, 0) };
+        assert!(lowest_free >= 0);
+        unsafe { libc::close(lowest_free) };
         let exhausted = libc::rlimit {
-            rlim_cur: 0,
+            rlim_cur: lowest_free as libc::rlim_t,
             ..limit
         };
         assert_eq!(
