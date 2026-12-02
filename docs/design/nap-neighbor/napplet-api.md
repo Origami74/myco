@@ -51,7 +51,7 @@ neighborhood://<n>/<p>    one peer in it
 | NAP-RESOURCE | `resource.bytes` | Honors `xs=<address>`. The blob stays in that neighborhood: not in the device-wide store |
 | NAP-RESOURCE | `resource.check` | Myco's extension, not upstream ([data-plane.md](data-plane.md#resourcecheck-mycos-nap-resource-extension)) |
 | NAP-UPLOAD | `upload.upload` | `destination = <address>` on the `blossom-neighborhood` rail |
-| NAP-WEBRTC | `webrtc.open` | `signaling.neighborhood = <address>`: signals go live to the neighborhood's links, never stored ([NAP-WEBRTC.md](../napplet/NAP-WEBRTC.md)) |
+| NAP-WEBRTC | `webrtc.open` | `signaling.neighborhood = <address>`: signals travel the neighborhood live, as far as its posts reach, never stored ([NAP-WEBRTC.md](../napplet/NAP-WEBRTC.md)) |
 
 ## What Myco supports
 

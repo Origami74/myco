@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Calls reach everyone a neighborhood's posts reach.** WebRTC signaling
+  inside a neighborhood went only to the phones directly linked to you, so
+  a call between two people linked through a third never started. Signals
+  now travel the neighborhood like posts, as far as its **Posts reach**
+  allows, and are still never kept.
+
 ### Fixed
 
 - A neighbor that stopped answering is checked on less often, backing off
