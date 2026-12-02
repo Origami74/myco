@@ -104,6 +104,9 @@ neighborhood. A v0.13 phone hears about this release from Zapstore.
 
 ## Known issues
 
+- **A call can fail when a phone in the middle drops out.** The mesh takes
+  about 15 s to route around a dead hop (a pulled USB cable, say), and a
+  call setting up in that time gives up instead of trying again.
 - **Installing from someone you share no neighborhood with needs the
   internet**, even when they're in reach.
 - **The update check asks public relays only**; neighbors share updates
