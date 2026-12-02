@@ -456,11 +456,7 @@ impl AppRuntime {
         // status map does not.
         rt.spawn(content.clone().refresh_library_status());
 
-        // First-run default apps: install the bundled myco-bitchat nsite so a
-        // fresh device shows it in Apps without pasting a link. A one-shot marker
-        // file makes this idempotent and lets a user who removes it stay removed.
-        seed_default_sites(&content, &rt, Path::new(data_dir));
-        // The default napplets (DingDong, Discover), pinned with defaults
+        // The default napplets (`DEFAULT_NAPPLETS`), pinned with defaults
         // only: what each declares is reviewed the first time it opens.
         seed_default_napplets(&content, &rt, Path::new(data_dir));
 
@@ -3461,10 +3457,6 @@ impl AppRuntime {
     }
 }
 
-/// nsites installed by default on first run (the bundled myco-bitchat app).
-const DEFAULT_SITES: &[&str] =
-    &["4ofb5evx6765n3syphyhlocydo8q7fyipswzgpkx59u7p1yiivbitchat.nsite.lol"];
-
 /// A napplet Myco installs on first run.
 pub(crate) struct DefaultNapplet {
     /// What the Library calls it until the manifest says otherwise.
@@ -3542,6 +3534,33 @@ pub(crate) const DEFAULT_NAPPLETS: &[DefaultNapplet] = &[
         expected: &["identity", "inc", "outbox", "relay", "resource", "theme"],
         new_installs_only: true,
     },
+    // d=doodleduo: a two-player drawing game over NAP-WEBRTC. Its published
+    // manifest declares these.
+    DefaultNapplet {
+        title: "Doodle Duo",
+        pointer: "naddr1qqykgmm0v3kx2er4duq32amnwvaz7tmjv4kxz7fwv35hgar09ec82cspzemhxue69uhhyetvv9ujuurjd9kkzmpwdejhgq3qhw6amg8p24ne08c9gdq8hhpqx0t0pwanpae9z25crn7m9uy7yarsxpqqqzynjpn23gf",
+        expected: &[
+            "identity", "intent", "neighbor", "outbox", "relay", "theme", "upload", "webrtc",
+        ],
+        new_installs_only: true,
+    },
+    // d=minesweeper, by another author, whose manifest lives on
+    // relay.ditto.pub. Its published manifest declares these.
+    DefaultNapplet {
+        title: "Minesweeper",
+        pointer: "naddr1qq9k66twv4ehwet9wpjhyqg4waehxw309aex2mrp0yhxg6t5w3hjuur4vgq3vamnwvaz7tmjv4kxz7fwwpexjmtpdshxuet5qgszv6q4uryjzr06xfxxew34wwc5hmjfmfpqn229d72gfegsdn2q3fgrqsqqpzfemcfdd8",
+        expected: &["common", "config", "identity", "outbox"],
+        new_installs_only: true,
+    },
+    // d=bitchat: mesh chat, in place of the myco-bitchat nsite that used to
+    // be seeded. New installs only: an existing install already has that
+    // nsite. Its published manifest declares these.
+    DefaultNapplet {
+        title: "bitchat",
+        pointer: "naddr1qqrky6t5vd5xzaqpz4mhxue69uhhyetvv9ujuerfw36x7tnsw43qz9nhwden5te0wfjkccte9ec8y6tdv9kzumn9wspzpwa4mkswz4t8j70s2s6q00wzqv7k7zamxrmj2y4fs88aktcfuf68qvzqqqyf8yh9jgdp",
+        expected: &["identity", "neighbor", "outbox", "relay", "storage", "theme"],
+        new_installs_only: true,
+    },
 ];
 
 /// The expected permissions of the default napplet at `(author_npub, d_tag)`,
@@ -3596,35 +3615,12 @@ fn seeded_napplet_keys(marker: &Path) -> Option<std::collections::BTreeSet<Strin
     )
 }
 
-/// Pin + start a download for the default apps, once per install. The marker
-/// file in `data_dir` keeps this idempotent and lets a user who removes a seeded
-/// app stay rid of it (we never re-seed). Pinning happens immediately so the app
-/// lists in Apps even before its blobs land (offline first run); the spawned
-/// `open_site` fetches them, and re-attempts when the user taps the app.
-fn seed_default_sites(content: &Arc<Content>, rt: &Runtime, data_dir: &Path) {
-    let marker = data_dir.join("seeded-defaults");
-    if marker.exists() {
-        return;
-    }
-    for link in DEFAULT_SITES {
-        let Some(addr) = nsite_deck::parse_link(link) else {
-            tracing::warn!(link, "default site link did not parse; skipping seed");
-            continue;
-        };
-        content.add_to_library(&addr, None, crate::content::now_secs());
-        rt.spawn(content.clone().open_site(addr));
-    }
-    if let Err(e) = std::fs::write(&marker, b"1\n") {
-        tracing::warn!(error = %e, "could not write default-seed marker");
-    }
-}
-
 /// Pin the default napplets and start a fetch of each, once per napplet per
 /// install.
 ///
-/// Its own marker, not `seeded-defaults`: a device upgraded from a build
-/// without napplets already carries the nsite marker, and this is its first
-/// run *with* napplets. The marker lists each default seeded so far, so one
+/// Its own marker, not the old nsite seed's `seeded-defaults`, which a
+/// device upgraded from a build without napplets already carries. The marker
+/// lists each default seeded so far, so one
 /// added in a later release is seeded on upgrade while one the user removed is
 /// never re-seeded. The seed does not stand up a
 /// [`crate::napplet::NappletHost`] (that would generate the user key, which
@@ -4424,6 +4420,26 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every default's pointer parses to a named napplet, no two defaults
+    /// share an address, and the games and bitchat are among them.
+    #[test]
+    fn every_default_napplet_pointer_is_a_distinct_named_napplet() {
+        let mut seen = std::collections::BTreeSet::new();
+        for default in DEFAULT_NAPPLETS {
+            let addr = crate::napplet::NappletAddr::parse(default.pointer)
+                .unwrap_or_else(|e| panic!("{}: {e}", default.title));
+            let d = addr.d_tag.clone().expect("a named napplet");
+            assert!(
+                seen.insert((addr.author, d)),
+                "{} repeats an address",
+                default.title
+            );
+        }
+        for d in ["doodleduo", "minesweeper", "bitchat"] {
+            assert!(seen.iter().any(|(_, t)| t == d), "{d} is a default");
+        }
     }
 
     /// The bundled DingDong napplet is pinned on first run with the defaults
