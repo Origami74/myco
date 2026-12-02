@@ -10,6 +10,7 @@ thread_local! {
     static LOCK_CONTENT: RefCell<Option<Arc<Content>>> = const { RefCell::new(None) };
     static LOCK_OBSERVATIONS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static OUTSIDE_LOCK_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static IN_LOCK_PROBE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn record_allocation(bytes: usize) {
@@ -18,6 +19,11 @@ fn record_allocation(bytes: usize) {
             counts.set(Some((calls + 1, total + bytes)));
         }
     });
+    // A first lock may allocate (macOS boxes its pthread mutexes): that
+    // allocation re-enters here and must not probe again.
+    if IN_LOCK_PROBE.try_with(|busy| busy.replace(true)).unwrap_or(true) {
+        return;
+    }
     let _ = LOCK_CONTENT.try_with(|slot| {
         let slot = slot.borrow();
         if let Some(content) = slot.as_ref() {
@@ -35,6 +41,7 @@ fn record_allocation(bytes: usize) {
             }
         }
     });
+    let _ = IN_LOCK_PROBE.try_with(|busy| busy.set(false));
 }
 
 // No logging or allocating bookkeeping inside the allocator. Other test threads

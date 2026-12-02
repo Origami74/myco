@@ -449,7 +449,7 @@ async fn relay_session(
                         let sub = msg.get(1).cloned().unwrap_or_default();
                         vec![serde_json::json!([
                             "CLOSED", sub, "error: too many subscriptions on this socket"
-                        ])]
+                        ]).to_string()]
                     }
                     Some("REQ") => {
                         // Before the backlog is read, so nothing kept
@@ -506,7 +506,7 @@ async fn relay_session(
                     tracing::warn!(link = %link.id, missed, "link relay socket fell behind; closing its subscriptions");
                     std::mem::take(&mut open)
                         .into_keys()
-                        .map(|sub| serde_json::json!(["CLOSED", sub, "error: fell behind; subscribe again"]))
+                        .map(|sub| serde_json::json!(["CLOSED", sub, "error: fell behind; subscribe again"]).to_string())
                         .collect()
                 }
                 Err(RecvError::Closed) => return,

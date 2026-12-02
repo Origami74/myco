@@ -823,13 +823,14 @@ mod tests {
     #[tokio::test]
     async fn displacement_lookups_are_refreshed_on_map_full_retry() {
         let dir = crate::scratch_dir("displacement-map-full");
-        let mut cache = EventCache::open_with_map(&dir, 65_536, 131_072).unwrap();
+        // A map of 32 pages where pages are 16 KiB (Apple Silicon), 128 at 4 KiB.
+        let mut cache = EventCache::open_with_map(&dir, 65_536, 512 * 1024).unwrap();
         cache.scratch = true;
         let keys = Keys::generate();
         let old = version(&keys, Kind::Metadata, None, 1);
         assert_eq!(cache.insert(std::slice::from_ref(&old)).await, 1);
         *cache.displacement_work.lock().unwrap() = (0, Vec::new());
-        let huge = EventBuilder::new(Kind::Metadata, "x".repeat(262_144))
+        let huge = EventBuilder::new(Kind::Metadata, "x".repeat(1024 * 1024))
             .custom_created_at(Timestamp::from(2))
             .sign_with_keys(&keys)
             .unwrap();

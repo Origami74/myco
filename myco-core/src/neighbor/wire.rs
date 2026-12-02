@@ -254,7 +254,6 @@ mod pusher {
     use std::sync::{Arc, LazyLock, Mutex};
 
     use futures_util::{SinkExt as _, StreamExt as _};
-    use nostr::Event;
     use tokio::sync::mpsc;
     use tokio::time::Instant;
     use tokio_tungstenite::tungstenite::Message;
@@ -718,8 +717,8 @@ mod shared {
 
     use super::super::id::NeighborhoodId;
     use super::super::link::Link;
-    use serde::Deserialize as _;
     use super::{open, relay_urls, scoped, EXCHANGE_TIMEOUT, SUBS_PER_SOCKET, SUB_BEHIND};
+    use serde::Deserialize as _;
 
     pub(super) enum Cmd {
         Add {
