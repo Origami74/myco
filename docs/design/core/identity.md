@@ -93,7 +93,7 @@ account picker; the single on-disk key *is* the user.
 - Simplifies the FIPS endpoint (one node_addr, one ULA, one advertised service
   UUID) and the BLE handshake (one pubkey to send in
   the `[0x00][pubkey:32]` pre-handshake exchange —
-  [ble/io.rs](../../../reference/fips/src/transport/ble/io.rs)).
+  [ble/io.rs](../../../reference/fips/crates/fips/src/transport/ble/io.rs)).
 - **Multi-persona is a later milestone.** When added, each persona is an
   independent keypair → independent node_addr/ULA → independent Library and source
   set. Personas would not share collected peers by default. Open question:

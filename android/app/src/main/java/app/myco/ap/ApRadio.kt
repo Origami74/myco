@@ -34,7 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
  *  1. watch infrastructure Wi-Fi via a [ConnectivityManager.NetworkCallback]
  *     (passive, permissionless);
  *  2. while any Wi-Fi is up, browse mDNS for `_fips._udp` — the advert fips
- *     LAN discovery publishes (`reference/fips` `src/discovery/lan`), whose
+ *     LAN discovery publishes (`reference/fips` `crates/fips/src/mdns`), whose
  *     TXT carries the node's `npub`;
  *  2b. and publish the same advert for ourselves ([startAdvert]), so the
  *     other side finds us too — two phones on one Wi-Fi meet here instead of
@@ -339,7 +339,7 @@ class ApRadio private constructor(private val context: Context) {
      *  node but two phones on the same Wi-Fi never found each other, and fell
      *  back to BLE at a fraction of the throughput.
      *
-     *  The TXT mirrors the fips advert (`reference/fips` `src/mdns`): `npub`
+     *  The TXT mirrors the fips advert (`reference/fips` `crates/fips/src/mdns`): `npub`
      *  and `v=1`, so the same browser code serves both. A fixed port is
      *  advertised rather than the socket's: the core binds the LAN lane to
      *  [LAN_UDP_PORT] unconditionally, and `NsdManager` needs a port at

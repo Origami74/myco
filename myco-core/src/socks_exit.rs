@@ -133,7 +133,7 @@ async fn serve(proxy: String, rx: UnboundedReceiver<Vec<u8>>) {
 fn mesh_addr(proxy: &str) -> Option<String> {
     let (host, port) = proxy.rsplit_once(':')?;
     let npub = host.strip_suffix(".fips")?;
-    let ip = fips::PeerIdentity::from_npub(npub)
+    let ip = fips::fips_core::identity::PeerIdentity::from_npub(npub)
         .ok()?
         .address()
         .to_ipv6();

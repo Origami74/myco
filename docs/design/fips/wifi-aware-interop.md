@@ -54,7 +54,7 @@ Wi-Fi radios for bulk — we borrow the architecture, not the stack.)
 
 FIPS already carries all its mesh traffic over a native UDP transport with a
 per-peer session model, connect-on-demand dialing, and per-peer receive loops:
-[../../reference/fips/src/transport/udp/mod.rs](../../../reference/fips/src/transport/udp/mod.rs).
+[../../reference/fips/crates/fips/src/transport/udp/mod.rs](../../../reference/fips/crates/fips/src/transport/udp/mod.rs).
 It is connectionless and unreliable on its own — FMP/FSP/Noise above it supply
 framing, ordering, retransmit, and the encrypted session (the 4-byte FMP common
 prefix `[ver+phase][flags][payload_len:2 LE]` frames each packet). Because UDP
@@ -176,7 +176,7 @@ The exchanged pubkey then serves two purposes:
 
 - It becomes the `pubkey_hint` the core's discovery drain requires
   (`poll_transport_discovery` silently skips hintless peers —
-  [../../reference/fips/src/node/lifecycle/mod.rs](../../../reference/fips/src/node/lifecycle/mod.rs)).
+  [../../reference/fips/crates/fips/src/node/lifecycle/mod.rs](../../../reference/fips/crates/fips/src/node/lifecycle/mod.rs)).
 - It lets *Kotlin* apply the **cross-probe tiebreaker before spending an
   NDP**: both phones discover each other, but data-path slots are scarce
   (chipset-limited; query `getAvailableAwareResources()`), so only the
@@ -298,7 +298,7 @@ with a scope — *which* interface to send from. Two facts make this workable:
 - fips-core already does exactly this for LAN mDNS discovery: the discovery
   path builds a `SocketAddrV6` with an explicit `scope_id` and refuses
   scope-less link-locals
-  ([../../reference/fips/src/mdns/mod.rs](../../../reference/fips/src/mdns/mod.rs))
+  ([../../reference/fips/crates/fips/src/mdns/mod.rs](../../../reference/fips/crates/fips/src/mdns/mod.rs))
   — the pattern is proven in-tree on the very same UDP transport.
 
 One honest caveat: Google's documented dial pattern goes through the Android

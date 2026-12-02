@@ -20,11 +20,11 @@ a time.
 
 FIPS already abstracts its BLE transport behind a single platform trait,
 `BleIo`, with the BlueZ-backed `BluerIo` as the Linux implementation
-([../../reference/fips/src/transport/ble/io.rs](../../../reference/fips/src/transport/ble/io.rs)).
+([../../reference/fips/crates/fips/src/transport/ble/io.rs](../../../reference/fips/crates/fips/src/transport/ble/io.rs)).
 Everything above that trait — the connection pool, the scan/probe loop, the
 cross-probe tiebreaker, the Noise IK link handshake, reconnect, MTU
 accounting — is medium-agnostic Rust in
-[../../reference/fips/src/transport/ble/mod.rs](../../../reference/fips/src/transport/ble/mod.rs).
+[../../reference/fips/crates/fips/src/transport/ble/mod.rs](../../../reference/fips/crates/fips/src/transport/ble/mod.rs).
 The trait is the *only* seam between that logic and the radio.
 
 **Option A**: implement `BleIo` natively for Android. Kotlin owns the radio
@@ -67,7 +67,7 @@ it's a test-oriented patch in the four-patch local-fips set — see
 
 FIPS owns everything above this line. `AndroidBleIo` must provide exactly
 these eight methods plus three small associated types. Verbatim from
-[../../reference/fips/src/transport/ble/io.rs](../../../reference/fips/src/transport/ble/io.rs):
+[../../reference/fips/crates/fips/src/transport/ble/io.rs](../../../reference/fips/crates/fips/src/transport/ble/io.rs):
 
 | Method | Signature (async unless noted) | Android responsibility |
 | --- | --- | --- |
@@ -149,7 +149,7 @@ from the OS:
 - **Linux/BlueZ** — the outlier. It *can* bind a fixed PSM, which is why
   FIPS's Linux backend hard-codes `DEFAULT_PSM = 0x0085` (133) as its L2CAP
   listener and dials that same number
-  ([../../reference/fips/src/transport/ble/mod.rs](../../../reference/fips/src/transport/ble/mod.rs#L49)).
+  ([../../reference/fips/crates/fips/src/transport/ble/mod.rs](../../../reference/fips/crates/fips/src/transport/ble/mod.rs#L49)).
 
 So the fixed-PSM assumption baked into FIPS is a *BlueZ* assumption. The
 moment either end is Android or Apple, "everyone agrees on 133" breaks: that
@@ -157,7 +157,7 @@ listener is on *some* OS-assigned PSM, and a peer that blindly dials 133 will
 not reach it.
 
 Compounding it, the adverts don't carry the PSM. FIPS adverts are **UUID-only**
-([../../reference/fips/src/transport/ble/psm.rs](../../../reference/fips/src/transport/ble/psm.rs))
+([../../reference/fips/crates/fips/src/transport/ble/psm.rs](../../../reference/fips/crates/fips/src/transport/ble/psm.rs))
 — deliberately, so no identity or routing material leaks before the Noise
 handshake. A scanner learns "a FIPS peer is at this BLE address," nothing
 more. There is currently no channel for "…and its listener PSM is N."
@@ -252,7 +252,7 @@ exchanged over the connected L2CAP channel, *after* the address has already
 served its only purpose (dialing the socket).
 
 Concretely, in
-[../../reference/fips/src/transport/ble/mod.rs](../../../reference/fips/src/transport/ble/mod.rs)
+[../../reference/fips/crates/fips/src/transport/ble/mod.rs](../../../reference/fips/crates/fips/src/transport/ble/mod.rs)
 the flow is: scan yields a `BleAddr` → dial it → `pubkey_exchange` returns the
 peer's `XOnlyPublicKey` → *that* drives the pool, the tiebreaker, and the
 Noise IK handshake. The `BleAddr` is a transient dialing handle, discarded

@@ -28,24 +28,34 @@ fun gitRev(): String = runCatching {
 }.getOrDefault("unknown")
 
 /**
+ * The `fips-mesh` package in the fips checkout at MYCO_FIPS_REPO_PATH: in
+ * crates/fips since fips became a workspace (with fips-core beside it), at the
+ * checkout's root before that. Null when the variable is unset.
+ */
+fun localFipsPackageDir(): java.io.File? {
+    val fipsPath = System.getenv("MYCO_FIPS_REPO_PATH")?.takeIf { it.isNotBlank() }
+        ?: return null
+    val root = file(fipsPath)
+    val pkg = listOf(root.resolve("crates/fips"), root)
+        .firstOrNull { it.resolve("Cargo.toml").isFile && it.resolve("src/lib.rs").isFile }
+    return requireNotNull(pkg) {
+        "MYCO_FIPS_REPO_PATH must point at a fips checkout (crates/fips, or Cargo.toml + src/lib.rs)"
+    }
+}
+
+/**
  * Wire in a LOCAL `fips` checkout via `patch.crates-io`. Set MYCO_FIPS_REPO_PATH
- * to the fips source tree (a single crate: Cargo.toml + src/lib.rs). See
- * docs/how-to/build.md §4.
+ * to the fips repository. See docs/how-to/build.md §4.
  */
 fun localFipsCargoConfigArgs(): List<String> {
-    val fipsPath = System.getenv("MYCO_FIPS_REPO_PATH")?.takeIf { it.isNotBlank() }
-        ?: return emptyList()
-    val fipsRoot = file(fipsPath)
-    require(fipsRoot.resolve("Cargo.toml").isFile && fipsRoot.resolve("src/lib.rs").isFile) {
-        "MYCO_FIPS_REPO_PATH must point at a fips checkout (Cargo.toml + src/lib.rs)"
-    }
+    val fipsPkg = localFipsPackageDir() ?: return emptyList()
     // The package name, not the library's: fips is published as `fips-mesh`
     // (crates.io's `fips` is another crate), while its library stays `fips`.
-    val pkg = fipsRoot.resolve("Cargo.toml").readLines()
+    val pkg = fipsPkg.resolve("Cargo.toml").readLines()
         .firstOrNull { it.trim().startsWith("name") }
         ?.substringAfter('"')?.substringBefore('"')
         ?: "fips"
-    return listOf("--config", "patch.crates-io.$pkg.path=\"${fipsRoot.absolutePath}\"")
+    return listOf("--config", "patch.crates-io.$pkg.path=\"${fipsPkg.absolutePath}\"")
 }
 
 /**
@@ -55,9 +65,8 @@ fun localFipsCargoConfigArgs(): List<String> {
  * build against fips master — which has no roles — needs nothing set.
  */
 fun mycoCoreFeatureArgs(): List<String> {
-    val fipsPath = System.getenv("MYCO_FIPS_REPO_PATH")?.takeIf { it.isNotBlank() }
-        ?: return emptyList()
-    val transportConfig = file(fipsPath).resolve("src/config/transport.rs")
+    val fipsPkg = localFipsPackageDir() ?: return emptyList()
+    val transportConfig = fipsPkg.resolve("src/config/transport.rs")
     val multipath = transportConfig.isFile && transportConfig.readText().contains("pub enum TransportRole")
     return if (multipath) listOf("--features", "fips-multipath") else emptyList()
 }
