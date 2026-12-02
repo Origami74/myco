@@ -139,11 +139,11 @@ relay (`signaling.neighborhood`).
 - **Not kept.** A signal goes to this device's subscribers and, as policy
   allows, to the links carrying the neighborhood. It is never written to
   the scoped store, so no later reader (here or on a peer) sees it.
-- **One hop.** A signal published here goes to the linked peers with
-  `ttl = 0`; one a peer sends is not passed on to other links, pushed or
-  following an open `REQ`, whatever hops the neighborhood gives. A call is
-  between two linked phones: passing signals on would only let one link
-  spend this device's signal budget on the next.
+- **As far as posts.** The neighborhood does not tell signals apart:
+  they travel its reach like any post, pushed on and following open
+  `REQ`s while hops are left, so a call reaches whoever the
+  neighborhood's posts reach, linked or not. Close stops them at the
+  next phone.
 - **Once.** Each id is passed on once per neighborhood. An id is
   remembered until its `created_at` is 5 minutes past, when a replay is
   too old to take anyway. Each link may have 1024 remembered per
@@ -157,8 +157,7 @@ relay (`signaling.neighborhood`).
 - **Paced.** Each link may pass 20 signals a second, in bursts of 100;
   past that they are dropped.
 - Everything else about carriage is unchanged: mutes, publish hops (`0`
-  sends to no peer), and which links carry the neighborhood. In `nearby` a
-  signal reaches the phones in reach and stops.
+  sends to no peer), and which links carry the neighborhood.
 
 Other ephemeral kinds are still refused: what the store does not keep is
 not carried.
