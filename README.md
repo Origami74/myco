@@ -11,7 +11,9 @@ way to ring each other. With Myco they invite you into a neighborhood and hand
 the app over, and it is on your phone too. It opens full-screen like any other app, and it still opens
 with no signal. Once you have it, you can hand it on to the next person.
 
-<!-- screenshots of the Neighbors tab: TODO -->
+|  |  |
+| :--: | :--: |
+| ![The Neighbors tab: people here now, Nearby and your neighborhoods](docs/images/01-neighbors.png)<br>**Your neighbors** | ![A neighborhood: its people, posts reach and update switches](docs/images/02-neighborhood.png)<br>**A neighborhood** |
 
 |  |  |
 | :--: | :--: |
