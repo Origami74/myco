@@ -423,7 +423,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restart, and once more if its scanner hears nothing for two minutes.
 
 - **Closing a subscription to several neighborhoods lets go of all of
-  them.** Only the last one stopped; the rest kept following their peers.
+  them.** Closing it, replacing it or closing the app's window stopped only
+  the last; the rest kept following their peers until one sent something.
 - **The mesh is up however Myco starts.** It came up only when Myco's main
   screen opened, so an app opened from its home-screen icon, a share into
   Myco, or a phone just restarted had no mesh until then. It now starts

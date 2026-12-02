@@ -194,14 +194,27 @@ pub const SEEN_PER_SUBSCRIPTION: usize = 4096;
 /// never the map's key, so a subscription replaced under the same `subId`, or
 /// closed, cannot be written into by the task it outlived — even while a
 /// snapshot of the session keeps the old work scope alive.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Generation {
     ids: HashSet<[u8; 32]>,
     closed: bool,
     /// Weak so a backlog handle cannot keep the session's work alive.
     work: std::sync::Weak<ScopeOwner>,
-    /// Woken when it ends (see [`SubscriptionHandle::closed`]).
-    wakers: Vec<std::task::Waker>,
+    /// Flips to `true` when it ends, waking every task waiting in
+    /// [`SubscriptionHandle::closed`]: one per address an `outbox`
+    /// subscription follows. Shared so the flip can happen outside the lock.
+    ended: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for Generation {
+    fn default() -> Self {
+        Self {
+            ids: HashSet::new(),
+            closed: false,
+            work: std::sync::Weak::new(),
+            ended: Arc::new(tokio::sync::watch::Sender::new(false)),
+        }
+    }
 }
 
 type GenerationRef = Arc<Mutex<Generation>>;
@@ -209,18 +222,17 @@ type GenerationRef = Arc<Mutex<Generation>>;
 /// Mark the generation closed before stopping work. Callbacks and wakeups
 /// run outside the subscription locks: they may re-enter the session.
 fn end_generation(generation: &GenerationRef) {
-    let (work, wakers) = {
+    let (work, ended) = {
         let mut generation = generation.lock().unwrap();
         generation.closed = true;
-        (
-            generation.work.upgrade(),
-            std::mem::take(&mut generation.wakers),
-        )
+        (generation.work.upgrade(), generation.ended.clone())
     };
     if let Some(work) = work {
         work.cancel();
     }
-    wakers.into_iter().for_each(std::task::Waker::wake);
+    // `send_replace`, not `send`: the value must change even while no task
+    // is waiting, so one that starts waiting later sees it ended.
+    ended.send_replace(true);
 }
 
 /// Per live subscription, its current generation. Shared by every clone of
@@ -278,17 +290,14 @@ impl SubscriptionHandle {
     }
 
     /// Resolves once the subscription is over: closed, replaced, or failed.
+    /// Any number of tasks may wait on one subscription; all are woken.
     pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let generation = self.generation.clone();
-        std::future::poll_fn(move |cx| {
-            let mut generation = generation.lock().unwrap();
-            if generation.closed {
-                return std::task::Poll::Ready(());
-            }
-            if !generation.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                generation.wakers.push(cx.waker().clone());
-            }
-            std::task::Poll::Pending
+        let mut ended = self.generation.lock().unwrap().ended.subscribe();
+        // Boxed so it is `Unpin`, as `take_until` on a feed needs.
+        Box::pin(async move {
+            // An error means the generation itself is gone: nothing can
+            // deliver for it any more, which is over too.
+            let _ = ended.wait_for(|over| *over).await;
         })
     }
 
@@ -448,10 +457,9 @@ impl Session {
             .get(&(domain.to_string(), sub_id.to_string()))
             .cloned()
             .unwrap_or_else(|| {
-                Arc::new(Mutex::new(Generation {
-                    closed: true,
-                    ..Default::default()
-                }))
+                let ended = Arc::new(Mutex::new(Generation::default()));
+                end_generation(&ended);
+                ended
             });
         SubscriptionHandle {
             generation,
@@ -1075,6 +1083,41 @@ mod tests {
                 .await
                 .expect("every waiter wakes")
                 .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_after_the_close_ends_at_once() {
+        let mut s = session(&[]);
+        s.subscribe_in("neighbor", "s", vec![]).unwrap();
+        let handle = s.subscription_handle("neighbor", "s");
+        s.unsubscribe_in("neighbor", "s");
+        let not_live = s.subscription_handle("neighbor", "gone");
+        for wait in [handle.closed(), not_live.closed()] {
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+                .await
+                .expect("already over");
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_or_ending_a_subscription_wakes_every_waiter() {
+        let mut s = session(&[]);
+        for end in [
+            |s: &mut Session| s.subscribe_in("neighbor", "s", vec![]).unwrap(),
+            |s: &mut Session| s.end_subscriptions(),
+        ] {
+            s.subscribe_in("neighbor", "s", vec![]).unwrap();
+            let handle = s.subscription_handle("neighbor", "s");
+            let waiters: Vec<_> = (0..3).map(|_| tokio::spawn(handle.closed())).collect();
+            tokio::task::yield_now().await;
+            end(&mut s);
+            for waiter in waiters {
+                tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                    .await
+                    .expect("every waiter wakes")
+                    .unwrap();
+            }
         }
     }
 }
