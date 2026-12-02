@@ -16,12 +16,21 @@ function harness(domains = ['shell', 'webrtc'], timers = null) {
     addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn); },
   };
   const errors = [];
+  // With fake timers the clock is fake too: firing a timer means its time
+  // came, so the clock moves to when it was due. Request deadlines check the
+  // clock, not merely that a timer fired.
+  let clock = 0;
   const context = vm.createContext({
     window, crypto, TextDecoder, Uint8Array, Promise, Set, Map, Object, Error,
     JSON, clearTimeout, decodeURIComponent, Array, navigator: {},
+    performance: timers ? { now: () => clock } : performance,
     console: { error: (...a) => errors.push(a) },
     setTimeout: timers
-      ? (fn, ms) => { timers.push({ fn, ms }); return timers.length; }
+      ? (fn, ms) => {
+          const due = clock + ms;
+          timers.push({ fn: () => { clock = Math.max(clock, due); fn(); }, ms });
+          return timers.length;
+        }
       : (fn, ms) => { const t = setTimeout(fn, ms); t.unref(); return t; },
     Navigator: function () {},
   });

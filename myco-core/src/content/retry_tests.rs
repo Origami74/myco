@@ -21,7 +21,10 @@ fn record_allocation(bytes: usize) {
     });
     // A first lock may allocate (macOS boxes its pthread mutexes): that
     // allocation re-enters here and must not probe again.
-    if IN_LOCK_PROBE.try_with(|busy| busy.replace(true)).unwrap_or(true) {
+    if IN_LOCK_PROBE
+        .try_with(|busy| busy.replace(true))
+        .unwrap_or(true)
+    {
         return;
     }
     let _ = LOCK_CONTENT.try_with(|slot| {
