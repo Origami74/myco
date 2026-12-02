@@ -1910,3 +1910,87 @@ async fn a_server_announcing_encryption_is_wrapped_from_the_first_message() {
     );
     assert!(pending.await.unwrap().get("error").is_none());
 }
+
+/// The limit is on the id as JSON: a string's quotes count.
+#[tokio::test]
+async fn a_request_id_over_the_limit_is_refused() {
+    let net = Net::new();
+    let server = Keys::generate();
+    net.auto_initialize(&server, false);
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    let fast = || Some(json!({"timeoutMs": 1, "initialize": false}));
+    let longest = json!("x".repeat(MAX_CLIENT_ID_BYTES - 2));
+    assert_eq!(longest.to_string().len(), MAX_CLIENT_ID_BYTES);
+    let r = call(
+        &ctx,
+        &mut s,
+        &req("fits", &server, tools_call(longest), fast()),
+    )
+    .await;
+    assert_ne!(r["error"], INVALID_MESSAGE, "{r}");
+    let sent_before = net.sent_to(&server).len();
+    let over = json!("x".repeat(MAX_CLIENT_ID_BYTES - 1));
+    let r = call(
+        &ctx,
+        &mut s,
+        &req("over", &server, tools_call(over), fast()),
+    )
+    .await;
+    assert_eq!(r["error"], INVALID_MESSAGE);
+    assert_eq!(net.sent_to(&server).len(), sent_before, "nothing sent");
+}
+
+/// Past the bound the oldest finished ids are let go, and only those: one
+/// whose call is still waiting for its answer is never free to reuse.
+#[tokio::test]
+async fn used_request_ids_are_bounded_but_never_while_running() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    // A call that stays open throughout; it also opens the session, so each
+    // short call below reaches the send.
+    let running = spawn_call(
+        &ctx,
+        &s,
+        req(
+            "long",
+            &server,
+            tools_call(json!("running")),
+            Some(json!({"timeoutMs": 120_000, "initialize": false})),
+        ),
+    );
+    sent(&net, &server, 1).await;
+    let fast = || Some(json!({"timeoutMs": 1, "initialize": false}));
+    for n in 0..CLIENT_ID_MEMORY + 50 {
+        let r = call(
+            &ctx,
+            &mut s,
+            &req("r", &server, tools_call(json!(n)), fast()),
+        )
+        .await;
+        assert_eq!(r["error"], RELAY_TIMEOUT, "call {n}");
+    }
+    let endpoint = ctx.cvm.existing_endpoint(&s).unwrap();
+    let session = endpoint.servers.lock().unwrap()[&server.public_key()].clone();
+    assert_eq!(
+        session.state.lock().unwrap().client_ids.len(),
+        CLIENT_ID_MEMORY + 1,
+        "the finished ones, and the running one"
+    );
+    for (id, refused) in [
+        (json!("running"), true),
+        (json!(CLIENT_ID_MEMORY + 49), true),
+        (json!(0), false),
+    ] {
+        let r = call(
+            &ctx,
+            &mut s,
+            &req("again", &server, tools_call(id.clone()), fast()),
+        )
+        .await;
+        assert_eq!(r["error"] == INVALID_MESSAGE, refused, "id {id}: {r}");
+    }
+    running.abort();
+}
