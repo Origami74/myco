@@ -384,7 +384,7 @@ impl AppRuntime {
         #[cfg(target_os = "android")]
         crate::mesh_net::init(
             rt.handle(),
-            fips::Ipv6Address::from_node_addr(node.node_addr()).to_ipv6(),
+            fips::fips_core::identity::Ipv6Address::from_node_addr(node.node_addr()).to_ipv6(),
         );
 
         // The content layer (relay + Blossom + gateway + Library) lives for the
@@ -750,10 +750,12 @@ impl AppRuntime {
     /// `aware_slots` sizes the Aware UDP instance pool (see
     /// [`aware_udp_slots`]).
     fn build_node(data_dir: &str, wifi_aware: bool, aware_slots: u8) -> anyhow::Result<fips::Node> {
+        // fips no longer reads a key from its config: the node runs as the
+        // identity it is handed, Myco's persisted one.
         let nsec = identity_store::load_or_generate(Path::new(data_dir))?;
+        let identity = fips::Identity::from_secret_str(&nsec)
+            .map_err(|e| anyhow::anyhow!("stored fips identity unreadable: {e}"))?;
         let mut config = fips::Config::new();
-        config.node.identity.nsec = Some(nsec);
-        config.node.identity.persistent = true;
         config.tun.enabled = false;
         // The built-in `.fips` responder runs, and Myco proxies to it.
         //
@@ -885,7 +887,8 @@ impl AppRuntime {
             );
             config.transports.udp = fips::config::TransportInstances::Named(instances);
         }
-        fips::Node::new(config).map_err(|e| anyhow::anyhow!("fips Node::new failed: {e}"))
+        fips::Node::with_identity(identity, config)
+            .map_err(|e| anyhow::anyhow!("fips Node::with_identity failed: {e}"))
     }
 
     /// Unlink the control socket file before a node is built, so the next

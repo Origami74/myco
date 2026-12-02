@@ -92,7 +92,7 @@ static QUERY_ID: AtomicU16 = AtomicU16::new(1);
 /// other host.
 fn fips_name_ip(host: &str) -> Option<(String, std::net::Ipv6Addr)> {
     let npub = host.trim_end_matches('.').strip_suffix(".fips")?;
-    let ip = fips::PeerIdentity::from_npub(npub)
+    let ip = fips::fips_core::identity::PeerIdentity::from_npub(npub)
         .ok()?
         .address()
         .to_ipv6();
@@ -221,7 +221,7 @@ fn register_route(npub: &str, addr: SocketAddr) -> bool {
 /// when it is reached for. Fire-and-forget on its own thread: the caller is a
 /// tokio task and this must not be what stalls it.
 pub fn warm_route(npub: &str) {
-    if fips::PeerIdentity::from_npub(npub).is_err() {
+    if fips::fips_core::identity::PeerIdentity::from_npub(npub).is_err() {
         return;
     }
     let Some(addr) = responder_addr() else {
@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn a_fips_name_maps_to_its_mesh_address_without_a_lookup() {
         let npub = some_npub();
-        let want = fips::PeerIdentity::from_npub(&npub)
+        let want = fips::fips_core::identity::PeerIdentity::from_npub(&npub)
             .unwrap()
             .address()
             .to_ipv6();

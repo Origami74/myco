@@ -129,8 +129,8 @@ crypto wholesale by embedding the upstream `fips` crate in-process.
 ([diagrams/01-system-layering.svg](../diagrams/01-system-layering.svg)), after the
 L2CAP CoC connect, the peers exchange a pre-handshake pubkey frame
 (`[0x00][pubkey:32]` = 33 bytes) and then run Noise IK to authenticate the link
-([../../reference/fips/src/transport/ble/io.rs](../../../reference/fips/src/transport/ble/io.rs),
-[../../reference/fips/src/transport/ble/mod.rs](../../../reference/fips/src/transport/ble/mod.rs)).
+([../../reference/fips/crates/fips/src/transport/ble/io.rs](../../../reference/fips/crates/fips/src/transport/ble/io.rs),
+[../../reference/fips/crates/fips/src/transport/ble/mod.rs](../../../reference/fips/crates/fips/src/transport/ble/mod.rs)).
 Identity is the **pubkey**, never the MAC address — so Android MAC
 randomization is harmless, and a spoofed MAC gains nothing because it cannot
 complete the Noise handshake. BLE adverts carry the service UUID, the L2CAP
@@ -472,7 +472,7 @@ is saved, so a crash cannot leave a message the sweep never hears of.
   per-transport default exposures.
 - [../../reference/fips/docs/design/fips-session-layer.md](../../../reference/fips/docs/design/fips-session-layer.md)
   — Noise XK end-to-end session layer and FSP port-multiplexing.
-- [../../reference/fips/src/transport/ble/io.rs](../../../reference/fips/src/transport/ble/io.rs)
+- [../../reference/fips/crates/fips/src/transport/ble/io.rs](../../../reference/fips/crates/fips/src/transport/ble/io.rs)
   — BLE pubkey pre-handshake and the `BleIo` surface Myco implements.
 - `../../reference/site-deck/docs/nsite-protocol.md` (nsite-deck reference)
   — nsite manifest event format (signed events, path→hash tags).
