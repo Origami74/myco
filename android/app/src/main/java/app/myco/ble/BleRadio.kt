@@ -784,6 +784,11 @@ class BleRadio(context: Context) {
             BleHealth.emptyScanWindows = empty
             if (empty >= SILENT_WINDOWS_BEFORE_ALARM) BleHealth.scannerConfirmedSilent = true
             Log.w(TAG, "scan summary: 0 adverts in ${secs}s — scanner produced nothing (window $empty)")
+            if (empty >= DEAF_WINDOWS && !deafReported) {
+                deafReported = true
+                Log.w(TAG, "scanner deaf for $empty windows — asking for a lane rebuild")
+                onScannerDeaf?.invoke()
+            }
             return
         }
         // One advert of any kind proves the scanner is delivering, so both the
@@ -792,6 +797,7 @@ class BleRadio(context: Context) {
         // radio having recovered.
         BleHealth.emptyScanWindows = 0
         BleHealth.scannerConfirmedSilent = false
+        deafReported = false
         val tail = if (silent.isEmpty()) {
             ""
         } else {
@@ -1119,6 +1125,22 @@ class BleRadio(context: Context) {
          *  full minute of listening, so a scanner merely slow to deliver its
          *  first result is never accused. */
         private const val SILENT_WINDOWS_BEFORE_ALARM = 2
+
+        /** Consecutive empty windows before the radio asks to be rebuilt
+         *  ([onScannerDeaf]): two minutes of hearing nothing. A scanner left
+         *  registered with a Bluetooth process that has since restarted
+         *  reports success and delivers nothing, forever. */
+        const val DEAF_WINDOWS = 4
+
+        /** Called (on the scan-summary thread) once a radio's scanner has been
+         *  deaf for [DEAF_WINDOWS] windows. [BleService] rebuilds the lane. */
+        @Volatile
+        var onScannerDeaf: (() -> Unit)? = null
+
+        /** [onScannerDeaf] has fired for this deaf spell. Cleared only by a real
+         *  advert, so a place with nothing to hear asks once, not on a loop. */
+        @Volatile
+        private var deafReported = false
 
         /** Background scan: batched delivery window (controller-offloaded). */
         private const val BACKGROUND_BATCH_MS = 5000L

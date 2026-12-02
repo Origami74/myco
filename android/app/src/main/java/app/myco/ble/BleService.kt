@@ -59,6 +59,16 @@ class BleService : Service() {
      */
     private var parked = false
 
+    /**
+     * An adapter `STATE_OFF` was broadcast since the last settle. A Bluetooth
+     * process restart (a controller timeout, `hci_timeout_abort`) goes OFF and
+     * ON again inside [ADAPTER_SETTLE_MS], so the settle only ever sees ON and
+     * the lane never parks — yet the radio's scanner, advertiser and L2CAP
+     * listener all belonged to the process that died. Remembering the OFF is
+     * what tells that apart from a duplicate ON.
+     */
+    private var sawOff = false
+
     /** Consecutive rebuilds that came up without an L2CAP listener. */
     private var rebuilds = 0
 
@@ -89,11 +99,14 @@ class BleService : Service() {
         // for is precisely the one where there is no working radio to hang it
         // off. Unregistered in [onDestroy].
         registerAdapterWatch()
+        BleRadio.onScannerDeaf = { handler.post(rebuildDeafLane) }
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(settleAdapterState)
         handler.removeCallbacks(checkRebuild)
+        handler.removeCallbacks(rebuildDeafLane)
+        BleRadio.onScannerDeaf = null
         adapterWatch?.let { runCatching { unregisterReceiver(it) } }
         adapterWatch = null
         if (running) stopBle()
@@ -236,6 +249,7 @@ class BleService : Service() {
                 // looking rebuilt. Settled states only.
                 if (state != BluetoothAdapter.STATE_ON && state != BluetoothAdapter.STATE_OFF) return
                 Log.i(TAG, "bluetooth adapter ${if (state == BluetoothAdapter.STATE_ON) "ON" else "OFF"}")
+                if (state == BluetoothAdapter.STATE_OFF) sawOff = true
                 // Coalesce. Each settled state cancels the pending apply and
                 // re-arms it, so an off/on/off flurry converges on **one**
                 // rebuild-or-park decided against whatever the adapter finally
@@ -252,6 +266,20 @@ class BleService : Service() {
     }
 
     private val settleAdapterState = Runnable { applyAdapterState() }
+
+    /**
+     * The radio's scanner has gone deaf under an adapter that reports ON (see
+     * [BleRadio.onScannerDeaf]): rebuild the lane once, as for a Bluetooth
+     * restart. Only once per deaf spell — the radio asks again only after a
+     * real advert has been heard — so a place where there is truly nothing
+     * to hear, or a scan blocked by location being off, costs one rebuild,
+     * not a rebuild every few minutes.
+     */
+    private val rebuildDeafLane = Runnable {
+        if (!running || parked || !adapterOn()) return@Runnable
+        rebuilds = 0
+        rebuildLane("scanner heard nothing for ${BleRadio.DEAF_WINDOWS} windows")
+    }
 
     /**
      * Bring the lane into line with the adapter.
@@ -272,13 +300,16 @@ class BleService : Service() {
     private fun applyAdapterState() {
         if (!running) return
         if (adapterOn()) {
-            if (!parked) {
+            val restarted = sawOff
+            sawOff = false
+            if (!parked && !restarted) {
                 Log.i(TAG, "bluetooth on and the lane was never parked — nothing to recover")
                 return
             }
             rebuilds = 0
-            rebuildLane("bluetooth came back")
+            rebuildLane(if (parked) "bluetooth came back" else "bluetooth restarted under a live radio")
         } else {
+            sawOff = false
             handler.removeCallbacks(checkRebuild)
             if (parked && radio == null) return // already parked; nothing to do
             parked = true

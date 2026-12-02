@@ -416,6 +416,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Bluetooth keeps working after Android restarts it.** When a phone's
+  Bluetooth controller hangs, Android restarts Bluetooth in about a second.
+  Myco missed that and kept a scanner that heard nothing until Bluetooth
+  was turned off and on by hand. It now rebuilds Bluetooth after such a
+  restart, and once more if its scanner hears nothing for two minutes.
+
 - **The mesh is up however Myco starts.** It came up only when Myco's main
   screen opened, so an app opened from its home-screen icon, a share into
   Myco, or a phone just restarted had no mesh until then. It now starts
