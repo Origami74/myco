@@ -11,32 +11,18 @@ map, the [index](./README.md).
 
 ---
 
-## Status — 2026-11-12
+## Status — 2026-12-02
 
-**Shipped in v0.13.0** (2026-11-12; the [CHANGELOG](../CHANGELOG.md) and
+**Shipped in v0.14.0** (2026-12-02; the [CHANGELOG](../CHANGELOG.md) and
 [release notes](../RELEASE-NOTES.md) have the detail):
-
-- **Myco updates from other phones.** Phones keep the newest release APK and
-  serve it to other phones over the mesh (in v0.13.0 over the Circle; on
-  this branch through neighborhoods' `myco-release` extension); it is checked against Zapstore's
-  publisher-signed file event and the release key, and Android asks before
-  installing (N11).
-- **Share Myco**, over a hotspot page or the Android share menu.
-- **No VPN needed.** Myco's own traffic runs on an in-app TCP/IP stack; the
-  VPN is opt-in, for other apps and the exit proxy.
-- **NAP-GAMEPAD** controller input for napplets.
-- Fixes: USB relink without a replug and on quick replugs, fewer USB
-  permission prompts, no stale USB lane, desktop fips discovering phones on
-  the LAN, napplets surviving rotation.
-
-**Built since v0.13.0, not yet released** (on the `feat/nap-neighbor`
-branch; see the CHANGELOG's `[Unreleased]`):
 
 - **Neighborhoods replace the Circle.** Links set up from one-time
   invitations (`https://napplet.link/neighborhood/join#invite=…` by QR, share link or NFC), a link key per
   link, signed offers, the link service on `:4873`, traffic scoped per
   neighborhood and passed on link to link, and per-neighborhood reach —
   [nap-neighbor/](design/nap-neighbor/README.md).
+- **Nearby**, a neighborhood of the phones in Bluetooth reach, linked by a
+  one-time secret heard over Bluetooth and forgotten when they leave.
 - **Apps and updates through neighborhoods.** `napplet-updates`,
   `nsite-updates` and `myco-release` extensions, each with a Get and a Share
   switch per neighborhood; a missing app is fetched from the neighborhoods
@@ -47,6 +33,13 @@ branch; see the CHANGELOG's `[Unreleased]`):
 - **NAP-NEIGHBOR** for napplets
   ([napplet/naps#146](https://github.com/napplet/naps/pull/146)), with
   `neighborhood://` addresses for `relay`, `outbox`, `resource` and `upload`.
+- **Sharing a file with someone nearby**, encrypted and fetched by code.
+- **NAP-WEBRTC** (direct connections, with FIPS as a path), **NAP-CVM**
+  (the ContextVM bridge) and the current **NAP-INTENT** draft
+  (`intent.launch`, handler hints).
+- **Energy:** idle polling and payload copies removed across the core and
+  shell; Bluetooth recovers after Android restarts it; the mesh starts
+  however the process starts.
 - **Removed:** pairing (`myco://pair/`, kinds 9101–9103), the Circle (not
   migrated: people re-invite), general event gossip and backlog resync,
   outbox mesh lanes, NAP-MESH and the App reach setting, manifest forwarding
@@ -55,7 +48,7 @@ branch; see the CHANGELOG's `[Unreleased]`):
 
 ## Earlier releases
 
-**Shipped** (v0.12.0 and v0.12.1 — update notices, private data for napplets, `blossom-local` uploads, NAP-FS, `napplet.link`, Android TV, permission groups, current fips; v0.11.0 — the USB lane (phone to phone and phone to desktop over a cable), a native TUN pump, napplets in the current NIP-5D format and their icons, `https:` resources, `mesh.blobs`, authors' Blossom server lists; v0.10.0 — NAP-UPLOAD, the setup popup and Settings › Permissions, mesh over public internet nodes, app links installing from phones nearby, the SOCKS5 full-tunnel exit; v0.9.1 — Composer and Noris, streamed napplet backlogs, a 22 MB APK; v0.9.0 — NAP-INTENT, the shell cache and NAP-LOCAL, streamed
+**Shipped** (v0.13.0 — updates from other phones, Share Myco, no VPN needed, NAP-GAMEPAD, USB relink fixes; v0.12.0 and v0.12.1 — update notices, private data for napplets, `blossom-local` uploads, NAP-FS, `napplet.link`, Android TV, permission groups, current fips; v0.11.0 — the USB lane (phone to phone and phone to desktop over a cable), a native TUN pump, napplets in the current NIP-5D format and their icons, `https:` resources, `mesh.blobs`, authors' Blossom server lists; v0.10.0 — NAP-UPLOAD, the setup popup and Settings › Permissions, mesh over public internet nodes, app links installing from phones nearby, the SOCKS5 full-tunnel exit; v0.9.1 — Composer and Noris, streamed napplet backlogs, a 22 MB APK; v0.9.0 — NAP-INTENT, the shell cache and NAP-LOCAL, streamed
 reads over a shared relay pool, Chronofeed and Simple Profile; v0.8.1 —
 local-first napplet reads, author relay lookup, relay skip list and selection; v0.8.0 — accounts, the AppStore napplet, updates over
 the Circle; v0.7.0 — the napplet runtime, file sharing, multi-path peering):

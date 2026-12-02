@@ -7,171 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **Calls reach everyone a neighborhood's posts reach.** WebRTC signaling
-  inside a neighborhood went only to the phones directly linked to you, so
-  a call between two people linked through a third never started. Signals
-  now travel the neighborhood like posts, as far as its **Posts reach**
-  allows, and are still never kept.
-- New installs come with Doodle Duo, Minesweeper and the bitchat napplet
-  preinstalled. The myco-bitchat nsite is no longer installed on first run;
-  devices that already have it keep it.
-- A preinstalled app that could not be downloaded on first run is fetched
-  again on its own every 30 seconds while it is missing, from a phone in
-  reach first, then the internet. A phone set up with no internet gets its
-  apps from the phones around it, with no tap on the dimmed tile.
-
-### Fixed
-
-- A post that reaches the phone over two links at once is kept and passed
-  on once, and counted once against the neighborhood's limit.
-- A neighborhood left and joined again through an invitation, a share or
-  an app keeps posts again; until a restart it quietly kept nothing. Joined
-  again right after leaving, it no longer loses what arrived in between.
-- **Posts pass through the phone in the middle again.** A post a linked
-  phone pushed in was kept but not given to anyone following this phone,
-  so with three phones in a chain, messages reached one end and not the
-  other.
-- Sending files to several neighbors at once can't run the phone out of
-  memory: at most 128 MB is held while files are sent, at most 64 MB of it
-  for one neighbor, so small files still go out while a large one is sent.
-  A neighbor that stops reading for 30 seconds is cut off.
-- A neighbor that stopped answering is checked on less often, backing off
-  from every minute to every 10 minutes. Opening Myco checks it again at once.
-- Reduce idle UDP descriptor fan-out polling while fencing already-received
-  socket announcements across node replacement and withdrawal. LAN and Aware
-  descriptor delivery remains event-driven; sockets remain owned by the node.
-### Performance
-
-- Reuse each neighborhood link's derived signing keys across presence checks,
-  authenticated requests and link snapshots instead of repeatedly parsing the
-  stored secret. Persisted links and authentication behavior are unchanged.
-### Performance
-
-- Public-node planning no longer clones the shipped recommendation list or
-  builds a temporary membership index on each tick, including while disabled
-  or offline. Connection selection, owned-link disconnection, and retry
-  timing are unchanged.
-### Performance
-
-- Neighborhood live feeds and link relay sessions receive only their own
-  neighborhood's events, avoiding unrelated wakeups and event clones. Quiet
-  neighborhoods no longer lose pending live events to another scope's traffic.
-### Changed
-
-- Search all eligible local neighborhood scopes before fetching app, site, or
-  release blobs from linked peers. A local hit avoids an unnecessary transfer
-  and the incidental scoped write in an earlier neighborhood.
-### Performance
-
-- Connected, unchanged gamepad input is compared directly against a detached
-  snapshot without rebuilding arrays or serializing state each display frame.
-  Native input is still sampled every frame; timestamp-only changes remain visible.
-### Performance
-
-- Build the shell's neighborhood view from an owned display-only link snapshot,
-  without cloning link secrets or signed service offers on each state poll.
-  Link ordering, pending shares, nearby counts and live reachability are unchanged.
-### Changed
-
-- Repeated reads of the newest protected cache entry no longer mark its
-  unchanged index for a full snapshot rewrite. Other reads still update cache
-  eviction order normally.
-### Performance
-
-- Custom Blossom size preflights use HEAD metadata instead of downloading and
-  hashing the full blob. Servers without usable HEAD metadata retain verified
-  GET fallback; subsequent content reads still verify the requested hash.
-### Performance
-
-- Reuse bounded, instance-owned parsed nsite manifests across gateway asset
-  requests, avoiding repeated path-map construction and aggregate computation.
-  Manifest selection and all-blob readiness checks still run on every request;
-  site updates, removals and missing blobs remain immediately visible.
-### Changed
-
-- Stream precompressed Blossom downloads in bounded chunks instead of retaining
-  the whole compressed APK in memory for a slow or disconnected peer.
-### Changed
-
-- Clearing the blob cache deletes files directly instead of first collecting
-  every blob's name and metadata, keeping memory bounded for large caches.
-  Orphaned compressed variants and interrupted-write temporary files are
-  cleared too.
-### Performance
-
-- Selective relay cleanup lists event IDs without copying every stored
-  event's content and tags into memory before deciding what to keep.
-### Changed
-
-- Relay and outbox event results now move their serialized event into the
-  response envelope instead of allocating a second JSON copy. Event fields
-  and optional relay hints are unchanged.
-### Performance
-
-- Napplet delivery ledgers set Bloom-filter bits directly instead of allocating
-  temporary index vectors for each newly recorded event or blob. Filter growth,
-  membership checks and the memory cap are unchanged.
-### Performance
-
-- CVM discovery moves already-owned announcements into its newest-event map
-  instead of cloning the first event in each slot, and parses JSON only for
-  server announcements. Unused capability payloads no longer add cloning or
-  JSON-allocation work; newest-event, pricing and server metadata behavior is
-  unchanged.
-### Performance
-
-- Validate napplet intent payload sizes without allocating a serialized copy;
-  stop serialization at the existing 64 KiB limit without changing refusal replies.
-### Performance
-
-- Check napplet event content for NIP-44 payloads using bounded stack scratch
-  space instead of allocating a decoded copy, including for long plaintext.
-### Performance
-
-- Assemble napplet iframe documents in one exactly sized buffer, avoiding
-  temporary copies of the capability prelude and escaped Content-Security-Policy.
-  Document bytes and iframe isolation are unchanged.
-### Performance
-
-- Deduplicate normalized NAP-IDENTITY follows/mutes keys inline, allocating
-  output key strings only for unique answers rather than every input tag.
-### Changed
-
-- Neighborhood reads deduplicate event IDs with a local set instead of repeated
-  scans, preserving first-seen order and held-only, grant, filter, and error behavior.
-### Performance
-
-- Keep a running byte total for each napplet's local upload budget instead
-  of re-summing its retained upload history on every request. Existing
-  napplets also reuse their budget-map key without cloning its strings.
-  Preserve expiry/refund accounting and refuse oversized charges without
-  overflowing. This reduces upload-path work, not idle wakeups; no battery
-  improvement has been measured.
-### Performance
-
-- Reuse one shared request-body allocation across Blossom upload retries and
-  mirroring instead of copying the entire payload for each server attempt.
-### Performance
-
-- Convert incoming internet relay events directly into verified core events,
-  retaining their owned content buffer instead of building an intermediate
-  JSON object. Existing parsing and signature-verification behavior is preserved.
-### Performance
-
-- Select the newest nsite manifest in one pass without sorting the relay answer
-  or cloning its site identifiers; preserve first-answer timestamp ties.
-### Performance
-
-- Count event-cache JSON bytes without retaining a payload-sized JSON buffer
-  during ingest and startup reconciliation; cache budget estimates are unchanged.
-### Changed
-
-- **Less copying for typed-view uploads.** NAP-UPLOAD encodes ordinary
-  typed-array and DataView byte ranges without an extra payload-sized buffer
-  copy (up to 16 MiB). View snapshots, asynchronous delivery and the size cap
-  are preserved; shared buffers still take a snapshot copy.
+## [0.14.0] - 2026-12-02
 
 ### Added
 
@@ -189,10 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answer: a signal is on its way once one relay has taken it.
 - **Turn the mesh on from an app.** When an app sends into Nearby while
   the mesh is off, its window offers to turn the mesh on, once.
-- **Permissions settings refresh without idle polling.** Re-read permissions on
-  resume, prompt results, relevant settings changes and VPN tunnel transitions,
-  instead of making system permission checks every second while the page is idle.
-
 - **Share files with someone near you.** Share a photo or any file from
   another app and pick Myco. It's encrypted and kept for the phones in
   Nearby, and nobody is told: you get a code (QR, NFC tap or link) to show
@@ -257,12 +89,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Calls reach everyone a neighborhood's posts reach.** WebRTC signaling
+  inside a neighborhood went only to the phones directly linked to you, so
+  a call between two people linked through a third never started. Signals
+  now travel the neighborhood like posts, as far as its **Posts reach**
+  allows, and are still never kept.
+- **More apps out of the box.** New installs come with Doodle Duo,
+  Minesweeper and the bitchat napplet preinstalled. The myco-bitchat nsite
+  is no longer installed on first run; devices that already have it keep it.
+- **Preinstalled apps arrive from the phones around you.** One that could
+  not be downloaded on first run is fetched again on its own every 30
+  seconds while it is missing, from a phone in reach first, then the
+  internet. A phone set up with no internet gets its apps from its
+  neighbors, with no tap on the dimmed tile.
+- **Built on fips's workspace layout.** fips split into a workspace
+  (`crates/fips`, with the protocol core beside it as `fips-core`); Myco
+  builds against it and hands the node its stored key, since fips's config
+  no longer carries one. Mesh traffic is unchanged.
+- Search all eligible local neighborhood scopes before fetching app, site, or
+  release blobs from linked peers. A local hit avoids an unnecessary transfer
+  and the incidental scoped write in an earlier neighborhood.
+- Repeated reads of the newest protected cache entry no longer mark its
+  unchanged index for a full snapshot rewrite. Other reads still update cache
+  eviction order normally.
+- Stream precompressed Blossom downloads in bounded chunks instead of retaining
+  the whole compressed APK in memory for a slow or disconnected peer.
+- Clearing the blob cache deletes files directly instead of first collecting
+  every blob's name and metadata, keeping memory bounded for large caches.
+  Orphaned compressed variants and interrupted-write temporary files are
+  cleared too.
+- Relay and outbox event results now move their serialized event into the
+  response envelope instead of allocating a second JSON copy. Event fields
+  and optional relay hints are unchanged.
+- Neighborhood reads deduplicate event IDs with a local set instead of repeated
+  scans, preserving first-seen order and held-only, grant, filter, and error behavior.
+- **Less copying for typed-view uploads.** NAP-UPLOAD encodes ordinary
+  typed-array and DataView byte ranges without an extra payload-sized buffer
+  copy (up to 16 MiB). View snapshots, asynchronous delivery and the size cap
+  are preserved; shared buffers still take a snapshot copy.
 - **The native VPN reader sleeps until packets or cancellation arrive.** Each
   tunnel generation has its own cancellation socket, and readers check stop
   between packets so a busy old tunnel cannot delay replacement. If socket
   allocation fails, the reader retains its previous timed wait. The writer's
   bridge wait is unchanged.
-
 - **Neighborhood subscriptions no longer poll every 15 seconds** while idle
   or following healthy peers. Link changes and completed follows wake the
   supervisor; failed follows still retry with bounded backoff.
@@ -273,7 +142,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Standing update subscriptions no longer wake every 30 seconds when idle.**
   Neighborhood changes reconcile them immediately, including turning update
   receiving on; linked peers still reconnect and retry as before.
-
 - **Default apps settings use a lightweight role projection.** Listing handlers
   no longer builds the full intent catalog or copies unused conventions and
   parameter metadata; candidate order, display fields and defaults are unchanged.
@@ -285,7 +153,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extensions, instead of one per call. Answers release deadlines immediately;
   a delayed WebView callback expires overdue calls in one batch. Existing wait
   limits are unchanged, and the timer is absent when no calls are waiting.
-
 - Batch newly minted NAP-NEIGHBOR neighborhood and peer tokens into one durable
   save per enumeration, avoiding repeated whole-store writes and fsyncs. Warm
   enumerations still do not save; token scope and stable addresses are unchanged.
@@ -295,7 +162,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Media seeks read only the requested part of a local nsite file**, rather
   than loading the whole file first. This reduces temporary memory and disk
   work during byte-range requests; it is not a measured battery-life claim.
-
 - **Pending intent requests keep only reply correlation.** Validated invoke
   and launch requests no longer retain a second copy of the incoming wire
   fields, including ignored fields. Cloning a pending request keeps the same
@@ -356,7 +222,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Site imports and syncs reuse the verified signed manifest instead of retaining
   a second deep copy while fetching and storing blobs. Signature checks and
   publish-after-completion activation are unchanged.
-
 - Borrow manifest blob hashes while planning nsite downloads, avoiding string
   copies for repeated paths without changing fetch priority or retries.
 - **Event-cache batches avoid repeated displacement reads.** Replacements
@@ -442,20 +307,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failing the request, and a request whose convention names a different role
   or action is refused as `invalid convention`.
 
+### Performance
+
+- **Permissions settings refresh without idle polling.** Re-read permissions on
+  resume, prompt results, relevant settings changes and VPN tunnel transitions,
+  instead of making system permission checks every second while the page is idle.
+- Reuse each neighborhood link's derived signing keys across presence checks,
+  authenticated requests and link snapshots instead of repeatedly parsing the
+  stored secret. Persisted links and authentication behavior are unchanged.
+- Public-node planning no longer clones the shipped recommendation list or
+  builds a temporary membership index on each tick, including while disabled
+  or offline. Connection selection, owned-link disconnection, and retry
+  timing are unchanged.
+- Neighborhood live feeds and link relay sessions receive only their own
+  neighborhood's events, avoiding unrelated wakeups and event clones. Quiet
+  neighborhoods no longer lose pending live events to another scope's traffic.
+- Connected, unchanged gamepad input is compared directly against a detached
+  snapshot without rebuilding arrays or serializing state each display frame.
+  Native input is still sampled every frame; timestamp-only changes remain visible.
+- Build the shell's neighborhood view from an owned display-only link snapshot,
+  without cloning link secrets or signed service offers on each state poll.
+  Link ordering, pending shares, nearby counts and live reachability are unchanged.
+- Custom Blossom size preflights use HEAD metadata instead of downloading and
+  hashing the full blob. Servers without usable HEAD metadata retain verified
+  GET fallback; subsequent content reads still verify the requested hash.
+- Reuse bounded, instance-owned parsed nsite manifests across gateway asset
+  requests, avoiding repeated path-map construction and aggregate computation.
+  Manifest selection and all-blob readiness checks still run on every request;
+  site updates, removals and missing blobs remain immediately visible.
+- Selective relay cleanup lists event IDs without copying every stored
+  event's content and tags into memory before deciding what to keep.
+- Napplet delivery ledgers set Bloom-filter bits directly instead of allocating
+  temporary index vectors for each newly recorded event or blob. Filter growth,
+  membership checks and the memory cap are unchanged.
+- CVM discovery moves already-owned announcements into its newest-event map
+  instead of cloning the first event in each slot, and parses JSON only for
+  server announcements. Unused capability payloads no longer add cloning or
+  JSON-allocation work; newest-event, pricing and server metadata behavior is
+  unchanged.
+- Validate napplet intent payload sizes without allocating a serialized copy;
+  stop serialization at the existing 64 KiB limit without changing refusal replies.
+- Check napplet event content for NIP-44 payloads using bounded stack scratch
+  space instead of allocating a decoded copy, including for long plaintext.
+- Assemble napplet iframe documents in one exactly sized buffer, avoiding
+  temporary copies of the capability prelude and escaped Content-Security-Policy.
+  Document bytes and iframe isolation are unchanged.
+- Deduplicate normalized NAP-IDENTITY follows/mutes keys inline, allocating
+  output key strings only for unique answers rather than every input tag.
+- Keep a running byte total for each napplet's local upload budget instead
+  of re-summing its retained upload history on every request. Existing
+  napplets also reuse their budget-map key without cloning its strings.
+  Preserve expiry/refund accounting and refuse oversized charges without
+  overflowing. This reduces upload-path work, not idle wakeups; no battery
+  improvement has been measured.
+- Reuse one shared request-body allocation across Blossom upload retries and
+  mirroring instead of copying the entire payload for each server attempt.
+- Convert incoming internet relay events directly into verified core events,
+  retaining their owned content buffer instead of building an intermediate
+  JSON object. Existing parsing and signature-verification behavior is preserved.
+- Select the newest nsite manifest in one pass without sorting the relay answer
+  or cloning its site identifiers; preserve first-answer timestamp ties.
+- Count event-cache JSON bytes without retaining a payload-sized JSON buffer
+  during ingest and startup reconciliation; cache budget estimates are unchanged.
+
 ### Fixed
 
-- **Bluetooth keeps working after Android restarts it.** When a phone's
-  Bluetooth controller hangs, Android restarts Bluetooth in about a second.
-  Myco missed that and kept a scanner that heard nothing until Bluetooth
-  was turned off and on by hand. It now rebuilds Bluetooth after such a
-  restart, and once more if its scanner hears nothing for two minutes.
-
+- **Posts pass through the phone in the middle again.** A post a linked
+  phone pushed in was kept but not given to anyone following this phone,
+  so with three phones in a chain, messages reached one end and not the
+  other.
+- **A post that reaches the phone over two links at once** is kept and
+  passed on once, and counted once against the neighborhood's limit.
+- **A neighborhood left and joined again keeps posts again**, joined
+  through an invitation, a share or an app. Until a restart it quietly kept
+  nothing; joined again right after leaving, it lost what arrived in
+  between.
+- **Sending files to several neighbors at once can't run the phone out of
+  memory.** At most 128 MB is held while files are sent, at most 64 MB of it
+  for one neighbor, so small files still go out while a large one is sent.
+  A neighbor that stops reading for 30 seconds is cut off.
 - **Closing a subscription to several neighborhoods lets go of all of
   them.** Closing it, replacing it or closing the app's window stopped only
   the last; the rest kept following their peers until one sent something.
 - **A napplet can't grow memory with ContextVM request ids.** Only the
   last 1024 finished ones are remembered, never letting go of one still
   running, and an id over 256 bytes is refused.
+- A neighbor that stopped answering is checked on less often, backing off
+  from every minute to every 10 minutes. Opening Myco checks it again at once.
+- Reduce idle UDP descriptor fan-out polling while fencing already-received
+  socket announcements across node replacement and withdrawal. LAN and Aware
+  descriptor delivery remains event-driven; sockets remain owned by the node.
+- **Bluetooth keeps working after Android restarts it.** When a phone's
+  Bluetooth controller hangs, Android restarts Bluetooth in about a second.
+  Myco missed that and kept a scanner that heard nothing until Bluetooth
+  was turned off and on by hand. It now rebuilds Bluetooth after such a
+  restart, and once more if its scanner hears nothing for two minutes.
 - **The mesh is up however Myco starts.** It came up only when Myco's main
   screen opened, so an app opened from its home-screen icon, a share into
   Myco, or a phone just restarted had no mesh until then. It now starts
@@ -471,7 +417,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Nearby link snapshots avoid copying unrelated offers.** Listing Nearby
   links clones only ephemeral links; looking up a nearby device clones only
   its first matching link, rather than every Nearby link.
-
 - **Failed napplet subscriptions stop their background work.** A backlog
   failure, close, or replacement now cancels that subscription's generation
   immediately, even while a session snapshot is still reading. A failed old
@@ -482,14 +427,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   normal progress and activation without that network lookup.
 - LAN advertising retries stop when Network discovery is switched off or Wi-Fi
   disconnects; late mDNS registration callbacks cannot restart an obsolete advert.
-
 - **Unchanged peer names no longer recheck signed offers on every UI poll.**
   The state snapshot reuses a device-to-name projection until saved links
   change, without cloning full links. Offers loaded from disk are still
   verified before their device names are used.
 - Avoid display-frame retries when a napplet's gamepad reader is unavailable:
   retry once per second while focused and pause retries when inactive.
-
 - **Napplet install reviews stop polling while their window is hidden** and
   refresh immediately when it returns, without closing the running app.
 - **Installing a carried Myco update uses bounded memory.** The kept APK is
@@ -537,7 +480,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lanes already parked at that gate; pre-existing transport/backoff sleeps
   may delay reaching the gate or resuming after restoration. Online lanes
   still reevaluate temporary internet breakers as before.
-
 - **Nearby stops polling while the Bluetooth radio is stopped.** Starting or
   replacing the radio refreshes its nearby secret immediately; stopping it
   cancels polling, including when a secret read is already in progress.

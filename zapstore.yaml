@@ -1,15 +1,16 @@
 repository: https://github.com/Origami74/myco
 release_source: https://github.com/Origami74/myco
 description: |
-    Hand a useful app to the people around you. Pair with someone — bump phones,
-    tap them in the list of phones nearby, or scan a code — and share the app.
+    Hand a useful app to the people around you. Phones in Bluetooth reach find
+    each other in Nearby; invite people you keep in touch with to a neighborhood
+    (a QR code, a link or a phone tap) and share the app.
     It lands on their phone, opens full-screen like any other app, and keeps
     opening when there is no internet.
 
     Apps travel straight from phone to phone over Bluetooth, Wi-Fi Aware or the
     local network. Whoever has an app can hand it on to the next person, so it
-    reaches the group even after you've left. Keep Myco open on screen while
-    pairing and sharing; phones find each other only while it's open.
+    reaches the group even after you've left. Updates travel the same way,
+    Myco's own included.
 
     Myco is built around napplets: small programs that ask for what they need —
     your identity, Nostr relays, the phones nearby — and get only what you
@@ -24,10 +25,10 @@ description: |
     Every install has a Nostr identity from the first launch: a guest you can
     keep, or replace with your own key or a signer app like Amber.
 
-    On first launch Myco asks for Bluetooth, nearby devices and a VPN. The VPN
-    stays on your phone: Myco uses it to talk to other phones, not to route
-    your traffic anywhere. Android 12 and older also ask for location, which
-    Android requires for Bluetooth scanning. Needs Android 10 or newer.
+    On first launch Myco asks for Bluetooth and nearby devices. It needs no
+    VPN, so a VPN you already use keeps working. Android 12 and older also ask
+    for location, which Android requires for Bluetooth scanning. Needs Android
+    10 or newer.
 summary: Hand apps to the people around you, phone to phone, and keep using them offline.
 tags:
     - mesh
@@ -36,6 +37,7 @@ tags:
     - offline
     - napplet
 license: MIT
+icon: docs/images/zapstore-icon.png
 images:
     - docs/images/zapstore-01-mesh.png
     - docs/images/zapstore-03-share-app.png
