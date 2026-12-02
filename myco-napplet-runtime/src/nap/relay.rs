@@ -1312,6 +1312,7 @@ mod tests {
             uploads: base.uploads.clone(),
             local_uploads: base.local_uploads.clone(),
             cvm: base.cvm.clone(),
+            webrtc: base.webrtc.clone(),
         };
 
         call(
@@ -1353,6 +1354,7 @@ mod tests {
             uploads: base.uploads.clone(),
             local_uploads: base.local_uploads.clone(),
             cvm: base.cvm.clone(),
+            webrtc: base.webrtc.clone(),
         };
 
         let mut ungranted = Session::new(
@@ -1429,6 +1431,7 @@ mod tests {
             uploads: base.uploads.clone(),
             local_uploads: base.local_uploads.clone(),
             cvm: base.cvm.clone(),
+            webrtc: base.webrtc.clone(),
         };
 
         for kind in [0u16, 3, 5, 10002, 10050, 19999] {

@@ -548,6 +548,165 @@ pub struct Scoped {
     writing: Arc<Mutex<()>>,
     me: Weak<Scoped>,
     live: broadcast::Sender<Kept>,
+    /// Signals passed on lately and what each link may still pass.
+    signals: Mutex<Signals>,
+}
+
+/// Events the live feed holds for a receiver that is behind; one further
+/// behind misses some (a link relay socket then closes its subscriptions).
+const LIVE_FEED: usize = 256;
+
+/// Kinds a neighborhood carries live and never keeps: NIP-100's WebRTC
+/// signaling. Ephemeral kinds are otherwise refused (the store keeps none,
+/// and what is not kept is not carried); a call has to be set up inside a
+/// neighborhood with no relay, so these pass through.
+pub const SIGNAL_KINDS: &[u16] = &[25050];
+/// A signal older or newer than this is not passed on.
+const SIGNAL_MAX_AGE: u64 = 5 * 60;
+/// Signals from links remembered per neighborhood. When full, new ones are
+/// refused rather than older ones forgotten: forgetting would let them be
+/// replayed. A signal is remembered until its `created_at` is
+/// [`SIGNAL_MAX_AGE`] past, when a replay fails the age check anyway.
+const SIGNALS_REMEMBERED: usize = 16 * 1024;
+/// Signals one source (a link, or this device) may have remembered per
+/// neighborhood: far more than calls need, so no one link fills
+/// [`SIGNALS_REMEMBERED`] for the others. This device's own are counted
+/// apart, so links filling it never stop a publish here.
+const SIGNALS_PER_SOURCE: usize = SIGNALS_REMEMBERED / 16;
+/// The largest signal passed on, serialized. An SDP offer with its
+/// candidates, NIP-44 encrypted, is a few KiB.
+const MAX_SIGNAL_BYTES: usize = 16 * 1024;
+/// Signals one link may pass this device per second, and in one burst.
+/// Room for a call's candidates, not for a flood.
+const SIGNALS_PER_SEC: f64 = 20.0;
+const SIGNAL_BURST: f64 = 100.0;
+
+/// Signals seen per neighborhood, and each link's signal budget.
+#[derive(Default)]
+struct Signals {
+    seen: HashMap<NeighborhoodId, Seen>,
+    budget: HashMap<String, Budget>,
+}
+
+/// Signal ids seen in one neighborhood, with who passed each (`None`:
+/// published here).
+#[derive(Default)]
+struct Seen {
+    ids: HashMap<nostr::EventId, Option<String>>,
+    /// Each id by when it may be forgotten (unix seconds), soonest first.
+    order: BTreeSet<(u64, nostr::EventId)>,
+    /// How many each source has remembered.
+    per: HashMap<Option<String>, usize>,
+}
+
+impl Seen {
+    /// Forget what is too old to be taken again at `now` (unix seconds).
+    fn forget_before(&mut self, now: u64) {
+        while let Some(&(at, id)) = self.order.first() {
+            if at >= now {
+                break;
+            }
+            self.order.pop_first();
+            if let Some(from) = self.ids.remove(&id) {
+                if let Some(count) = self.per.get_mut(&from) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.per.remove(&from);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remembered from links, not published here.
+    fn links_count(&self) -> usize {
+        self.ids.len() - self.per.get(&None).copied().unwrap_or(0)
+    }
+}
+
+/// A token bucket.
+struct Budget {
+    tokens: f64,
+    at: std::time::Instant,
+}
+
+impl Signals {
+    /// Whether `signal` may pass in `n`, sent by link `from` (`None`:
+    /// published here), and remember it if so. `unix` is the time now.
+    fn admit(
+        &mut self,
+        n: NeighborhoodId,
+        signal: &Event,
+        from: Option<&str>,
+        now: std::time::Instant,
+        unix: u64,
+    ) -> Added {
+        let id = signal.id;
+        self.seen.retain(|_, seen| {
+            seen.forget_before(unix);
+            !seen.ids.is_empty()
+        });
+        let seen = self.seen.entry(n).or_default();
+        if seen.ids.contains_key(&id) {
+            return Added::Already;
+        }
+        let source = from.map(str::to_string);
+        if seen.per.get(&source).copied().unwrap_or(0) >= SIGNALS_PER_SOURCE {
+            tracing::debug!(
+                link = from,
+                "source has too many signals remembered; dropped"
+            );
+            return Added::Refused;
+        }
+        if from.is_some() && seen.links_count() >= SIGNALS_REMEMBERED {
+            tracing::warn!("too many signals in a neighborhood; refusing more for now");
+            return Added::Refused;
+        }
+        if let Some(link) = from {
+            if self.budget.len() > 1024 {
+                self.budget.retain(|_, b| {
+                    now.duration_since(b.at).as_secs_f64() * SIGNALS_PER_SEC < SIGNAL_BURST
+                });
+            }
+            let budget = self.budget.entry(link.to_string()).or_insert(Budget {
+                tokens: SIGNAL_BURST,
+                at: now,
+            });
+            let elapsed = now.saturating_duration_since(budget.at).as_secs_f64();
+            budget.tokens = (budget.tokens + elapsed * SIGNALS_PER_SEC).min(SIGNAL_BURST);
+            budget.at = now;
+            if budget.tokens < 1.0 {
+                tracing::debug!(link, "link over its signal budget; signal dropped");
+                return Added::Refused;
+            }
+            budget.tokens -= 1.0;
+        }
+        let seen = self.seen.entry(n).or_default();
+        let forget_at = signal.created_at.as_secs().saturating_add(SIGNAL_MAX_AGE);
+        seen.ids.insert(id, source.clone());
+        seen.order.insert((forget_at, id));
+        *seen.per.entry(source).or_default() += 1;
+        Added::New
+    }
+}
+
+/// How long a signal may wait to reach a peer: a call that has not heard
+/// within it has moved on (or given up).
+const SIGNAL_SEND_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a send of `event` to a peer is tried, a refused socket (`429`)
+/// included.
+fn send_within(event: &Event) -> std::time::Duration {
+    if is_signal(event) {
+        SIGNAL_SEND_WITHIN
+    } else {
+        super::wire::EXCHANGE_TIMEOUT
+    }
+}
+
+/// Whether `event` is one a neighborhood passes on without keeping.
+pub fn is_signal(event: &Event) -> bool {
+    SIGNAL_KINDS.contains(&event.kind.as_u16())
 }
 
 /// Longest [`Neighbors::ask_links`] waits for the links' answers.
@@ -590,7 +749,8 @@ impl Scoped {
             left: Mutex::new(HashSet::new()),
             writing: Arc::new(Mutex::new(())),
             me: me.clone(),
-            live: broadcast::channel(256).0,
+            live: broadcast::channel(LIVE_FEED).0,
+            signals: Mutex::new(Signals::default()),
         })
     }
 
@@ -709,6 +869,52 @@ impl Scoped {
         }
     }
 
+    /// A signal (see [`is_signal`]) into `n`: on to this device's subscribers
+    /// and, as `provenance` allows, to the links, but never kept. Each id
+    /// once per neighborhood; refused when too old or too far ahead, past
+    /// its NIP-40 `expiration`, over [`MAX_SIGNAL_BYTES`], or past the
+    /// sending link's budget or share of what is remembered.
+    fn pass(
+        &self,
+        n: NeighborhoodId,
+        event: Event,
+        provenance: Provenance,
+        from: Option<&str>,
+    ) -> Added {
+        if self.left.lock().unwrap().contains(&n) {
+            return Added::Already;
+        }
+        let now = nostr::Timestamp::now().as_secs();
+        if now.abs_diff(event.created_at.as_secs()) > SIGNAL_MAX_AGE || event.is_expired() {
+            return Added::Refused;
+        }
+        if serde_json::to_vec(&event).map_or(true, |json| json.len() > MAX_SIGNAL_BYTES) {
+            tracing::debug!(link = from, "signal too large; dropped");
+            return Added::Refused;
+        }
+        let admitted =
+            self.signals
+                .lock()
+                .unwrap()
+                .admit(n, &event, from, std::time::Instant::now(), now);
+        if admitted != Added::New {
+            return admitted;
+        }
+        // One hop: a signal from a peer follows no other peer's `REQ`.
+        let provenance = Provenance {
+            hops: 0,
+            ..provenance
+        };
+        let _ = self.live.send(Kept {
+            n,
+            event,
+            provenance,
+            from: from.map(str::to_string),
+            again: false,
+        });
+        Added::New
+    }
+
     /// Keep `event` in neighborhood `n`, as `provenance` allows it to travel.
     /// Once in a neighborhood, an event keeps the furthest it was ever
     /// allowed. `from` is the link that pushed it, if one did.
@@ -719,6 +925,9 @@ impl Scoped {
         provenance: Provenance,
         from: Option<&str>,
     ) -> anyhow::Result<Added> {
+        if is_signal(&event) {
+            return Ok(self.pass(n, event, provenance, from));
+        }
         let _keeping = self.gate.read().await;
         if self.left.lock().unwrap().contains(&n) {
             return Ok(Added::Already);
@@ -797,6 +1006,11 @@ impl Scoped {
         }
         self.orphaned(orphans);
         self.changed();
+        // One hop: a signal from a peer follows no other peer's `REQ`.
+        let provenance = Provenance {
+            hops: 0,
+            ..provenance
+        };
         let _ = self.live.send(Kept {
             n,
             event,
@@ -1314,8 +1528,15 @@ impl Neighbors {
             return false;
         }
         // Kept with no more hops than this side would ever give: a peer's
-        // 255 must not live on in provenance for later code to trust.
-        let ttl = ttl.min(record.policy.publish_hops.saturating_add(1));
+        // 255 must not live on in provenance for later code to trust. A
+        // signal goes one hop: it reached the peer it was meant for, and
+        // passing it on would let one link spend this side's budget on the
+        // next.
+        let ttl = if is_signal(&event) {
+            0
+        } else {
+            ttl.min(record.policy.publish_hops.saturating_add(1))
+        };
         let provenance = Provenance::pushed(ttl, record.policy.pass_on);
         let added = match self
             .scoped
@@ -1333,8 +1554,10 @@ impl Neighbors {
     }
 
     /// Send `event` into `n` on every link carrying it but `except`, each
-    /// peer allowed `ttl` more hops. Spawned: a slow peer holds up nobody.
-    /// Nothing of an extension this device does not share in `n`.
+    /// peer allowed `ttl` more hops. Queued per link ([`super::wire::push`]):
+    /// a slow peer holds up nobody, and each peer gets events in the order
+    /// they were sent. Nothing of an extension this device does not share
+    /// in `n`.
     pub(super) fn forward(&self, n: NeighborhoodId, event: Event, except: Option<&str>, ttl: u8) {
         let Some(links) = &self.links else {
             return;
@@ -1346,18 +1569,23 @@ impl Neighbors {
             if Some(link.id.as_str()) == except {
                 continue;
             }
-            let event = event.clone();
             let links = links.clone();
-            tokio::spawn(async move {
-                match super::wire::send(&link, n, ttl, &event).await {
-                    Ok(true) => links.mark_seen(&link.id),
+            let id = link.id.clone();
+            super::wire::push(
+                &link,
+                n,
+                ttl,
+                event.clone(),
+                send_within(&event),
+                move |sent| match sent {
+                    Ok(true) => links.mark_seen(&id),
                     Ok(false) => {
-                        links.mark_seen(&link.id);
-                        tracing::debug!(link = %link.id, "peer did not take the event")
+                        links.mark_seen(&id);
+                        tracing::debug!(link = %id, "peer did not take the event")
                     }
-                    Err(e) => tracing::debug!(link = %link.id, error = %e, "could not reach peer"),
-                }
-            });
+                    Err(e) => tracing::debug!(link = %id, error = %e, "could not reach peer"),
+                },
+            );
         }
     }
 
@@ -1413,11 +1641,13 @@ impl Neighbors {
         let scoped = self.scoped.clone();
         // Bounded: a peer streaming faster than events are kept waits on its
         // socket instead of growing memory.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(FOLLOW_QUEUE);
+        // Each event with the link it came over: a signal counts against
+        // that link's budget.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, Event)>(FOLLOW_QUEUE);
         let (again_tx, again) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let wanted = filters.clone();
         let keep = tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
+            while let Some((from, event)) = rx.recv().await {
                 // Only what was asked for is kept.
                 if !matches_any(&wanted, &event) {
                     continue;
@@ -1425,7 +1655,9 @@ impl Neighbors {
                 if scoped.has(n, &event) {
                     let _ = again_tx.send(event);
                 } else {
-                    let _ = scoped.add(n, event, Provenance::pulled(), None).await;
+                    let _ = scoped
+                        .add(n, event, Provenance::pulled(), Some(&from))
+                        .await;
                 }
             }
         });
@@ -1502,18 +1734,27 @@ async fn follow_link(
     link: super::link::Link,
     n: NeighborhoodId,
     filters: Vec<Filter>,
-    tx: tokio::sync::mpsc::Sender<Event>,
+    tx: tokio::sync::mpsc::Sender<(String, Event)>,
     wait: std::time::Duration,
     ended: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
 ) {
     let id = link.id.clone();
     let seen = links.clone();
     let started = std::time::Instant::now();
-    let result = super::wire::follow(&link, n, &filters, tx, || {
+    // This link's events, tagged with it on their way to the keeper.
+    let (link_tx, mut link_rx) = tokio::sync::mpsc::channel::<Event>(FOLLOW_QUEUE);
+    let tag = async {
+        while let Some(event) = link_rx.recv().await {
+            if tx.send((id.clone(), event)).await.is_err() {
+                break;
+            }
+        }
+    };
+    let follow = super::wire::follow(&link, n, &filters, link_tx, || {
         tracing::info!(link = %id, "following peer");
         seen.mark_seen(&id)
-    })
-    .await;
+    });
+    let (result, ()) = tokio::join!(follow, tag);
     match result {
         Ok(()) => tracing::info!(link = %link.id, "stopped following peer"),
         Err(e) => tracing::info!(link = %link.id, error = %e, "could not follow peer"),
@@ -1650,9 +1891,9 @@ impl NeighborData for Neighbors {
                 if !added.taken() {
                     return Err(NeighborError::Denied);
                 }
-                let n = record.id;
-                tokio::spawn(async move {
-                    if let Err(e) = super::wire::send(&link, n, 0, &event).await {
+                let within = send_within(&event);
+                super::wire::push(&link, record.id, 0, event, within, |sent| {
+                    if let Err(e) = sent {
                         tracing::debug!(error = %e, "could not reach the peer");
                     }
                 });
@@ -1669,7 +1910,9 @@ impl NeighborData for Neighbors {
                     return Err(NeighborError::Denied);
                 }
                 if hops > 0 {
-                    self.forward(record.id, event, None, hops - 1);
+                    // A signal goes to the linked peers only (see `receive`).
+                    let ttl = if is_signal(&event) { 0 } else { hops - 1 };
+                    self.forward(record.id, event, None, ttl);
                 }
                 Ok(())
             }
@@ -2310,5 +2553,182 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(read_paced(resp, MAX_LINK_BLOB, grace, 1024).await, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    fn signal_at(text: &str, at: nostr::Timestamp) -> Event {
+        nostr::EventBuilder::new(nostr::Kind::Custom(25050), text)
+            .custom_created_at(at)
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap()
+    }
+
+    fn signal(text: &str) -> Event {
+        signal_at(text, nostr::Timestamp::now())
+    }
+
+    fn pushed() -> Provenance {
+        Provenance::pushed(1, true)
+    }
+
+    /// A flood of fresh signals does not push an old one out of memory: it
+    /// is still caught when replayed, and only in its own neighborhood.
+    #[tokio::test]
+    async fn a_replayed_signal_is_caught_after_a_flood() {
+        let scoped = open().scoped.clone();
+        let (a, b) = (
+            NeighborhoodId::from_name("a"),
+            NeighborhoodId::from_name("b"),
+        );
+        let first = signal("first");
+        assert_eq!(
+            scoped
+                .add(a, first.clone(), pushed(), Some("l1"))
+                .await
+                .unwrap(),
+            Added::New
+        );
+        for i in 0..3000 {
+            scoped
+                .add(a, signal(&format!("{i}")), Provenance::mine(1), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            scoped
+                .add(a, first.clone(), pushed(), Some("l2"))
+                .await
+                .unwrap(),
+            Added::Already,
+            "replayed after the flood"
+        );
+        assert_eq!(
+            scoped.add(b, first, pushed(), Some("l1")).await.unwrap(),
+            Added::New,
+            "seen once per neighborhood"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_stale_signal_is_refused() {
+        let scoped = open().scoped.clone();
+        let n = NeighborhoodId::from_name("a");
+        let expired = nostr::EventBuilder::new(nostr::Kind::Custom(25050), "gone")
+            .tag(nostr::Tag::expiration(nostr::Timestamp::now() - 10))
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        assert_eq!(
+            scoped.add(n, expired, pushed(), Some("l1")).await.unwrap(),
+            Added::Refused
+        );
+        let stale = signal_at("stale", nostr::Timestamp::now() - 10 * 60);
+        assert_eq!(
+            scoped.add(n, stale, pushed(), Some("l1")).await.unwrap(),
+            Added::Refused
+        );
+        let ahead = signal_at("ahead", nostr::Timestamp::now() + 10 * 60);
+        assert_eq!(
+            scoped.add(n, ahead, pushed(), Some("l1")).await.unwrap(),
+            Added::Refused
+        );
+    }
+
+    /// One link holds at most its share of the signals remembered: past it
+    /// its own are refused, and another link's and this device's still pass.
+    #[test]
+    fn a_link_cannot_fill_the_signals_remembered() {
+        let mut signals = Signals::default();
+        let n = NeighborhoodId::from_name("a");
+        let start = std::time::Instant::now();
+        let unix = nostr::Timestamp::now().as_secs();
+        // A second apart, so the link's budget never runs out first.
+        let at = |i: usize| start + std::time::Duration::from_secs(i as u64);
+        for i in 0..SIGNALS_PER_SOURCE {
+            assert_eq!(
+                signals.admit(n, &signal(&format!("{i}")), Some("flood"), at(i), unix),
+                Added::New
+            );
+        }
+        let later = at(SIGNALS_PER_SOURCE);
+        assert_eq!(
+            signals.admit(n, &signal("more"), Some("flood"), later, unix),
+            Added::Refused,
+            "past its share"
+        );
+        assert_eq!(
+            signals.admit(n, &signal("calm"), Some("calm"), later, unix),
+            Added::New
+        );
+        assert_eq!(
+            signals.admit(n, &signal("mine"), None, later, unix),
+            Added::New
+        );
+    }
+
+    /// A signal is forgotten once a replay would be too old to take anyway,
+    /// giving its source's share back.
+    #[test]
+    fn a_signal_too_old_to_replay_is_forgotten() {
+        let mut signals = Signals::default();
+        let n = NeighborhoodId::from_name("a");
+        let now = std::time::Instant::now();
+        let unix = nostr::Timestamp::now().as_secs();
+        let old = signal_at("old", nostr::Timestamp::from_secs(unix - SIGNAL_MAX_AGE));
+        assert_eq!(signals.admit(n, &old, Some("l1"), now, unix), Added::New);
+        assert_eq!(
+            signals.admit(n, &old, Some("l1"), now, unix),
+            Added::Already
+        );
+        signals.admit(n, &signal("next"), Some("l1"), now, unix + 1);
+        let seen = &signals.seen[&n];
+        assert!(!seen.ids.contains_key(&old.id), "forgotten");
+        assert_eq!(seen.per[&Some("l1".to_string())], 1);
+    }
+
+    /// A signal over the size cap is refused; one the size of an SDP offer
+    /// passes.
+    #[tokio::test]
+    async fn an_oversized_signal_is_refused() {
+        let scoped = open().scoped.clone();
+        let n = NeighborhoodId::from_name("a");
+        let big = signal(&"x".repeat(MAX_SIGNAL_BYTES));
+        assert_eq!(
+            scoped.add(n, big, pushed(), Some("l1")).await.unwrap(),
+            Added::Refused
+        );
+        let offer = signal(&"x".repeat(6 * 1024));
+        assert_eq!(
+            scoped.add(n, offer, pushed(), Some("l1")).await.unwrap(),
+            Added::New
+        );
+    }
+
+    /// One link sending signals faster than its budget has the rest dropped;
+    /// another link is not held to its budget.
+    #[tokio::test]
+    async fn a_link_flooding_signals_is_held_to_its_budget() {
+        let scoped = open().scoped.clone();
+        let n = NeighborhoodId::from_name("a");
+        let mut taken = 0;
+        for i in 0..300 {
+            if scoped
+                .add(n, signal(&format!("{i}")), pushed(), Some("flood"))
+                .await
+                .unwrap()
+                == Added::New
+            {
+                taken += 1;
+            }
+        }
+        assert!(
+            (SIGNAL_BURST as usize..SIGNAL_BURST as usize + 50).contains(&taken),
+            "the burst and a little more: {taken}"
+        );
+        assert_eq!(
+            scoped
+                .add(n, signal("calm"), pushed(), Some("calm"))
+                .await
+                .unwrap(),
+            Added::New
+        );
     }
 }

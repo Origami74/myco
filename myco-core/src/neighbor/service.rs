@@ -373,8 +373,14 @@ async fn relay_session(
     use tokio::sync::broadcast::error::RecvError;
     // Open subscriptions: new events in `n` matching one follow it.
     let mut open: BTreeMap<String, Vec<nostr::Filter>> = BTreeMap::new();
-    let mut live = neighbors.live_events();
+    // The live feed, held only while a subscription is open: one held and
+    // not read would pin the feed's events, and fall behind it so the next
+    // `REQ` closed at once.
+    let mut live: Option<tokio::sync::broadcast::Receiver<super::data::Kept>> = None;
     loop {
+        if open.is_empty() {
+            live = None;
+        }
         let idle_at = guard.idle_at();
         let replies: Vec<serde_json::Value> = tokio::select! {
             // The link ended or stopped carrying `n`: so does this socket.
@@ -432,7 +438,25 @@ async fn relay_session(
                             "CLOSED", sub, "restricted: no relay reads here"
                         ])]
                     }
+                    Some("REQ")
+                        if msg.get(1).and_then(|v| v.as_str()).is_some_and(|sub| {
+                            open.len() >= MAX_OPEN_REQS && !open.contains_key(sub)
+                        }) =>
+                    {
+                        // Refused out loud: a follower told `CLOSED` tries
+                        // again, one answered and silently dropped would wait
+                        // for events that never come.
+                        let sub = msg.get(1).cloned().unwrap_or_default();
+                        vec![serde_json::json!([
+                            "CLOSED", sub, "error: too many subscriptions on this socket"
+                        ])]
+                    }
                     Some("REQ") => {
+                        // Before the backlog is read, so nothing kept
+                        // meanwhile is missed.
+                        if live.is_none() {
+                            live = Some(neighbors.live_events());
+                        }
                         let sub = msg.get(1).cloned().unwrap_or_default();
                         let filters: Vec<nostr::Filter> = msg
                             .iter()
@@ -447,9 +471,7 @@ async fn relay_session(
                             .collect();
                         out.push(serde_json::json!(["EOSE", sub]));
                         if let Some(sub) = sub.as_str() {
-                            if open.len() < MAX_OPEN_REQS || open.contains_key(sub) {
-                                open.insert(sub.to_string(), filters);
-                            }
+                            open.insert(sub.to_string(), filters);
                         }
                         out
                     }
@@ -462,7 +484,7 @@ async fn relay_session(
                     _ => Vec::new(),
                 }
             }
-            kept = live.recv(), if !open.is_empty() => match kept {
+            kept = next_kept(&mut live), if !open.is_empty() => match kept {
                 // Only what may be passed on: a push like a forward, which
                 // the peer keeps as pulled. And only while reads are offered.
                 Ok(kept)
@@ -475,7 +497,18 @@ async fn relay_session(
                         .map(|(sub, _)| serde_json::json!(["EVENT", sub, kept.event]))
                         .collect()
                 }
-                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Ok(_) => continue,
+                // This socket fell behind the neighborhood's live feed and
+                // missed events. Not silently: every open `REQ` is closed, so
+                // its follower subscribes again and gets what is kept from
+                // the backlog. Signals missed meanwhile are gone.
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(link = %link.id, missed, "link relay socket fell behind; closing its subscriptions");
+                    std::mem::take(&mut open)
+                        .into_keys()
+                        .map(|sub| serde_json::json!(["CLOSED", sub, "error: fell behind; subscribe again"]))
+                        .collect()
+                }
                 Err(RecvError::Closed) => return,
             },
         };
@@ -484,6 +517,16 @@ async fn relay_session(
                 return;
             }
         }
+    }
+}
+
+/// The next on the live feed, or never without one.
+async fn next_kept(
+    live: &mut Option<tokio::sync::broadcast::Receiver<super::data::Kept>>,
+) -> Result<super::data::Kept, tokio::sync::broadcast::error::RecvError> {
+    match live {
+        Some(live) => live.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -497,8 +540,8 @@ pub const MAX_RELAY_MESSAGE: usize = 64 * 1024;
 pub const RELAY_IDLE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// Sustained frames per second a peer may send on one relay socket, and the
 /// burst it may spend at once. Past it the socket is closed.
-const FRAMES_PER_SEC: f64 = 20.0;
-const FRAME_BURST: f64 = 100.0;
+pub(super) const FRAMES_PER_SEC: f64 = 20.0;
+pub(super) const FRAME_BURST: f64 = 100.0;
 
 /// What keeps one link relay socket honest: it holds one of its link's
 /// sockets ([`super::link::RelaySlot`]), lives only while the link carries

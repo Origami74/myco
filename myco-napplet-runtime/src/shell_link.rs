@@ -122,6 +122,12 @@ pub enum ToShell {
         action: String,
         candidates: Vec<ChooserCandidate>,
     },
+    /// The napplet reached for Nearby while the mesh is off: offer the
+    /// user to turn the mesh on. Handled by the window host, which asks; the
+    /// napplet is told nothing, and Nearby starts working once the mesh is
+    /// up.
+    #[serde(rename = "mesh-off")]
+    MeshOff,
     /// Show the system file picker for a NAP-FS pick: `mode` is `open`,
     /// `open-multiple` or `save` ([`crate::nap::fs::PickMode`]). Handled by
     /// the window host, which answers through `nappletFsPicked` with `token`

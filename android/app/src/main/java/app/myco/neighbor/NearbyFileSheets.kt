@@ -250,6 +250,26 @@ fun NearbyReceiveSheet(
     }
 }
 
+/**
+ * A napplet reached for Nearby while the mesh is off: the share sheet's own
+ * offer, drawn over the app's window. Turning it on is the same switch.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MeshOffSheet(onTurnOn: () -> Unit, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text("Reach phones nearby", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Explain("The mesh is off. Turn it on so this app can reach phones around you.")
+            Button(onClick = onTurnOn, modifier = Modifier.fillMaxWidth()) { Text("Turn on the mesh") }
+        }
+    }
+}
+
 @Composable
 private fun Explain(text: String) {
     Text(

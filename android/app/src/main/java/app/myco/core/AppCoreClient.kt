@@ -903,6 +903,14 @@ class AppCoreClient(dataDir: String, appVersion: String) : AutoCloseable {
         frameLines(NativeCore.nappletFrame(requireHandle(), sessionId, frameJson))
 
     /**
+     * Answer a `webrtc.send` on this thread, never waiting: the replies, or
+     * null when Rust could not answer at once and the frame must go through
+     * [nappletFrame] as usual. Safe on the main thread.
+     */
+    fun nappletFrameNow(sessionId: String, frameJson: String): List<String>? =
+        NativeCore.nappletFrameNow(requireHandle(), sessionId, frameJson)?.asList()
+
+    /**
      * Wait for frames the runtime wants to send this window unprompted — a
      * subscription delivering an event that arrived after the napplet
      * subscribed, whether published here or carried from a peer.

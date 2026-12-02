@@ -115,6 +115,9 @@ internal object NativeCore {
     /** Carry one shell frame; returns the frames to send back, one JSON object each. */
     external fun nappletFrame(handle: Long, sessionId: String, frameJson: String): Array<String>?
 
+    /** A frame answered without waiting, or null to queue it for [nappletFrame]. */
+    external fun nappletFrameNow(handle: Long, sessionId: String, frameJson: String): Array<String>?
+
     /**
      * Wait for frames the runtime wants to send unprompted (subscription
      * deliveries), up to `timeoutMs`. Returns a JSON array, empty on timeout.

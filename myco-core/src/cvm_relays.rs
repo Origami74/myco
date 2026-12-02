@@ -140,16 +140,7 @@ impl CvmRelays for PoolCvmRelays {
         if !self.available() {
             return false;
         }
-        let writes = dialable(relays).await.into_iter().map(|url| async move {
-            matches!(
-                tokio::time::timeout(timeout, crate::relay_pool::publish(&url, event)).await,
-                Ok(Ok(true))
-            )
-        });
-        futures_util::future::join_all(writes)
-            .await
-            .into_iter()
-            .any(|accepted| accepted)
+        publish_on(dialable(relays).await, event, timeout).await
     }
 
     async fn listen(
@@ -241,6 +232,37 @@ async fn listen_on(
     CvmListen::new(AbortOnDrop(tasks))
 }
 
+/// The publish itself, on relays already cleared for dialling: one task per
+/// relay, each bounded by `timeout`. Answers `true` as soon as one relay
+/// accepts; the others carry on in the background, so the event still
+/// reaches every relay that will take it. `false` once every relay refused
+/// or timed out.
+///
+/// Waiting for all of them made every caller as slow as the slowest relay:
+/// one that never answers cost each WebRTC signal the whole timeout, and a
+/// session's hellos, offers and answers queue behind each other.
+async fn publish_on(urls: Vec<String>, event: &Event, timeout: Duration) -> bool {
+    let (tx, mut rx) = mpsc::channel::<bool>(urls.len().max(1));
+    for url in urls {
+        let tx = tx.clone();
+        let event = event.clone();
+        tokio::spawn(async move {
+            let accepted = matches!(
+                tokio::time::timeout(timeout, crate::relay_pool::publish(&url, &event)).await,
+                Ok(Ok(true))
+            );
+            let _ = tx.send(accepted).await;
+        });
+    }
+    drop(tx);
+    while let Some(accepted) = rx.recv().await {
+        if accepted {
+            return true;
+        }
+    }
+    false
+}
+
 /// Stops the listen's tasks when the session that holds it goes.
 struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
 
@@ -281,6 +303,63 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
+    }
+
+    /// Accepts a connection and never says anything: a relay that hangs.
+    async fn silent_relay() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                sockets.push(socket);
+            }
+        });
+        (url, held)
+    }
+
+    /// One relay that never answers does not hold the publish back: it
+    /// returns once another relay accepted, well inside the timeout.
+    #[tokio::test]
+    async fn a_publish_returns_on_the_first_relay_that_accepts() {
+        let good = relay().await;
+        let (hang, _held) = silent_relay().await;
+        let started = std::time::Instant::now();
+        let ok = publish_on(
+            vec![hang, good],
+            &addressed(&Keys::generate(), 1),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "waited {:?} for the silent relay",
+            started.elapsed()
+        );
+    }
+
+    /// With no relay accepting, the publish says so once each has timed out.
+    #[tokio::test]
+    async fn a_publish_no_relay_takes_is_refused_after_the_timeout() {
+        let (hang, _held) = silent_relay().await;
+        let started = std::time::Instant::now();
+        let ok = publish_on(
+            vec![hang],
+            &addressed(&Keys::generate(), 2),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(!ok);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(
+            !publish_on(
+                Vec::new(),
+                &addressed(&Keys::generate(), 3),
+                Duration::from_secs(1)
+            )
+            .await
+        );
     }
 
     /// The listen is live when it returns: an event published right after

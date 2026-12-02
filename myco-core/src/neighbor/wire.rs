@@ -13,8 +13,9 @@
 //! client side is the same thing dialled: send one event, pull a backlog
 //! until `EOSE`, or follow a subscription for as long as it is wanted.
 //!
-//! One connection per exchange for now. Links carry little until they carry
-//! a lot; a pool per link can come when they do.
+//! Sends to one link go over one socket per neighborhood and hop count,
+//! in order ([`push`]); subscriptions following one link share one socket
+//! per neighborhood ([`follow`]). A one-off pull opens its own.
 
 use std::time::Duration;
 
@@ -137,7 +138,9 @@ fn client_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig 
 }
 
 /// Send one event into `n` over `link`, with `ttl` hops left for the peer to
-/// pass it on. `Ok(true)` when the peer took it.
+/// pass it on. `Ok(true)` when the peer took it. One socket per event:
+/// the tests' probe; the data plane sends through [`push`].
+#[cfg(test)]
 pub async fn send(link: &Link, n: NeighborhoodId, ttl: u8, event: &Event) -> anyhow::Result<bool> {
     let mut last = anyhow::anyhow!("the peer offers no relay");
     for url in relay_urls(link) {
@@ -167,6 +170,352 @@ pub async fn send(link: &Link, n: NeighborhoodId, ttl: u8, event: &Event) -> any
         }
     }
     Err(last)
+}
+
+/// Events waiting to be sent per link and neighborhood. Past it a push fails
+/// at once.
+pub const PUSH_QUEUE: usize = 256;
+/// Events sent on a push socket and not yet answered.
+const PUSH_WINDOW: usize = 32;
+/// How long a push socket with nothing to send stays open: short, so it
+/// gives its slot of the link's [`MAX_RELAY_SOCKETS`] back soon.
+///
+/// [`MAX_RELAY_SOCKETS`]: super::link::MAX_RELAY_SOCKETS
+const PUSH_IDLE: Duration = Duration::from_secs(2);
+
+/// What a push's caller hears: `Ok(true)` when the peer took the event.
+pub type Pushed = Box<dyn FnOnce(anyhow::Result<bool>) + Send>;
+
+/// Send `event` into `n` over `link`, with `ttl` hops left for the peer to
+/// pass it on, without waiting: `done` hears how it went.
+///
+/// Every push to one link in one neighborhood goes over one socket, in
+/// order, paced under the peer's frame limit, the next sent before the last
+/// is answered. The hop count is the socket's (`ttl` in its URL): a push
+/// with another `ttl` waits for what was sent to be answered, then the
+/// socket is opened again with it. A socket that fails or is refused (a
+/// `429` when the link's sockets are all in use) is opened again with a
+/// backoff, and what it had not had answered is sent again, until `within`
+/// has passed since the push. The socket closes after [`PUSH_IDLE`] with
+/// nothing to send. A peer takes the same event twice as once.
+pub fn push(
+    link: &Link,
+    n: NeighborhoodId,
+    ttl: u8,
+    event: Event,
+    within: Duration,
+    done: impl FnOnce(anyhow::Result<bool>) + Send + 'static,
+) {
+    pusher::push(
+        link,
+        n,
+        pusher::Item {
+            event,
+            ttl,
+            deadline: tokio::time::Instant::now() + within,
+            done: Some(Box::new(done)),
+        },
+    );
+}
+
+/// The sockets behind [`push`].
+mod pusher {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use nostr::Event;
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::super::id::NeighborhoodId;
+    use super::super::link::Link;
+    use super::super::service::{FRAMES_PER_SEC, FRAME_BURST};
+    use super::{open, relay_urls, scoped, Pushed, Socket, PUSH_IDLE, PUSH_QUEUE, PUSH_WINDOW};
+
+    pub(super) struct Item {
+        pub(super) event: Event,
+        /// Hops left for the peer to pass it on.
+        pub(super) ttl: u8,
+        pub(super) deadline: Instant,
+        pub(super) done: Option<Pushed>,
+    }
+
+    impl Item {
+        fn finish(mut self, result: anyhow::Result<bool>) {
+            if let Some(done) = self.done.take() {
+                done(result);
+            }
+        }
+    }
+
+    /// One socket per link and neighborhood, whatever the hop count: a
+    /// link's sockets are few, and one socket keeps its pushes in order.
+    type Key = (String, NeighborhoodId);
+
+    struct Pusher {
+        id: u64,
+        tx: mpsc::Sender<Item>,
+        /// The link as last pushed to: a changed offer or key is used on
+        /// the next socket.
+        link: Arc<Mutex<Link>>,
+    }
+
+    static PUSHERS: LazyLock<Mutex<HashMap<Key, Pusher>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    fn lock() -> std::sync::MutexGuard<'static, HashMap<Key, Pusher>> {
+        PUSHERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn push(link: &Link, n: NeighborhoodId, item: Item) {
+        let key = (link.id.clone(), n);
+        let mut pushers = lock();
+        let item = match pushers.get(&key) {
+            Some(p) => {
+                *p.link.lock().unwrap_or_else(|e| e.into_inner()) = link.clone();
+                match p.tx.try_send(item) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Full(item)) => {
+                        drop(pushers);
+                        item.finish(Err(anyhow::anyhow!("too many events queued for the peer")));
+                        return;
+                    }
+                    // Ending: a new one takes over.
+                    Err(mpsc::error::TrySendError::Closed(item)) => item,
+                }
+            }
+            None => item,
+        };
+        let (tx, rx) = mpsc::channel(PUSH_QUEUE);
+        let _ = tx.try_send(item);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(Mutex::new(link.clone()));
+        pushers.insert(
+            key.clone(),
+            Pusher {
+                id,
+                tx,
+                link: shared.clone(),
+            },
+        );
+        tokio::spawn(run(key, id, shared, rx));
+    }
+
+    /// The peer's frame pace, kept with a margin: past it the peer closes
+    /// the socket.
+    struct Pace {
+        tokens: f64,
+        at: Instant,
+    }
+
+    const RATE: f64 = FRAMES_PER_SEC * 0.9;
+    const BURST: f64 = FRAME_BURST * 0.9;
+
+    impl Pace {
+        fn new() -> Self {
+            Self {
+                tokens: BURST,
+                at: Instant::now(),
+            }
+        }
+
+        fn refill(&mut self) {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+            self.tokens = (self.tokens + elapsed * RATE).min(BURST);
+            self.at = now;
+        }
+
+        /// When the next frame may go.
+        fn ready_at(&mut self) -> Instant {
+            self.refill();
+            if self.tokens >= 1.0 {
+                self.at
+            } else {
+                self.at + std::time::Duration::from_secs_f64((1.0 - self.tokens) / RATE)
+            }
+        }
+
+        fn take(&mut self) {
+            self.refill();
+            self.tokens -= 1.0;
+        }
+    }
+
+    fn backoff(failures: u32) -> std::time::Duration {
+        std::time::Duration::from_millis(100)
+            .saturating_mul(1u32 << failures.min(5))
+            .min(std::time::Duration::from_secs(2))
+    }
+
+    /// Fail what is past its deadline, keeping the rest in order.
+    fn expire(items: &mut VecDeque<Item>, now: Instant, last: &str) {
+        if !items.iter().any(|i| i.deadline <= now) {
+            return;
+        }
+        for item in std::mem::take(items) {
+            if item.deadline <= now {
+                item.finish(Err(anyhow::anyhow!("not sent in time: {last}")));
+            } else {
+                items.push_back(item);
+            }
+        }
+    }
+
+    async fn open_any(link: &Link, n: NeighborhoodId, ttl: u8) -> anyhow::Result<Socket> {
+        let mut last = anyhow::anyhow!("the peer offers no relay");
+        for url in relay_urls(link) {
+            match open(link, &scoped(&url, n, ttl)).await {
+                Ok(ws) => return Ok(ws),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    async fn next_frame(
+        ws: &mut Option<Socket>,
+    ) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+        match ws {
+            Some(ws) => ws.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The socket is gone: what it had not had answered goes first again.
+    fn lost(ws: &mut Option<Socket>, todo: &mut VecDeque<Item>, unacked: &mut VecDeque<Item>) {
+        *ws = None;
+        while let Some(item) = unacked.pop_back() {
+            todo.push_front(item);
+        }
+    }
+
+    /// Own one push socket: send what comes, in order, until nothing has
+    /// come for [`PUSH_IDLE`].
+    async fn run(key: Key, id: u64, link: Arc<Mutex<Link>>, mut rx: mpsc::Receiver<Item>) {
+        let (_, n) = key.clone();
+        let mut ws: Option<Socket> = None;
+        // The hop count `ws` was opened with.
+        let mut ttl = 0u8;
+        // Not yet sent, and sent but not answered: together in push order.
+        let mut todo: VecDeque<Item> = VecDeque::new();
+        let mut unacked: VecDeque<Item> = VecDeque::new();
+        let mut pace = Pace::new();
+        let mut failures = 0u32;
+        let mut retry_at = Instant::now();
+        let mut last = String::from("no answer");
+        let mut taking = true;
+        loop {
+            let now = Instant::now();
+            expire(&mut todo, now, &last);
+            expire(&mut unacked, now, &last);
+            let pending = !todo.is_empty() || !unacked.is_empty();
+            if !taking && !pending {
+                break;
+            }
+            // The next has another hop count: once all sent is answered,
+            // the socket gives way to one opened with it.
+            if unacked.is_empty() && todo.front().is_some_and(|i| i.ttl != ttl) {
+                if let Some(mut socket) = ws.take() {
+                    let _ = socket.close(None).await;
+                }
+            }
+            if ws.is_none() && !todo.is_empty() && retry_at <= now {
+                let until = todo.iter().map(|i| i.deadline).min().unwrap_or(now);
+                ttl = todo.front().map_or(0, |i| i.ttl);
+                let current = link.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                match tokio::time::timeout_at(until, open_any(&current, n, ttl)).await {
+                    Ok(Ok(socket)) => {
+                        ws = Some(socket);
+                        pace = Pace::new();
+                        failures = 0;
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!(link = %current.id, error = %e, "push socket not opened");
+                        last = e.to_string();
+                        failures = failures.saturating_add(1);
+                        retry_at = Instant::now() + backoff(failures);
+                    }
+                    Err(_) => last = "timed out opening a socket".into(),
+                }
+                continue;
+            }
+            let deadline = todo
+                .iter()
+                .chain(unacked.iter())
+                .map(|i| i.deadline)
+                .min()
+                .unwrap_or(now + PUSH_IDLE);
+            let wake = if ws.is_none() && !todo.is_empty() {
+                deadline.min(retry_at)
+            } else {
+                deadline
+            };
+            let send_at = pace.ready_at();
+            tokio::select! {
+                item = rx.recv(), if taking && todo.len() + unacked.len() < PUSH_WINDOW => match item {
+                    Some(item) => todo.push_back(item),
+                    None => taking = false,
+                },
+                frame = next_frame(&mut ws) => match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                        if v[0] != "OK" {
+                            continue;
+                        }
+                        let Some(at) = unacked.iter().position(|i| v[1] == i.event.id.to_hex()) else { continue };
+                        if let Some(item) = unacked.remove(at) {
+                            item.finish(Ok(v[2].as_bool().unwrap_or(false)));
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        last = "the peer closed the socket".into();
+                        lost(&mut ws, &mut todo, &mut unacked);
+                    }
+                    Some(Err(e)) => {
+                        last = e.to_string();
+                        lost(&mut ws, &mut todo, &mut unacked);
+                    }
+                    Some(Ok(_)) => {}
+                },
+                _ = tokio::time::sleep_until(send_at), if ws.is_some() && todo.front().is_some_and(|i| i.ttl == ttl) => {
+                    let Some(item) = todo.pop_front() else { continue };
+                    let Some(socket) = ws.as_mut() else {
+                        todo.push_front(item);
+                        continue;
+                    };
+                    pace.take();
+                    let frame = Message::text(serde_json::json!(["EVENT", item.event]).to_string());
+                    match socket.send(frame).await {
+                        Ok(()) => unacked.push_back(item),
+                        Err(e) => {
+                            last = e.to_string();
+                            todo.push_front(item);
+                            lost(&mut ws, &mut todo, &mut unacked);
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(wake), if pending => {}
+                _ = tokio::time::sleep(PUSH_IDLE), if !pending && taking => {
+                    // Nothing to send a while: off the list, so the next push
+                    // starts afresh; what was queued meanwhile still goes.
+                    let mut pushers = lock();
+                    if pushers.get(&key).is_some_and(|p| p.id == id) {
+                        pushers.remove(&key);
+                    }
+                }
+            }
+        }
+        if let Some(mut socket) = ws {
+            let _ = socket.close(None).await;
+        }
+    }
 }
 
 /// Pull what the peer holds in `n` matching `filters`, until `EOSE`.
@@ -246,6 +595,18 @@ pub async fn pull_into(
 /// `filters`, then whatever it gets later, each verified event to `tx` as it
 /// arrives. Returns when the peer or the network ends it, or `tx` is closed.
 /// `on_open` is called once the subscription is up.
+///
+/// Every subscription following one link in one neighborhood shares a
+/// socket: each is its own `REQ` on it ([`SUBS_PER_SOCKET`] at most, a
+/// second socket past that). A peer allows only a few sockets per link, and
+/// a napplet following a neighborhood several ways at once (a lobby, a
+/// leaderboard, a call's signaling) would otherwise use them up and be
+/// refused (`429`), as well as paying a socket setup each.
+///
+/// A follower that falls [`SUB_BEHIND`] behind is dropped with an error
+/// rather than holding up the others on its socket; so is one the peer
+/// refuses or closes (`CLOSED`). Either way the caller is told, to try
+/// again.
 pub async fn follow(
     link: &Link,
     n: NeighborhoodId,
@@ -253,65 +614,385 @@ pub async fn follow(
     tx: tokio::sync::mpsc::Sender<Event>,
     on_open: impl FnOnce(),
 ) -> anyhow::Result<()> {
-    let mut last = anyhow::anyhow!("the peer offers no relay");
-    for url in relay_urls(link) {
-        let opened = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
-            let mut ws = open(link, &scoped(&url, n, 0)).await?;
-            let mut req = vec![serde_json::json!("REQ"), serde_json::json!("live")];
-            req.extend(
-                filters
-                    .iter()
-                    .map(|f| serde_json::to_value(f).unwrap_or_default()),
-            );
-            ws.send(Message::text(serde_json::Value::Array(req).to_string()))
-                .await?;
-            anyhow::Ok(ws)
-        })
-        .await;
-        let mut ws = match opened {
-            Ok(Ok(ws)) => ws,
-            Ok(Err(e)) => {
-                last = e;
-                continue;
-            }
-            Err(_) => {
-                last = anyhow::anyhow!("{url}: timed out");
-                continue;
-            }
+    let id = shared::next_id();
+    let ended_early = || anyhow::anyhow!("the link's socket ended");
+    // A socket can end between being picked and taking us: another is
+    // tried, a few times.
+    for _ in 0..3 {
+        let hub = shared::hub(link, n);
+        let (opened_tx, opened) = tokio::sync::oneshot::channel();
+        let (ended_tx, ended) = tokio::sync::oneshot::channel();
+        let added = hub.cmds.send(shared::Cmd::Add {
+            id,
+            filters: filters.to_vec(),
+            tx: tx.clone(),
+            opened: opened_tx,
+            ended: ended_tx,
+        });
+        if added.is_err() {
+            hub.retire();
+            continue;
+        }
+        let _leave = shared::Leave {
+            hub: hub.clone(),
+            id,
         };
-        on_open();
-        loop {
-            tokio::select! {
-                frame = ws.next() => {
-                    let Some(frame) = frame else { return Ok(()) };
-                    let Message::Text(text) = frame? else {
-                        continue;
-                    };
-                    let v: serde_json::Value = serde_json::from_str(&text)?;
-                    match v[0].as_str() {
-                        Some("EVENT") => {
-                            if let Ok(e) = serde_json::from_value::<Event>(v[2].clone()) {
-                                // Waits when the keeper is behind: a peer
-                                // streaming faster than we store is slowed,
-                                // not buffered without end.
-                                if e.verify().is_ok() && tx.send(e).await.is_err() {
-                                    let _ = ws.close(None).await;
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        Some("CLOSED") => return Ok(()),
-                        _ => {}
+        let mut ended = ended;
+        // Both dropped unanswered: the socket ended before it took us.
+        tokio::select! {
+            up = opened => {
+                if up.is_err() {
+                    match ended.await {
+                        Ok(result) => return result.map_err(|e| anyhow::anyhow!(e)),
+                        Err(_) => continue,
                     }
                 }
-                _ = tx.closed() => {
-                    let _ = ws.close(None).await;
-                    return Ok(());
+            }
+            result = &mut ended => match result {
+                Ok(result) => return result.map_err(|e| anyhow::anyhow!(e)),
+                Err(_) => continue,
+            },
+        }
+        on_open();
+        return match ended.await {
+            Ok(result) => result.map_err(|e| anyhow::anyhow!(e)),
+            Err(_) => Err(ended_early()),
+        };
+    }
+    Err(ended_early())
+}
+
+/// Most `REQ`s one socket carries. The peer takes 16.
+pub const SUBS_PER_SOCKET: usize = 16;
+/// How far (in bytes of events) one follower may fall behind its socket
+/// before it is dropped. Above a peer's whole backlog
+/// ([`super::data::MAX_LINK_BACKLOG`] events) of ordinary size, so only a
+/// follower that has stopped keeping up is dropped.
+pub const SUB_BEHIND: usize = 16 * 1024 * 1024;
+
+/// End every shared follow socket to `link`, as a dropped connection would.
+#[cfg(test)]
+pub fn drop_follow_sockets(link: &Link) {
+    shared::drop_all(link);
+}
+
+/// The shared sockets behind [`follow`].
+mod shared {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use nostr::{Event, Filter};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::super::id::NeighborhoodId;
+    use super::super::link::Link;
+    use super::{open, relay_urls, scoped, EXCHANGE_TIMEOUT, SUBS_PER_SOCKET, SUB_BEHIND};
+
+    pub(super) enum Cmd {
+        Add {
+            id: u64,
+            filters: Vec<Filter>,
+            tx: mpsc::Sender<Event>,
+            /// Fired once the `REQ` is on an open socket.
+            opened: oneshot::Sender<()>,
+            /// Fired when the subscription ends: `Ok` for an orderly end.
+            /// Dropped unanswered if the socket ended before taking it.
+            ended: oneshot::Sender<Result<(), String>>,
+        },
+        /// The follower left: its place on the socket is free.
+        Remove(u64),
+        /// The follower's receiver is gone: close its `REQ`.
+        Gone(u64),
+        /// End the socket, as a dropped connection would.
+        #[cfg(test)]
+        Drop,
+    }
+
+    /// One shared socket to one link, in one neighborhood.
+    pub(super) struct Hub {
+        key: (String, NeighborhoodId),
+        pub(super) cmds: mpsc::UnboundedSender<Cmd>,
+        /// Places taken: followers that joined and have not left. Changed
+        /// only under [`HUBS`]' lock, with `dead`.
+        subs: AtomicUsize,
+        dead: AtomicBool,
+    }
+
+    impl Hub {
+        /// Take this socket off the list: no new subscription joins it.
+        pub(super) fn retire(&self) {
+            let mut hubs = lock();
+            self.retire_locked(&mut hubs);
+        }
+
+        fn retire_locked(&self, hubs: &mut Hubs) {
+            self.dead.store(true, Ordering::SeqCst);
+            if let Some(list) = hubs.get_mut(&self.key) {
+                list.retain(|h| !std::ptr::eq(Arc::as_ptr(h), self));
+                if list.is_empty() {
+                    hubs.remove(&self.key);
+                }
+            }
+        }
+
+        /// Give back one place. `true` when it was the last: the hub is
+        /// retired in the same step, so no one picks it as it ends.
+        fn release(&self) -> bool {
+            let mut hubs = lock();
+            let left = self.subs.load(Ordering::SeqCst).saturating_sub(1);
+            self.subs.store(left, Ordering::SeqCst);
+            if left == 0 {
+                self.retire_locked(&mut hubs);
+            }
+            left == 0
+        }
+    }
+
+    /// Leaves the hub when the follower goes, however it goes.
+    pub(super) struct Leave {
+        pub(super) hub: Arc<Hub>,
+        pub(super) id: u64,
+    }
+
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let _ = self.hub.cmds.send(Cmd::Remove(self.id));
+        }
+    }
+
+    type Hubs = HashMap<(String, NeighborhoodId), Vec<Arc<Hub>>>;
+    static HUBS: LazyLock<Mutex<Hubs>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    fn lock() -> std::sync::MutexGuard<'static, Hubs> {
+        HUBS.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn next_id() -> u64 {
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A socket to `link` in `n` with room for one more subscription, made
+    /// if there is none. The place is taken at once, so concurrent callers
+    /// do not all crowd onto one.
+    pub(super) fn hub(link: &Link, n: NeighborhoodId) -> Arc<Hub> {
+        let key = (link.id.clone(), n);
+        let mut hubs = lock();
+        let list = hubs.entry(key.clone()).or_default();
+        if let Some(hub) = list.iter().find(|h| {
+            !h.dead.load(Ordering::SeqCst) && h.subs.load(Ordering::SeqCst) < SUBS_PER_SOCKET
+        }) {
+            hub.subs.fetch_add(1, Ordering::SeqCst);
+            return hub.clone();
+        }
+        let (cmds, rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(Hub {
+            key,
+            cmds,
+            subs: AtomicUsize::new(1),
+            dead: AtomicBool::new(false),
+        });
+        list.push(hub.clone());
+        tokio::spawn(run(hub.clone(), link.clone(), n, rx));
+        hub
+    }
+
+    #[cfg(test)]
+    pub(super) fn drop_all(link: &Link) {
+        for ((id, _), list) in lock().iter() {
+            if *id == link.id {
+                for hub in list {
+                    let _ = hub.cmds.send(Cmd::Drop);
                 }
             }
         }
     }
-    Err(last)
+
+    /// One follower on the socket. Its events go through its own forwarder,
+    /// so one slow follower never holds up the socket or the others.
+    struct Sub {
+        fwd: mpsc::UnboundedSender<(Event, usize)>,
+        /// Bytes handed to the forwarder and not yet taken by the follower.
+        behind: Arc<AtomicUsize>,
+        ended: oneshot::Sender<Result<(), String>>,
+    }
+
+    /// Hand each event on to `tx` as the follower takes it; say `Gone` when
+    /// its receiver is dropped.
+    fn forwarder(
+        id: u64,
+        tx: mpsc::Sender<Event>,
+        cmds: mpsc::UnboundedSender<Cmd>,
+        behind: Arc<AtomicUsize>,
+    ) -> mpsc::UnboundedSender<(Event, usize)> {
+        let (fwd, mut rx) = mpsc::unbounded_channel::<(Event, usize)>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    next = rx.recv() => match next {
+                        Some((event, bytes)) => {
+                            let taken = tx.send(event).await.is_ok();
+                            behind.fetch_sub(bytes, Ordering::SeqCst);
+                            if !taken {
+                                break;
+                            }
+                        }
+                        // The socket let it go.
+                        None => return,
+                    },
+                    _ = tx.closed() => break,
+                }
+            }
+            let _ = cmds.send(Cmd::Gone(id));
+        });
+        fwd
+    }
+
+    fn req(id: u64, filters: &[Filter]) -> Message {
+        let mut req = vec![
+            serde_json::json!("REQ"),
+            serde_json::json!(format!("s{id}")),
+        ];
+        req.extend(
+            filters
+                .iter()
+                .map(|f| serde_json::to_value(f).unwrap_or_default()),
+        );
+        Message::text(serde_json::Value::Array(req).to_string())
+    }
+
+    fn close(key: &str) -> Message {
+        Message::text(serde_json::json!(["CLOSE", key]).to_string())
+    }
+
+    /// Own one socket: open it, put each subscription on it, route what
+    /// comes back by subscription id, and end every subscription with it.
+    /// Whenever a subscription leaves for a reason of ours, its `REQ` is
+    /// closed on the peer, so the peer never holds one nobody reads.
+    async fn run(
+        hub: Arc<Hub>,
+        link: Link,
+        n: NeighborhoodId,
+        mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    ) {
+        let mut ws = None;
+        let mut last = String::from("the peer offers no relay");
+        for url in relay_urls(&link) {
+            match tokio::time::timeout(EXCHANGE_TIMEOUT, open(&link, &scoped(&url, n, 0))).await {
+                Ok(Ok(socket)) => {
+                    ws = Some(socket);
+                    break;
+                }
+                Ok(Err(e)) => last = e.to_string(),
+                Err(_) => last = format!("{url}: timed out"),
+            }
+        }
+        let Some(mut ws) = ws else {
+            hub.retire();
+            // Everyone who asked to join hears why it failed.
+            cmds.close();
+            while let Some(cmd) = cmds.recv().await {
+                if let Cmd::Add { ended, .. } = cmd {
+                    let _ = ended.send(Err(last.clone()));
+                }
+            }
+            return;
+        };
+        let mut subs: HashMap<String, Sub> = HashMap::new();
+        let outcome: Result<(), String> = loop {
+            tokio::select! {
+                cmd = cmds.recv() => match cmd {
+                    Some(Cmd::Add { id, filters, tx, opened, ended }) => {
+                        if let Err(e) = ws.send(req(id, &filters)).await {
+                            let _ = ended.send(Err(e.to_string()));
+                            break Err(e.to_string());
+                        }
+                        let _ = opened.send(());
+                        let behind = Arc::new(AtomicUsize::new(0));
+                        let fwd = forwarder(id, tx, hub.cmds.clone(), behind.clone());
+                        subs.insert(format!("s{id}"), Sub { fwd, behind, ended });
+                    }
+                    Some(Cmd::Remove(id)) => {
+                        let key = format!("s{id}");
+                        if let Some(sub) = subs.remove(&key) {
+                            let _ = sub.ended.send(Ok(()));
+                            let _ = ws.send(close(&key)).await;
+                        }
+                        if hub.release() {
+                            break Ok(());
+                        }
+                    }
+                    Some(Cmd::Gone(id)) => {
+                        let key = format!("s{id}");
+                        if let Some(sub) = subs.remove(&key) {
+                            let _ = sub.ended.send(Ok(()));
+                            let _ = ws.send(close(&key)).await;
+                        }
+                    }
+                    #[cfg(test)]
+                    Some(Cmd::Drop) => break Err("dropped".into()),
+                    None => break Ok(()),
+                },
+                frame = ws.next() => {
+                    let text = match frame {
+                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(Message::Close(_))) | None => break Err("the peer closed the socket".into()),
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => break Err(e.to_string()),
+                    };
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                    let Some(key) = v[1].as_str() else { continue };
+                    match v[0].as_str() {
+                        Some("EVENT") => {
+                            let Some(sub) = subs.get(key) else { continue };
+                            let Ok(event) = serde_json::from_value::<Event>(v[2].clone()) else { continue };
+                            if event.verify().is_err() {
+                                continue;
+                            }
+                            let bytes = text.len();
+                            // Never waits on one follower: past its allowance
+                            // it is dropped, to follow again from the backlog.
+                            let why = if sub.behind.load(Ordering::SeqCst) + bytes > SUB_BEHIND {
+                                Some(Err("fell behind the peer".to_string()))
+                            } else {
+                                sub.behind.fetch_add(bytes, Ordering::SeqCst);
+                                sub.fwd.send((event, bytes)).err().map(|_| Ok(()))
+                            };
+                            if let Some(why) = why {
+                                if let Some(sub) = subs.remove(key) {
+                                    tracing::debug!(link = %link.id, ?why, "follower dropped");
+                                    let _ = sub.ended.send(why);
+                                    let _ = ws.send(close(key)).await;
+                                }
+                            }
+                        }
+                        // The peer refused or ended it: the follower hears so,
+                        // to try again (on another socket if this one is full).
+                        Some("CLOSED") => {
+                            if let Some(sub) = subs.remove(key) {
+                                let reason = v[2].as_str().unwrap_or_default();
+                                let _ = sub.ended.send(Err(format!("closed by the peer: {reason}")));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        hub.retire();
+        let _ = ws.close(None).await;
+        for (_, sub) in subs.drain() {
+            let _ = sub.ended.send(outcome.clone());
+        }
+        // Anyone who queued a join meanwhile is dropped unanswered: `follow`
+        // takes that as its cue to try another socket.
+        cmds.close();
+        while cmds.recv().await.is_some() {}
+    }
 }
 
 #[cfg(test)]

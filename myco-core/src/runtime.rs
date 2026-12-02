@@ -2577,6 +2577,12 @@ impl AppRuntime {
         Some((self.neighbors()?, handle))
     }
 
+    /// The napplet host, if one was made; never makes one.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn napplet_host(&self) -> Option<Arc<crate::napplet::NappletHost>> {
+        self.napplet_host.clone()
+    }
+
     pub fn napplet_context(
         &mut self,
     ) -> Option<(Arc<crate::napplet::NappletHost>, tokio::runtime::Handle)> {
@@ -2665,6 +2671,9 @@ impl AppRuntime {
                 outbox.clone(),
             ));
 
+            // NAP-WEBRTC plans signaling relays through the same outbox.
+            let webrtc_outbox: Arc<dyn myco_napplet_runtime::OutboxResolver> = outbox.clone();
+
             // NAP-CVM: ContextVM servers over the shared relay pool, under
             // offline-only and the private-address check. Discovery reads the
             // user's own relays too, as the outbox holds them.
@@ -2678,7 +2687,7 @@ impl AppRuntime {
 
             let host = Arc::new(
                 crate::napplet::NappletHost::new(myco_napplet_runtime::dispatch::NapContext {
-                    signer,
+                    signer: signer.clone(),
                     relay: content.relay(),
                     // NAP-RELAY's publish, NAP-OUTBOX's lanes and plans: one
                     // service, so the pool, offline-only and the internet
@@ -2702,6 +2711,30 @@ impl AppRuntime {
                     https_memory: Arc::default(),
                     local_uploads: Arc::default(),
                     cvm,
+                    // NAP-WEBRTC: webrtc-rs peer connections, signaling on
+                    // the user's relays through the shared pool, under
+                    // offline-only like every other relay dial.
+                    webrtc: Arc::new(myco_napplet_runtime::nap::webrtc::Webrtc::new(Arc::new(
+                        crate::webrtc::CoreWebrtc::new(
+                            Arc::new(crate::cvm_relays::PoolCvmRelays::new(
+                                content.clone(),
+                                signer.clone(),
+                                webrtc_outbox.clone(),
+                            )),
+                            Some(webrtc_outbox),
+                            Vec::new(),
+                            crate::webrtc::DEFAULT_STUN
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect(),
+                        )
+                        // ICE over the mesh too: a candidate on the node's
+                        // fd address, through the userspace stack.
+                        .with_mesh(Arc::new(|| crate::mesh_net::stack().cloned()))
+                        // And inside a neighborhood, when a napplet names
+                        // one: no relay at all.
+                        .with_neighbors(neighbors.clone()),
+                    ))),
                     // NAP-INTENT's catalog: the Library, and the user's
                     // defaults.
                     intents: Arc::new(crate::intent::LibraryIntents::new(
@@ -2722,7 +2755,13 @@ impl AppRuntime {
                 // review would look for them.
                 .with_hint_resolver(Arc::new(HintSources {
                     content: content.clone(),
-                })),
+                }))
+                // A napplet reaching for Nearby with the mesh off: its window
+                // offers to turn the mesh on.
+                .with_mesh_watch(crate::napplet::MeshWatch {
+                    neighbors: neighbors.clone(),
+                    node_live: self.node_live.clone(),
+                }),
             );
 
             // Feed every accepted event to open napplets' subscriptions — this

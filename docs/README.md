@@ -135,6 +135,7 @@ and the `VpnService`. Start with [concepts.md](./design/core/concepts.md), then
 | [napplet-runtime.md](./design/napplet/napplet-runtime.md) | NIP-5D manifests over the nsite shape, verified resolve into a sandboxed iframe, the NAP capability seam, grants and the review screen, the three relay lanes, `napplet.link` (`https://napplet.link/<archetype>/<intent>?…`). |
 | [NAP-NEIGHBOR](https://github.com/napplet/naps/pull/146) | Neighborhoods for napplets: list, peers, `neighborhood://` addresses for relay, outbox, resource and upload. Specified upstream; Myco's side is in [nap-neighbor/](./design/nap-neighbor/README.md). |
 | [NAP-UPLOAD.md](./design/napplet/NAP-UPLOAD.md) | Uploading a napplet's file to the user's Blossom servers, signed as the user: servers, auth, the shell's byte hop, caps, consent. |
+| [NAP-WEBRTC.md](./design/napplet/NAP-WEBRTC.md) | Direct connections between napplets: data channels over webrtc-rs, signaling over relays (two formats) or a neighborhood, FIPS as a path, identity and admission. |
 
 #### `fips/` — the transport lanes
 

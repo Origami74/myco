@@ -236,6 +236,7 @@ mod tests {
             https_memory: Arc::default(),
             local_uploads: Arc::default(),
             cvm: Arc::default(),
+            webrtc: Default::default(),
             intents: Arc::new(crate::nap::intent::NoIntents),
             uploads: Arc::new(crate::seams::NoUploads),
         };
@@ -328,6 +329,7 @@ mod tests {
             https_memory: Arc::default(),
             local_uploads: Arc::default(),
             cvm: Arc::default(),
+            webrtc: Default::default(),
             intents: Arc::new(crate::nap::intent::NoIntents),
             uploads: Arc::new(crate::seams::NoUploads),
         };
@@ -356,6 +358,7 @@ mod tests {
             https_memory: Arc::default(),
             local_uploads: Arc::default(),
             cvm: Arc::default(),
+            webrtc: Default::default(),
             intents: Arc::new(crate::nap::intent::NoIntents),
             uploads: Arc::new(crate::seams::NoUploads),
         };
@@ -421,6 +424,7 @@ mod tests {
             https_memory: Arc::default(),
             local_uploads: Arc::default(),
             cvm: Arc::default(),
+            webrtc: Default::default(),
             intents: Arc::new(crate::nap::intent::NoIntents),
             uploads: Arc::new(crate::seams::NoUploads),
         };

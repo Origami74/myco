@@ -509,3 +509,154 @@ async fn a_silent_peer_is_let_go() {
     .await
     .expect("the socket was not freed");
 }
+
+#[tokio::test]
+async fn udp_datagrams_cross_between_two_stacks() {
+    let (a, b) = pair(lossless);
+    let sa = a.bind_udp(0).unwrap();
+    let sb = b.bind_udp(4000).unwrap();
+    assert_eq!(sb.local_addr(), at(B, 4000));
+    assert!(a.shared.ephemeral.contains(&sa.local_addr().port()));
+
+    sa.send_to(b"ping", at(B, 4000)).unwrap();
+    let (got, from) = tokio::time::timeout(WAIT, sb.recv_from())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"ping");
+    assert_eq!(from, sa.local_addr());
+
+    // The largest datagram that fits one minimum-MTU packet travels whole.
+    let big = vec![7u8; UDP_MAX_PAYLOAD];
+    sb.send_to(&big, from).unwrap();
+    let (got, _) = tokio::time::timeout(WAIT, sa.recv_from())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, big);
+    // One byte more is refused: FIPS would answer it with a Packet Too Big
+    // this stack never reads, and nothing here fragments.
+    let err = sb
+        .send_to(&vec![7u8; UDP_MAX_PAYLOAD + 1], from)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn udp_to_an_unbound_port_is_not_claimed_and_ports_free_on_drop() {
+    let (a, b) = stack_pair_raw();
+    let sa = a.bind_udp(5000).unwrap();
+    assert!(a.bind_udp(5000).is_err(), "one socket per port");
+    let packet = udp::tests_packet(at(B, 9), at(A, 5001), b"x");
+    assert!(!a.claims(&packet), "nothing on 5001");
+    let packet = udp::tests_packet(at(B, 9), at(A, 5000), b"x");
+    assert!(a.claims(&packet));
+    drop(sa);
+    assert!(!a.claims(&packet), "freed with the socket");
+    assert!(a.bind_udp(5000).is_ok());
+    drop(b);
+}
+
+#[tokio::test]
+async fn udp_reaches_mesh_addresses_only() {
+    let (a, _b) = stack_pair_raw();
+    let s = a.bind_udp(0).unwrap();
+    let err = s
+        .send_to(b"x", "[2001:db8::1]:3478".parse().unwrap())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable);
+}
+
+#[tokio::test]
+async fn a_full_udp_inbox_drops_rather_than_grows() {
+    let (a, _rx) = stack(A);
+    let s = a.bind_udp(6000).unwrap();
+    for i in 0..UDP_QUEUE + 10 {
+        let p = udp::tests_packet(at(B, 1), at(A, 6000), &[i as u8]);
+        assert!(a.offer(p).is_ok());
+    }
+    assert_eq!(a.dropped(), 10);
+    for i in 0..UDP_QUEUE {
+        let (got, _) = s.recv_from().await.unwrap();
+        assert_eq!(got, vec![i as u8]);
+    }
+}
+
+#[tokio::test]
+async fn a_udp_inbox_is_capped_in_bytes_too() {
+    let (a, _rx) = stack(A);
+    let s = a.bind_udp(6050).unwrap();
+    let fits = UDP_QUEUE_BYTES / UDP_MAX_PAYLOAD;
+    assert!(fits < UDP_QUEUE, "the byte cap binds first");
+    for i in 0..fits + 3 {
+        let p = udp::tests_packet(at(B, 1), at(A, 6050), &vec![i as u8; UDP_MAX_PAYLOAD]);
+        assert!(a.offer(p).is_ok());
+    }
+    assert_eq!(a.dropped(), 3, "the newest past the cap are dropped");
+    for i in 0..fits {
+        let (got, _) = s.recv_from().await.unwrap();
+        assert_eq!(got[0], i as u8);
+    }
+    // Reading frees the room.
+    let p = udp::tests_packet(at(B, 1), at(A, 6050), &vec![9u8; UDP_MAX_PAYLOAD]);
+    assert!(a.offer(p).is_ok());
+    assert_eq!(a.dropped(), 3);
+    assert_eq!(s.recv_from().await.unwrap().0[0], 9);
+}
+
+#[tokio::test]
+async fn ephemeral_udp_ports_are_not_handed_out_in_order() {
+    let (a, _rx) = stack(A);
+    let sockets: Vec<_> = (0..16).map(|_| a.bind_udp(0).unwrap()).collect();
+    let ports: Vec<u16> = sockets.iter().map(|s| s.local_addr().port()).collect();
+    assert!(ports.iter().all(|p| a.shared.ephemeral.contains(p)));
+    let distinct: HashSet<u16> = ports.iter().copied().collect();
+    assert_eq!(distinct.len(), ports.len(), "no port handed out twice");
+    let sequential = ports.windows(2).all(|w| w[1] == w[0].wrapping_add(1));
+    assert!(!sequential, "ports {ports:?} follow one another");
+}
+
+#[tokio::test]
+async fn a_random_udp_port_skips_bound_ones_and_runs_out_cleanly() {
+    let (a, _rx) = stack_with(Config {
+        ephemeral: 62000..=62003,
+        ..config(A)
+    });
+    let held = a.bind_udp(62001).unwrap();
+    let picked: HashSet<u16> = (0..3)
+        .map(|_| a.bind_udp(0).unwrap())
+        .map(|s| {
+            let port = s.local_addr().port();
+            std::mem::forget(s);
+            port
+        })
+        .collect();
+    assert_eq!(picked, HashSet::from([62000, 62002, 62003]));
+    let err = a.bind_udp(0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_udp_reader_learns_the_stack_stopped() {
+    let (a, _rx) = stack(A);
+    let s = a.bind_udp(6100).unwrap();
+    let reader = tokio::spawn(async move {
+        let got = s.recv_from().await;
+        (got.map(|_| ()).map_err(|e| e.kind()), s)
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!reader.is_finished(), "nothing to read yet");
+    drop(a);
+    let (got, s) = tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
+    assert_eq!(got, Err(io::ErrorKind::NotConnected));
+    let sent = s.send_to(b"x", at(B, 1));
+    assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::NotConnected);
+}
+
+/// Two stacks not wired to each other.
+fn stack_pair_raw() -> (Netstack, Netstack) {
+    let (a, _) = stack(A);
+    let (b, _) = stack(B);
+    (a, b)
+}

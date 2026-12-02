@@ -1520,3 +1520,623 @@ async fn a_file_shared_with_nearby_opens_on_the_phone_shown_its_link() {
         "fetched over the nearby link and opened with the key"
     );
 }
+
+fn signal(text: &str, at: nostr::Timestamp) -> nostr::Event {
+    EventBuilder::new(Kind::Custom(25050), text)
+        .custom_created_at(at)
+        .sign_with_keys(&Keys::generate())
+        .unwrap()
+}
+
+fn signals() -> Vec<Filter> {
+    vec![Filter::new().kind(Kind::Custom(25050))]
+}
+
+/// WebRTC signaling (kind 25050, ephemeral) crosses a neighborhood live —
+/// a call set up with no relay — and is kept on neither side.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_crosses_the_link_live_and_is_kept_nowhere() {
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let b = bob.neighbors.clone();
+    let mut feed = b.subscribe(&app(), &bob_addr, signals()).await.unwrap();
+    // The subscription follows Alice before she says anything.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let offer = signal("offer", nostr::Timestamp::now());
+    alice
+        .neighbors
+        .publish(&app(), &alice_addr, offer.clone())
+        .await
+        .unwrap();
+    assert!(next(&mut feed, "offer", 10).await, "the signal reached Bob");
+
+    // Sent again, it is not delivered again.
+    alice
+        .neighbors
+        .publish(&app(), &alice_addr, offer)
+        .await
+        .unwrap();
+    assert!(!next(&mut feed, "offer", 1).await, "once only");
+
+    // Held nowhere: a later reader on either side finds nothing.
+    for (dev, addr) in [(&alice, &alice_addr), (&bob, &bob_addr)] {
+        let held = dev.neighbors.held(&app(), addr, signals()).await.unwrap();
+        assert!(held.is_empty(), "a signal is never kept");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_signal_is_not_passed_on() {
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let b = bob.neighbors.clone();
+    let mut feed = b.subscribe(&app(), &bob_addr, signals()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let old = signal("old", nostr::Timestamp::now() - 10 * 60);
+    let _ = alice.neighbors.publish(&app(), &alice_addr, old).await;
+    assert!(!next(&mut feed, "old", 2).await);
+}
+
+/// A signal goes one hop: Alice's reaches Bob, and Bob passes it to nobody
+/// (not pushed on, not following Carol's open `REQ`), however many hops the
+/// neighborhood gives posts. Bob's own reaches Carol.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_from_a_link_is_not_passed_on() {
+    let (alice, bob, carol) = (device().await, device().await, device().await);
+    let alice_addr = club(&alice).await;
+    let bob_addr = join_club(&alice, &bob).await;
+    let carol_addr = join_club(&bob, &carol).await;
+    let id = club_id(&alice);
+    let mut at_bob = bob
+        .neighbors
+        .subscribe(&app(), &bob_addr, signals())
+        .await
+        .unwrap();
+    // Carol follows Bob for posts and signals both; a post Bob holds shows
+    // her `REQ` is open.
+    bob.neighbors
+        .scoped
+        .add_shared(id, note("marker"))
+        .await
+        .unwrap();
+    let mut both = kind1();
+    both.extend(signals());
+    let mut at_carol = carol
+        .neighbors
+        .subscribe(&app(), &carol_addr, both)
+        .await
+        .unwrap();
+    assert!(until(&mut at_carol, "marker")
+        .await
+        .iter()
+        .any(|s| s == "marker"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    alice
+        .neighbors
+        .publish(
+            &app(),
+            &alice_addr,
+            signal("from alice", nostr::Timestamp::now()),
+        )
+        .await
+        .unwrap();
+    assert!(next(&mut at_bob, "from alice", 10).await, "Bob has it");
+    bob.neighbors
+        .publish(
+            &app(),
+            &bob_addr,
+            signal("from bob", nostr::Timestamp::now()),
+        )
+        .await
+        .unwrap();
+    let seen = until(&mut at_carol, "from bob").await;
+    assert!(seen.iter().any(|s| s == "from bob"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|s| s == "from alice"),
+        "not through Bob: {seen:?}"
+    );
+}
+
+/// A NAP-WEBRTC session named into a neighborhood sets up over the link
+/// alone: relays here reach nothing, and two linked devices still connect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_set_up_inside_a_neighborhood_with_no_relay() {
+    use myco_napplet_runtime::nap::webrtc::{
+        IdentityMode, LinkEvent, OpenSpec, Payload, Scope, Signaling, WebrtcTransport,
+    };
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let device = |dev: &Device| {
+        crate::webrtc::CoreWebrtc::new(
+            Arc::new(myco_napplet_runtime::NoCvmRelays),
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .bound_to(&["127.0.0.1:0"])
+        .with_neighbors(dev.neighbors.clone())
+    };
+    let spec = |addr: &str| OpenSpec {
+        napplet: app(),
+        signer: Arc::new(myco_napplet_runtime::testing::TestSigner::new()),
+        window: 1,
+        scope: Scope::Room {
+            room: "game-1".into(),
+            peers: None,
+        },
+        channel: "game".into(),
+        protocol: None,
+        ordered: true,
+        max_retransmits: None,
+        identity: Some(IdentityMode::Account),
+        napplet_admits: false,
+        signaling: Signaling {
+            relays: Vec::new(),
+            neighborhood: Some(addr.to_string()),
+        },
+    };
+    let open = |d: crate::webrtc::CoreWebrtc, addr: String| async move {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let opened = d
+            .open(spec(&addr), Arc::new(move |e| drop(tx.send(e))))
+            .await
+            .unwrap_or_else(|e| panic!("open: {e}"));
+        assert_eq!(
+            opened.signaling.neighborhood.as_deref(),
+            Some(addr.as_str())
+        );
+        assert!(opened.signaling.relays.is_empty(), "no relay used");
+        (opened.link, rx)
+    };
+    let (la, mut ra) = open(device(&alice), alice_addr).await;
+    let (_lb, mut rb) = open(device(&bob), bob_addr).await;
+
+    assert!(joined_within(&mut ra, 20).await, "Alice's side joined");
+    assert!(joined_within(&mut rb, 20).await, "Bob's side joined");
+    la.send(Payload::Text("1".into())).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(LinkEvent::Received { payload, .. }) = rb.recv().await {
+                return payload;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(got, Payload::Text("1".into()));
+}
+
+async fn joined_within(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<myco_napplet_runtime::nap::webrtc::LinkEvent>,
+    secs: u64,
+) -> bool {
+    use myco_napplet_runtime::nap::webrtc::LinkEvent;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(LinkEvent::Joined { .. })) => return true,
+            Ok(Some(_)) => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// More subscriptions on one neighborhood than a link allows sockets: they
+/// share one, so none is refused and every one sees what is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_subscriptions_share_one_socket_per_link() {
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let b = bob.neighbors.clone();
+    let mut feeds = Vec::new();
+    for _ in 0..6 {
+        feeds.push(b.subscribe(&app(), &bob_addr, kind1()).await.unwrap());
+    }
+    // Every follow is up before Alice says anything.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    alice
+        .neighbors
+        .publish(&app(), &alice_addr, note("to all six"))
+        .await
+        .unwrap();
+    for (i, feed) in feeds.iter_mut().enumerate() {
+        assert!(
+            next(feed, "to all six", 10).await,
+            "subscription {i} saw it"
+        );
+    }
+}
+
+/// Follow `kind1` on Bob's link to Alice directly: the task, its events, and
+/// a signal once it is up.
+fn follower(
+    link: &super::link::Link,
+    id: super::id::NeighborhoodId,
+    queue: usize,
+) -> (
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    tokio::sync::mpsc::Receiver<nostr::Event>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(queue);
+    let (up_tx, up) = tokio::sync::oneshot::channel();
+    let link = link.clone();
+    let task = tokio::spawn(async move {
+        super::wire::follow(&link, id, &kind1(), tx, move || {
+            let _ = up_tx.send(());
+        })
+        .await
+    });
+    (task, rx, up)
+}
+
+/// Whether `text` comes on `rx` within `secs`.
+async fn gets(rx: &mut tokio::sync::mpsc::Receiver<nostr::Event>, text: &str, secs: u64) -> bool {
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        while let Some(e) = rx.recv().await {
+            if e.content == text {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// More subscriptions than one socket takes: a second socket opens and every
+/// one sees what is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn seventeen_subscriptions_over_one_link_all_receive() {
+    let (alice, bob, alice_addr, bob_addr) = linked_club().await;
+    let b = bob.neighbors.clone();
+    let mut feeds = Vec::new();
+    for _ in 0..super::wire::SUBS_PER_SOCKET + 1 {
+        feeds.push(b.subscribe(&app(), &bob_addr, kind1()).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    alice
+        .neighbors
+        .publish(&app(), &alice_addr, note("to all"))
+        .await
+        .unwrap();
+    for (i, feed) in feeds.iter_mut().enumerate() {
+        assert!(next(feed, "to all", 10).await, "subscription {i} saw it");
+    }
+}
+
+/// Followers whose shared socket drops come back on a new one, all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn followers_come_back_after_their_socket_drops() {
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.carrying(id).remove(0);
+    let b = bob.neighbors.clone();
+    let mut guards = Vec::new();
+    let mut feeds = Vec::new();
+    for _ in 0..super::wire::SUBS_PER_SOCKET + 1 {
+        let (guard, again) = b.follow_links(id, kind1()).unwrap();
+        guards.push(guard);
+        feeds.push(again);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    alice
+        .neighbors
+        .scoped
+        .add_shared(id, note("before"))
+        .await
+        .unwrap();
+    assert!(kept_here(&bob.neighbors, id, "before").await, "followed");
+
+    super::wire::drop_follow_sockets(&link);
+    // Each follow is tried again; the next event reaches them through it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    alice
+        .neighbors
+        .scoped
+        .add_shared(id, note("after"))
+        .await
+        .unwrap();
+    assert!(
+        kept_here(&bob.neighbors, id, "after").await,
+        "followed again after the drop"
+    );
+    // And every one of them is back: each gets an event Bob already holds
+    // when Alice sends it again.
+    let held = alice.neighbors.kept(id, &kind1()).await;
+    let after = held.into_iter().find(|e| e.content == "after").unwrap();
+    super::wire::drop_follow_sockets(&link);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (i, again) in feeds.iter_mut().enumerate() {
+        let got = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(e) = again.recv().await {
+                if e.id == after.id {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(got, "follower {i} came back and got the backlog again");
+    }
+}
+
+/// A follower that does not read holds up nobody else on its socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_follower_does_not_hold_up_the_others() {
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.carrying(id).remove(0);
+    let (_slow, _slow_rx, slow_up) = follower(&link, id, 1);
+    let (_fast, mut fast_rx, fast_up) = follower(&link, id, 64);
+    slow_up.await.unwrap();
+    fast_up.await.unwrap();
+    for i in 0..20 {
+        alice
+            .neighbors
+            .scoped
+            .add_shared(id, note(&format!("n{i}")))
+            .await
+            .unwrap();
+    }
+    for i in 0..20 {
+        assert!(
+            gets(&mut fast_rx, &format!("n{i}"), 5).await,
+            "n{i} arrived"
+        );
+    }
+}
+
+/// A follower gone while events reach it has its `REQ` closed on the peer:
+/// its place can be taken again without the peer refusing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_gone_mid_delivery_closes_its_req() {
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.carrying(id).remove(0);
+    let mut followers = Vec::new();
+    for _ in 0..super::wire::SUBS_PER_SOCKET {
+        let (task, rx, up) = follower(&link, id, 4);
+        up.await.unwrap();
+        followers.push((task, rx));
+    }
+    // One stops reading in the middle of a delivery.
+    let (gone_task, gone_rx) = followers.remove(0);
+    alice
+        .neighbors
+        .scoped
+        .add_shared(id, note("one"))
+        .await
+        .unwrap();
+    drop(gone_rx);
+    alice
+        .neighbors
+        .scoped
+        .add_shared(id, note("two"))
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), gone_task).await;
+    assert!(matches!(ended, Ok(Ok(Ok(())))), "its follow ended in order");
+    // Its place is taken again on the same socket: the peer accepts the REQ
+    // only if the old one was closed.
+    let (task, mut rx, up) = follower(&link, id, 8);
+    tokio::time::timeout(Duration::from_secs(5), up)
+        .await
+        .unwrap()
+        .unwrap();
+    alice
+        .neighbors
+        .scoped
+        .add_shared(id, note("three"))
+        .await
+        .unwrap();
+    assert!(
+        gets(&mut rx, "three", 5).await,
+        "the new follower is served"
+    );
+    assert!(!task.is_finished(), "and not refused");
+}
+
+/// A `REQ` past the peer's limit is refused with `CLOSED`, not answered and
+/// dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_req_past_the_limit_is_closed() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.carrying(id).remove(0);
+    let url = super::wire::scoped(&super::wire::relay_urls(&link)[0], id, 0);
+    let mut ws = super::wire::open(&link, &url).await.unwrap();
+    for i in 0..=super::wire::SUBS_PER_SOCKET {
+        let req = serde_json::json!(["REQ", format!("r{i}"), {"kinds": [1]}]);
+        ws.send(Message::text(req.to_string())).await.unwrap();
+    }
+    let mut eose = 0;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            match v[0].as_str() {
+                Some("EOSE") => eose += 1,
+                Some("CLOSED") => return v[1].as_str().map(str::to_string),
+                _ => {}
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(closed.as_deref(), Some("r16"), "the 17th is refused");
+    assert_eq!(eose, super::wire::SUBS_PER_SOCKET);
+}
+
+/// A follow the peer refuses (`CLOSED`) is an error to its follower, which
+/// tries again: once reads are offered it is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_follow_is_tried_again() {
+    use myco_napplet_runtime::nap::neighbor::Offer;
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.carrying(id).remove(0);
+    let token = alice.neighbors.list(&app()).await.remove(0).id;
+    let full = alice.neighbors.offer(id).unwrap();
+    let no_reads = Offer {
+        relay_read: false,
+        ..full.clone()
+    };
+    alice
+        .neighbors
+        .set_offer(&app(), &token, no_reads)
+        .await
+        .unwrap();
+    let (task, _rx, _up) = follower(&link, id, 4);
+    let ended = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended.is_err(), "CLOSED is an error: {ended:?}");
+
+    // Through the supervisor: refused, then tried again once reads are on.
+    let (_guard, _again) = bob.neighbors.follow_links(id, kind1()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    alice
+        .neighbors
+        .set_offer(&app(), &token, full)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    alice
+        .neighbors
+        .scoped
+        .add_shared(id, note("served"))
+        .await
+        .unwrap();
+    assert!(
+        kept_here(&bob.neighbors, id, "served").await,
+        "followed once reads were offered"
+    );
+}
+
+/// A burst of signals, more than a link has sockets, all reach the peer and
+/// in the order they were sent: they share one socket, none is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_signals_arrives_whole_and_in_order() {
+    let (alice, bob, alice_addr, _) = linked_club().await;
+    let id = club_id(&alice);
+    // Bob follows nothing: only what Alice pushes reaches him.
+    let mut live = bob.neighbors.live_events();
+    let now = nostr::Timestamp::now();
+    let sent: Vec<String> = (0..40).map(|i| format!("candidate {i}")).collect();
+    for text in &sent {
+        alice
+            .neighbors
+            .publish(&app(), &alice_addr, signal(text, now))
+            .await
+            .unwrap();
+    }
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while got.len() < sent.len() {
+            match live.recv().await {
+                Ok(kept) if kept.n == id && kept.event.kind == Kind::Custom(25050) => {
+                    got.push(kept.event.content.clone())
+                }
+                Ok(_) => {}
+                Err(e) => panic!("live feed: {e}"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(got, sent, "every signal, in order");
+}
+
+/// Pushes to one link in one neighborhood use one socket whatever their hop
+/// count: with all but one of the link's sockets taken, events at mixed
+/// hop counts all reach the peer, in the order they were pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_at_any_hop_count_share_one_socket() {
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.all().remove(0);
+    let url = super::wire::scoped(&super::wire::relay_urls(&link)[0], id, 0);
+    let mut held = Vec::new();
+    for _ in 1..super::link::MAX_RELAY_SOCKETS {
+        held.push(super::wire::open(&link, &url).await.unwrap());
+    }
+    let mut live = alice.neighbors.live_events();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sent: Vec<String> = (0..6).map(|i| format!("post {i}")).collect();
+    for (i, text) in sent.iter().enumerate() {
+        let tx = tx.clone();
+        super::wire::push(
+            &link,
+            id,
+            [0, 2, 1][i % 3],
+            note(text),
+            Duration::from_secs(20),
+            move |took| {
+                let _ = tx.send(took.unwrap_or(false));
+            },
+        );
+    }
+    for _ in &sent {
+        let took = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(matches!(took, Ok(Some(true))), "taken: {took:?}");
+    }
+    let mut got = Vec::new();
+    while let Ok(kept) = live.try_recv() {
+        if kept.n == id {
+            got.push(kept.event.content.clone());
+        }
+    }
+    assert_eq!(got, sent, "every post, in order");
+}
+
+/// A socket that sat with no subscription while more was kept than the live
+/// feed holds still follows its first `REQ`: it is not closed as fallen
+/// behind for events from before it was open.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_req_after_a_quiet_spell_follows() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    let (alice, bob, _, _) = linked_club().await;
+    let id = club_id(&alice);
+    let link = bob.svc.links.all().remove(0);
+    let url = super::wire::scoped(&super::wire::relay_urls(&link)[0], id, 0);
+    let mut ws = super::wire::open(&link, &url).await.unwrap();
+    for i in 0..600 {
+        alice
+            .neighbors
+            .scoped
+            .add_shared(id, note(&format!("before {i}")))
+            .await
+            .unwrap();
+    }
+    let req = serde_json::json!(["REQ", "s", Filter::new().kind(Kind::TextNote).limit(1)]);
+    ws.send(Message::text(req.to_string())).await.unwrap();
+    let mut eose = false;
+    let mut after = false;
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            match v[0].as_str() {
+                Some("EOSE") => {
+                    eose = true;
+                    alice
+                        .neighbors
+                        .scoped
+                        .add_shared(id, note("after"))
+                        .await
+                        .unwrap();
+                }
+                Some("EVENT") if v[2]["content"] == "after" => {
+                    after = true;
+                    return;
+                }
+                Some("CLOSED") => panic!("closed: {v}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(eose && after, "followed past the backlog");
+}

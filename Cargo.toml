@@ -58,6 +58,17 @@ nostr-lmdb = { version = "0.44", default-features = false }
 nostr-database = { version = "0.44", default-features = false }
 async-trait = "0.1"
 sha2 = "0.10"
+# NAP-WEBRTC's peer connections: an async layer over the Sans-I/O `rtc` core.
+# Data channels only; its `Runtime` owns the sockets, which is where the FIPS
+# path plugs in. `ring` like the rest of the tree.
+# From our fork until webrtc-rs takes `with_udp_sockets` (FIPS host candidates):
+# 0.21.1 plus that one change.
+webrtc = { git = "https://github.com/Origami74/webrtc", rev = "116e66276b65cf327f6bf6d13ffac47afd0045ac", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+# The Sans-IO core under `webrtc`, same fork and commit: for settings `webrtc`
+# takes but does not re-export (the mDNS mode).
+rtc = { git = "https://github.com/Origami74/webrtc", rev = "116e66276b65cf327f6bf6d13ffac47afd0045ac", default-features = false, features = ["crypto-ring"] }
+# The payload type webrtc-rs' data channels take.
+bytes = "1"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"

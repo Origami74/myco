@@ -24,6 +24,7 @@ pub mod resource;
 pub mod shell;
 pub mod theme;
 pub mod upload;
+pub mod webrtc;
 
 use nostr::{Event, Filter};
 

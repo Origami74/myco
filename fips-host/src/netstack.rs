@@ -41,14 +41,17 @@
 //!
 //! ## What it is not
 //!
-//! TCP only, over IPv6 only — the only thing FIPS's IPv6 shim carries that an
-//! app's own services use. Of ICMPv6 it reads only "destination unreachable"
+//! TCP over IPv6, plus plain UDP datagrams ([`Netstack::bind_udp`], for
+//! WebRTC's ICE on the mesh) — what FIPS's IPv6 shim carries that an app's
+//! own services use. Of ICMPv6 it reads only "destination unreachable"
 //! for its own dials, which ends the dial at once
 //! ([`io::ErrorKind::HostUnreachable`]). No path-MTU discovery: the stack sends
 //! at most [`IPV6_MIN_MTU`]-byte packets, which FIPS carries over any path
-//! (fragmenting where a path is narrower). TIME-WAIT is not kept: a closed
-//! socket is freed as soon as its close completes, as the ephemeral ports
-//! rotate through a range of several thousand before one is reused.
+//! (fragmenting where a path is narrower). A UDP datagram must fit one such
+//! packet ([`UDP_MAX_PAYLOAD`]): the stack neither fragments nor reassembles.
+//! TIME-WAIT is not kept: a closed socket is freed as soon as its close
+//! completes, as the ephemeral ports rotate through a range of several
+//! thousand before one is reused.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
@@ -56,7 +59,7 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -173,6 +176,11 @@ struct Shared {
     egress: Egress,
     /// Inbound packets dropped because the queue was full.
     dropped: AtomicUsize,
+    /// UDP ports and their inboxes. Apart from `state`: UDP never needs the
+    /// TCP driver.
+    udp: Mutex<udp::Ports>,
+    /// The stack has stopped: `state.shut`, readable without its lock.
+    stopped: AtomicBool,
 }
 
 struct State {
@@ -258,7 +266,10 @@ impl Drop for Owner {
     fn drop(&mut self) {
         if let Some(shared) = self.0.upgrade() {
             shared.lock().shut = true;
+            shared.stopped.store(true, Ordering::SeqCst);
             shared.wake.notify_one();
+            // UDP readers waiting on an inbox learn the stack stopped.
+            shared.wake_udp_readers();
         }
     }
 }
@@ -321,6 +332,8 @@ impl Netstack {
             wake: Notify::new(),
             egress,
             dropped: AtomicUsize::new(0),
+            udp: Mutex::new(udp::Ports::default()),
+            stopped: AtomicBool::new(false),
         });
         handle.spawn(drive(shared.clone()));
         Self {
@@ -352,6 +365,11 @@ impl Netstack {
         if let Some((port, _)) = unreachable_dial(packet, &self.shared.addr) {
             return self.shared.ephemeral.contains(&port);
         }
+        // 40-byte fixed header, then (with no extension headers) UDP's ports.
+        if packet[6] == 17 {
+            let port = u16::from_be_bytes([packet[42], packet[43]]);
+            return self.shared.udp_bound(port);
+        }
         // 40-byte fixed header, then (with no extension headers) TCP's ports.
         if packet[6] != 6 {
             return false;
@@ -371,6 +389,14 @@ impl Netstack {
     pub fn offer(&self, packet: Vec<u8>) -> Result<(), Vec<u8>> {
         if !self.claims(&packet) {
             return Err(packet);
+        }
+        if packet[6] == 17 {
+            // Claimed but malformed (length, checksum): dropped here, as the
+            // port is ours and nobody else's to hand it to.
+            if !self.shared.deliver_udp(&packet) {
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
         }
         {
             let mut state = self.shared.lock();
@@ -1054,6 +1080,9 @@ impl TxToken for Tx<'_> {
         result
     }
 }
+
+mod udp;
+pub use udp::{is_mesh, UdpSocket, UDP_MAX_PAYLOAD, UDP_QUEUE, UDP_QUEUE_BYTES};
 
 #[cfg(test)]
 mod tests;

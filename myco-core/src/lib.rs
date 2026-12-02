@@ -59,6 +59,7 @@ mod fs_pick;
 mod blossom_upload;
 // NAP-CVM's relays: ContextVM over the shared relay pool.
 mod cvm_relays;
+mod webrtc;
 // NAP-RESOURCE's `https:`: a napplet's GET to the open web, with the
 // private-address check made where the name is dialled.
 mod outbox;

@@ -185,6 +185,9 @@ pub(crate) struct LiveNapplet {
     /// The draining end. Behind a lock because one window has one drainer, and
     /// two would split its frames between them.
     drain: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<ToShell>>>,
+    /// Peer payloads waiting in [`Self::outbox`]: what other devices send is
+    /// not theirs to queue without end.
+    peer_bytes: Arc<PeerBytes>,
     /// The version this window opened. See [`NappletHost::newer_version`].
     opened: OpenedVersion,
     /// The secret in this window's blob URLs (`/_blob/<token>/<sha256>`).
@@ -195,6 +198,80 @@ pub(crate) struct LiveNapplet {
     /// The NAP-FS pick this window's host was asked to show, until it
     /// answers. See [`crate::fs_pick`].
     pub(crate) pick: crate::fs_pick::PickSlot,
+    /// Whether this window was told the mesh is off ([`ToShell::MeshOff`]):
+    /// once per window.
+    mesh_off_told: std::sync::atomic::AtomicBool,
+}
+
+/// The most NAP-WEBRTC payload bytes (`message` and `bytes` events) one
+/// window may have waiting to be drained. Past it, what peers send is dropped
+/// until the window catches up; every other frame (`joined`, `left`,
+/// `closed`, …) is always queued.
+const MAX_QUEUED_PEER_BYTES: usize = 4 * 1024 * 1024;
+
+/// The peer payload bytes queued for one window. See
+/// [`MAX_QUEUED_PEER_BYTES`].
+#[derive(Default)]
+pub(crate) struct PeerBytes(std::sync::atomic::AtomicUsize);
+
+impl PeerBytes {
+    /// How much of the budget `frame` takes: its payload's size, for a
+    /// NAP-WEBRTC `message` or `bytes` event; `None` for anything else.
+    fn weight(frame: &myco_napplet_runtime::seams::Envelope) -> Option<usize> {
+        if frame.msg_type != "webrtc.event" {
+            return None;
+        }
+        let event = frame.field("event")?;
+        match event.get("type")?.as_str()? {
+            "bytes" => Some(event.get("bytes")?.as_str()?.len()),
+            "message" => {
+                struct Count(usize);
+                impl std::io::Write for Count {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        self.0 += buf.len();
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let mut count = Count(0);
+                serde_json::to_writer(&mut count, event.get("payload")?).ok()?;
+                Some(count.0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `frame` may be queued, counting it if so.
+    fn admit(&self, frame: &myco_napplet_runtime::seams::Envelope) -> bool {
+        use std::sync::atomic::Ordering;
+        let Some(weight) = Self::weight(frame) else {
+            return true;
+        };
+        let queued = self.0.fetch_add(weight, Ordering::SeqCst);
+        if queued.saturating_add(weight) > MAX_QUEUED_PEER_BYTES {
+            self.0.fetch_sub(weight, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// `frames` left the queue: their payloads no longer count.
+    fn drained(&self, frames: &[ToShell]) {
+        use std::sync::atomic::Ordering;
+        let weight: usize = frames
+            .iter()
+            .filter_map(|f| match f {
+                ToShell::Napplet { message } => Self::weight(message),
+                _ => None,
+            })
+            .sum();
+        // Every frame weighed here was counted by `admit` on its way in.
+        if weight > 0 {
+            self.0.fetch_sub(weight, Ordering::SeqCst);
+        }
+    }
 }
 
 /// A fresh blob-URL secret: 128 bits from the OS. Also a NAP-FS pick token.
@@ -455,6 +532,56 @@ pub struct NappletHost {
     /// NAP-INTENT: payloads on their way to handlers, open choosers. See
     /// [`crate::intent`].
     pub(crate) intents: crate::intent::IntentDesk,
+    /// What tells a window the mesh is off when its napplet reaches for
+    /// Nearby. `None` outside the app.
+    mesh_watch: Option<MeshWatch>,
+}
+
+/// The calls that send into a neighborhood: publishing, uploading, and a
+/// WebRTC session signalled through it (joining a game publishes nothing).
+/// `relay.publish` is not one: it goes to the pool, never a neighborhood.
+const SENDS: &[&str] = &["outbox.publish", "upload.upload", "webrtc.open"];
+
+/// The `neighborhood:` addresses a send (see [`SENDS`]) names as where it
+/// goes: `outbox.publish`'s `options.relays`, `upload.upload`'s
+/// `request.destination`, `webrtc.open`'s `request.signaling.neighborhood`.
+/// Only those fields: an address quoted anywhere else (an event's content)
+/// sends nothing there.
+fn addresses_named(message: &myco_napplet_runtime::seams::Envelope) -> Vec<&str> {
+    use myco_napplet_runtime::nap::neighbor::address::is_address;
+    let request = || message.field("request");
+    let named: Vec<&serde_json::Value> = match message.msg_type.as_str() {
+        "outbox.publish" => message
+            .field("options")
+            .and_then(|o| o.get("relays"))
+            .and_then(serde_json::Value::as_array)
+            .map(|relays| relays.iter().collect())
+            .unwrap_or_default(),
+        "upload.upload" => request()
+            .and_then(|r| r.get("destination"))
+            .into_iter()
+            .collect(),
+        "webrtc.open" => request()
+            .and_then(|r| r.get("signaling"))
+            .and_then(|s| s.get("neighborhood"))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    named
+        .into_iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|addr| is_address(addr))
+        .take(8)
+        .collect()
+}
+
+/// The mesh's state, and the neighborhoods to tell Nearby apart: for
+/// [`NappletHost::tell_if_mesh_off`].
+pub(crate) struct MeshWatch {
+    pub(crate) neighbors: Arc<crate::neighbor::Neighbors>,
+    /// Whether the node runs (the runtime's `node_live`).
+    pub(crate) node_live: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl NappletHost {
@@ -471,6 +598,64 @@ impl NappletHost {
             links: LinkGate::default(),
             ledgers: Mutex::new(HashMap::new()),
             intents: crate::intent::IntentDesk::default(),
+            mesh_watch: None,
+        }
+    }
+
+    /// Tell a window when its napplet reaches for Nearby while the mesh is
+    /// off: nothing there can reach anyone until it is on.
+    pub(crate) fn with_mesh_watch(mut self, watch: MeshWatch) -> Self {
+        self.mesh_watch = Some(watch);
+        self
+    }
+
+    /// If `message` (a send: see [`SENDS`]) goes to one of the napplet's
+    /// `neighborhood:` addresses that is Nearby, and the mesh is off, ask
+    /// the window to offer turning it on ([`ToShell::MeshOff`]), once per
+    /// window: dismissed, it stays dismissed until the app is opened again.
+    async fn tell_if_mesh_off(
+        &self,
+        session_id: &str,
+        message: &myco_napplet_runtime::seams::Envelope,
+    ) {
+        use std::sync::atomic::Ordering;
+        let Some(watch) = &self.mesh_watch else {
+            return;
+        };
+        let addresses = addresses_named(message);
+        if addresses.is_empty() || watch.node_live.load(Ordering::SeqCst) {
+            return;
+        }
+        let (session, outbox) = {
+            let sessions = self.sessions.lock().unwrap();
+            match sessions.get(session_id) {
+                Some(live) if !live.mesh_off_told.load(Ordering::SeqCst) => {
+                    (live.session.clone(), live.outbox.clone())
+                }
+                _ => return,
+            }
+        };
+        let napplet = session.lock().await.identity().clone();
+        let nearby = crate::neighbor::nearby::id();
+        let names_nearby = addresses
+            .into_iter()
+            .filter_map(|addr| watch.neighbors.resolve(&napplet, addr))
+            .any(|target| target.neighborhood == nearby);
+        if !names_nearby {
+            return;
+        }
+        let first = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|live| !live.mesh_off_told.swap(true, Ordering::SeqCst));
+        if first {
+            tracing::info!(
+                session = session_id,
+                "napplet reached for Nearby with the mesh off"
+            );
+            let _ = outbox.send(ToShell::MeshOff);
         }
     }
 
@@ -701,6 +886,8 @@ impl NappletHost {
         // rather than answering it in the subscribe call's reply.
         let (outbox, drain) = mpsc::unbounded_channel();
         let push_to = outbox.clone();
+        let peer_bytes = Arc::new(PeerBytes::default());
+        let budget = peer_bytes.clone();
         let rt = tokio::runtime::Handle::current();
         let session = Session::new(
             NappletIdentity::from(&resolved),
@@ -709,6 +896,10 @@ impl NappletHost {
         .with_ledger(self.ledger_for(addr))
         .with_streamer(myco_napplet_runtime::Streamer {
             push: Arc::new(move |frame| {
+                if !budget.admit(&frame) {
+                    tracing::debug!("napplet window behind on peer payloads; one dropped");
+                    return;
+                }
                 // A closed window's receiver is gone; what it was owed goes
                 // nowhere, which is what closing means.
                 let _ = push_to.send(ToShell::to_napplet(frame));
@@ -744,6 +935,7 @@ impl NappletHost {
                 artifact,
                 outbox,
                 drain: Arc::new(tokio::sync::Mutex::new(drain)),
+                peer_bytes,
                 opened: OpenedVersion {
                     addr: addr.clone(),
                     created_at: event.created_at,
@@ -751,6 +943,7 @@ impl NappletHost {
                 },
                 blob_token: new_blob_token(),
                 pick: Default::default(),
+                mesh_off_told: Default::default(),
             },
         );
         // What `intent.changed` diffs against, taken once a window is open to
@@ -816,6 +1009,15 @@ impl NappletHost {
                         self.ctx.cvm.end_window(window);
                     }
                 }
+                // NAP-WEBRTC sessions too: their peers keep sending. One
+                // signaling in a neighborhood does so under `neighbor`.
+                if let Some(window) = s.work().id() {
+                    if !s.is_granted("webrtc") {
+                        self.ctx.webrtc.end_window(window);
+                    } else if !s.is_granted("neighbor") {
+                        self.ctx.webrtc.end_neighborhood_sessions(window);
+                    }
+                }
                 if gamepad_was_active && !s.is_granted("gamepad") {
                     let _ = outbox.send(ToShell::Gamepad { enabled: false });
                     let _ = outbox.send(ToShell::to_napplet(
@@ -825,6 +1027,39 @@ impl NappletHost {
                 let _ = outbox.send(ToShell::Relaunch);
             }
         }
+    }
+
+    /// Answer a napplet's `webrtc.send` / `webrtc.sendBytes` on the calling
+    /// thread, or `None` when this frame is not one or answering it would
+    /// wait: a lock it needs is held. Every lock is tried, never waited for
+    /// ([`myco_napplet_runtime::nap::webrtc::send_now`]). The
+    /// window calls this from its main thread, so it never blocks; on `None`
+    /// it queues the frame for [`frame`](Self::frame) as usual.
+    ///
+    /// A send's work is a non-blocking hand-off to the peer's connection, and
+    /// the hops through the window's worker threads were most of the time
+    /// between a napplet sending and the message leaving the phone.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn frame_now(&self, session_id: &str, frame_json: &str) -> Option<Vec<ToShell>> {
+        let ToRuntime::Napplet { message } = serde_json::from_str::<ToRuntime>(frame_json).ok()?
+        else {
+            return None;
+        };
+        if !matches!(
+            message.msg_type.as_str(),
+            "webrtc.send" | "webrtc.sendBytes"
+        ) {
+            return None;
+        }
+        let session = {
+            let sessions = self.sessions.try_lock().ok()?;
+            sessions.get(session_id)?.session.clone()
+        };
+        let snapshot = session.try_lock().ok()?.clone();
+        // Only tries locks, all the way down; `None` sends the frame the
+        // usual way.
+        let reply = myco_napplet_runtime::nap::webrtc::send_now(&self.ctx, &snapshot, &message)?;
+        Some(vec![ToShell::to_napplet(reply)])
     }
 
     /// Carry one frame from a window's shell, and return what to send back.
@@ -856,6 +1091,14 @@ impl NappletHost {
         let ToRuntime::Napplet { message } = frame else {
             return Vec::new();
         };
+
+        // Sending into Nearby with the mesh off reaches no one: the window
+        // offers to turn the mesh on. Only for a send: reading Nearby (a
+        // lobby watching every place) is no sign the user wants to reach
+        // anyone, and asking then would nag.
+        if SENDS.contains(&message.msg_type.as_str()) {
+            self.tell_if_mesh_off(session_id, &message).await;
+        }
 
         // The session handle is cloned out and the map's lock released before
         // awaiting, so a slow capability call never blocks another window.
@@ -1160,10 +1403,10 @@ impl NappletHost {
         // Every window polls here, so a payload nobody claimed is answered
         // for within one poll of expiring.
         self.sweep_intents(std::time::Instant::now());
-        let drain = {
+        let (drain, peer_bytes) = {
             let sessions = self.sessions.lock().unwrap();
             match sessions.get(session_id) {
-                Some(live) => live.drain.clone(),
+                Some(live) => (live.drain.clone(), live.peer_bytes.clone()),
                 None => return Vec::new(),
             }
         };
@@ -1179,6 +1422,7 @@ impl NappletHost {
             }
         }
         drop(drain);
+        peer_bytes.drained(&out);
         self.reveal(out).await
     }
 
@@ -1253,6 +1497,9 @@ impl NappletHost {
             // work now.
             if let Some(window) = gone.cvm_window {
                 self.ctx.cvm.end_window(window);
+                // Its WebRTC sessions too: a call still waiting (an `open`
+                // on a signer) would otherwise keep them, and their peers.
+                self.ctx.webrtc.end_window(window);
             }
             // Its live subscriptions end with it.
             let session = gone.session.clone();
@@ -2347,6 +2594,7 @@ mod tests {
             https_memory: Arc::default(),
             local_uploads: Arc::default(),
             cvm: Arc::default(),
+            webrtc: Default::default(),
             kept_blobs: blobs,
             intents: Arc::new(myco_napplet_runtime::NoIntents),
             uploads: Arc::new(myco_napplet_runtime::NoUploads),
@@ -5314,5 +5562,93 @@ mod grants {
     #[test]
     fn the_handshake_is_not_offered_as_a_permission() {
         assert!(!effective_grants(&["shell".to_string()]).contains(&"shell".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod mesh_off {
+    use super::*;
+    use myco_napplet_runtime::seams::Envelope;
+    use serde_json::json;
+
+    const ADDR: &str = "neighborhood://n1";
+
+    fn names(message: Envelope) -> Vec<String> {
+        addresses_named(&message)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn only_the_fields_that_say_where_a_send_goes_count() {
+        let publish = |relays: serde_json::Value| {
+            Envelope::new("outbox.publish")
+                .with_field("event", json!({ "kind": 1, "content": ADDR, "tags": [] }))
+                .with_field("options", json!({ "relays": relays }))
+        };
+        assert_eq!(names(publish(json!([ADDR]))), vec![ADDR]);
+        // Any case of the scheme is an address.
+        assert_eq!(
+            names(publish(json!(["Neighborhood://n1"]))),
+            vec!["Neighborhood://n1"]
+        );
+        // A public publish whose content quotes an address goes nowhere near it.
+        assert!(names(publish(json!(["wss://relay.example.com"]))).is_empty());
+        let upload = Envelope::new("upload.upload")
+            .with_field("request", json!({ "destination": ADDR, "caption": ADDR }));
+        assert_eq!(names(upload), vec![ADDR]);
+        let open = Envelope::new("webrtc.open").with_field(
+            "request",
+            json!({ "scope": { "type": "room", "room": ADDR }, "signaling": { "neighborhood": ADDR } }),
+        );
+        assert_eq!(names(open), vec![ADDR]);
+        let open = Envelope::new("webrtc.open").with_field(
+            "request",
+            json!({ "scope": { "type": "room", "room": ADDR } }),
+        );
+        assert!(names(open).is_empty());
+        // `relay.publish` goes to the pool, whatever it quotes.
+        let relay = Envelope::new("relay.publish")
+            .with_field("event", json!({ "kind": 1, "content": ADDR, "tags": [] }));
+        assert!(names(relay).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod peer_bytes {
+    use super::*;
+    use myco_napplet_runtime::seams::Envelope;
+    use serde_json::json;
+
+    fn event(event: serde_json::Value) -> Envelope {
+        Envelope::new("webrtc.event").with_field("event", event)
+    }
+
+    #[test]
+    fn peer_payloads_stop_at_the_cap_and_resume_once_drained() {
+        let budget = PeerBytes::default();
+        let chunk = "A".repeat(64 * 1024);
+        let bytes =
+            || event(json!({ "type": "bytes", "sessionId": "s", "from": "p", "bytes": chunk }));
+        let fits = MAX_QUEUED_PEER_BYTES / chunk.len();
+        for _ in 0..fits {
+            assert!(budget.admit(&bytes()));
+        }
+        assert!(!budget.admit(&bytes()), "past the cap");
+        let message =
+            event(json!({ "type": "message", "sessionId": "s", "from": "p", "payload": [1] }));
+        assert!(!budget.admit(&message));
+        // What a peer's presence says is never dropped.
+        for state in ["joined", "left"] {
+            let e =
+                event(json!({ "type": "peer", "sessionId": "s", "pubkey": "p", "state": state }));
+            assert!(budget.admit(&e));
+        }
+        assert!(budget.admit(&event(json!({ "type": "closed", "sessionId": "s" }))));
+        // Drained, there is room again.
+        budget.drained(&[ToShell::to_napplet(bytes())]);
+        assert!(budget.admit(&bytes()));
+        assert!(!budget.admit(&message));
     }
 }

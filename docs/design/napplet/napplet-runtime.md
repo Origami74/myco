@@ -23,7 +23,8 @@ reuse), [nap-neighbor/](../nap-neighbor/README.md) (who "people nearby" are),
 > Status: built through S2, S3's `NAP-OUTBOX`, `NAP-RESOURCE` (`blossom:`
 > and `https:`), `NAP-LINK`, `NAP-THEME` (default themes, no picker) and `NAP-UPLOAD`
 > (Blossom only; see [NAP-UPLOAD.md](NAP-UPLOAD.md)), the picker subset of
-> `NAP-FS` (see [NAP-FS.md](NAP-FS.md)), S5, and the
+> `NAP-FS` (see [NAP-FS.md](NAP-FS.md)), `NAP-WEBRTC` (data channels; see
+> [NAP-WEBRTC.md](NAP-WEBRTC.md)), S5, and the
 > in-app half of S2b (`NAP-INTENT`, and the subscribe side of `NAP-INC`; see
 > [NAP-INTENT.md](NAP-INTENT.md)). Each stage below says what shipped. Not
 > built: S2b's Android entry points, S4 (composition), the rest of S3

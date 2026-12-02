@@ -459,32 +459,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Start the BLE radio, but not before the node is actually running.
-     *
-     * The order is load-bearing. The byte-bridge's scan and accept receivers are
-     * single-take: whichever transport resolves the bridge first keeps them for
-     * good. Creating the radio while the previous node is still draining hands
-     * the fresh bridge to the *dying* transport, and the node that replaces it
-     * comes up deaf — advertising normally, scanning normally, and receiving
-     * nothing. Waiting for `nodeRunning` means the new transport is the one that
-     * takes them.
-     *
-     * Same retry budget as [applyTunnel], and the same reasoning: a stop that
-     * has to drain first can hold the start back for a couple of seconds.
-     */
-    private fun startBleWhenNodeUp(attempt: Int = 0) {
-        if (!prefs.getBoolean(PREF_BLE, true)) return
-        // Not allowed yet: the setup popup asks, and starts it when it lands.
-        if (!bleCorePermsGranted()) return
-        // Out of retries: start anyway rather than leaving BLE off entirely. A
-        // bridge that arrives late is picked up in place — the running scanner
-        // re-resolves the slot and takes the new receivers.
-        if (core.state().nodeRunning || attempt >= MESH_START_RETRIES) {
-            BleService.start(this)
-        } else {
-            window.decorView.postDelayed({ startBleWhenNodeUp(attempt + 1) }, MESH_START_RETRY_MS)
-        }
+    /** Start the BLE radio once the node runs: see [MeshStart.startBleWhenNodeUp]. */
+    private fun startBleWhenNodeUp() {
+        lifecycleScope.launch { MeshStart.startBleWhenNodeUp(this@MainActivity) }
     }
 
     /**
@@ -911,6 +888,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // The switch can be flipped elsewhere (a napplet window's "the mesh
+        // is off" sheet): show it as it stands.
+        meshEnabled.value = prefs.getBoolean(PREF_MESH, true)
         Thread { runCatching { refreshPinnedNappletIcons() } }.start()
         // A napplet or nsite opened from here finds the WebView renderer up.
         // Re-armed on every return: it is let go while Myco is out of sight.

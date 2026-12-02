@@ -641,9 +641,42 @@ pub extern "system" fn Java_app_myco_core_NativeCore_nappletLink(
     jstr(&mut env, answer.to_string())
 }
 
+/// A napplet frame answered without waiting, or null: see
+/// `NappletHost::frame_now`. Called from the window's main thread, so every
+/// lock here is tried, never waited for.
+#[no_mangle]
+pub extern "system" fn Java_app_myco_core_NativeCore_nappletFrameNow(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    session_id: JString,
+    frame_json: JString,
+) -> jobjectArray {
+    let session_id = get_string(&mut env, &session_id);
+    let frame_json = get_string(&mut env, &frame_json);
+    let out = unsafe { handle_ref(handle) }.and_then(|h| {
+        let host = h.rt.try_lock().ok()?.napplet_host()?;
+        host.frame_now(&session_id, &frame_json)
+    });
+    match out {
+        // Handled: the send already went out. Null would tell Kotlin to queue
+        // the frame and send it again, so a reply array the JVM refused is
+        // answered with no replies instead.
+        Some(out) => {
+            let array = jstr_array(&mut env, crate::napplet::frames_as_json(&out));
+            if !array.is_null() {
+                return array;
+            }
+            let _ = env.exception_clear();
+            jstr_array(&mut env, Vec::new())
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Carry one frame from a window's shell; returns the frames to send back,
-/// one JSON object per line (possibly none). See
-/// [`crate::napplet::frames_as_lines`].
+/// one JSON object each (possibly none). See
+/// [`crate::napplet::frames_as_json`].
 #[no_mangle]
 pub extern "system" fn Java_app_myco_core_NativeCore_nappletFrame(
     mut env: JNIEnv,
