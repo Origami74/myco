@@ -1069,20 +1069,7 @@ impl Scoped {
         let key = event.id.to_hex();
         let before = self.table.lock().unwrap().get(&key, n);
         if let Some(before) = before {
-            let merged = before.provenance().merge(provenance);
-            if merged == before.provenance() {
-                return Ok(Added::Already);
-            }
-            self.table.lock().unwrap().upgrade(&key, n, merged);
-            self.changed();
-            self.announce(Kept {
-                n,
-                event,
-                provenance: merged,
-                from: from.map(str::to_string),
-                again: true,
-            });
-            return Ok(Added::Upgraded);
+            return Ok(self.again(n, &key, before, event, provenance, from));
         }
         let store = self.stores.store(n)?;
         let before_slot = Self::slot_ids(&store, &event).await;
@@ -1100,6 +1087,11 @@ impl Scoped {
         let quota = *self.quota.lock().unwrap();
         let (orphans, evicted) = {
             let mut table = self.table.lock().unwrap();
+            // Another link's copy may have been kept while this one was stored.
+            if let Some(before) = table.get(&key, n) {
+                drop(table);
+                return Ok(self.again(n, &key, before, event, provenance, from));
+            }
             table.insert(&key, n, provenance, 0);
             let before = table.usage.get(&n).map_or(0, |u| u.events);
             let orphans = table.evict(n, quota, false);
@@ -1148,6 +1140,33 @@ impl Scoped {
             again: false,
         });
         Ok(Added::New)
+    }
+
+    /// `event` is already kept in `n`: upgraded if `provenance` takes it
+    /// further than before.
+    fn again(
+        &self,
+        n: NeighborhoodId,
+        key: &str,
+        before: Held,
+        event: Event,
+        provenance: Provenance,
+        from: Option<&str>,
+    ) -> Added {
+        let merged = before.provenance().merge(provenance);
+        if merged == before.provenance() {
+            return Added::Already;
+        }
+        self.table.lock().unwrap().upgrade(key, n, merged);
+        self.changed();
+        self.announce(Kept {
+            n,
+            event,
+            provenance: merged,
+            from: from.map(str::to_string),
+            again: true,
+        });
+        Added::Upgraded
     }
 
     pub(super) async fn add_blob(
@@ -2186,6 +2205,30 @@ mod scoped_live_tests {
         nostr::EventBuilder::text_note(text)
             .sign_with_keys(&nostr::Keys::generate())
             .unwrap()
+    }
+
+    /// Two links bringing the same event at once keep and count it once.
+    #[tokio::test]
+    async fn the_same_event_arriving_twice_at_once_is_kept_once() {
+        let (dir, _) = open();
+        let stores = LmdbStores::open(dir.join("relay"), &dir.join(SCOPES_FILE));
+        let scoped = Scoped::open(
+            &dir,
+            Arc::new(stores),
+            Arc::new(nsite_deck::testing::MemBlobs::new()),
+        );
+        let n = NeighborhoodId::random();
+        let event = note("twice");
+        let (a, b) = tokio::join!(
+            scoped.add(n, event.clone(), Provenance::pulled(), Some("a")),
+            scoped.add(n, event, Provenance::pulled(), Some("b")),
+        );
+        let added = [a.unwrap(), b.unwrap()];
+        assert!(
+            added.contains(&Added::New) && added.contains(&Added::Already),
+            "{added:?}"
+        );
+        assert_eq!(scoped.table.lock().unwrap().usage[&n].events, 1);
     }
 
     #[tokio::test]

@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A post that reaches the phone over two links at once is kept and passed
+  on once, and counted once against the neighborhood's limit.
 - A neighborhood left and joined again through an invitation, a share or
   an app keeps posts again; until a restart it quietly kept nothing. Joined
   again right after leaving, it no longer loses what arrived in between.
