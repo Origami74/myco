@@ -1,79 +1,122 @@
-# Myco v0.13.0
+# Myco v0.14.0
 
-**Released**: 2026-11-12
+**Released**: 2026-12-03
 
-v0.13.0 **updates Myco from your Circle**, **shares Myco itself** with a phone
-that doesn't have it, and **no longer needs a VPN**.
+v0.14.0 **replaces the Circle with neighborhoods**, adds **Nearby** for the
+people around you, and lets you **share a file** with someone in reach. Napplets
+get **direct connections** (NAP-WEBRTC) and **ContextVM tools** (NAP-CVM). It
+also uses **less battery**.
 
-- A phone with the new release passes it to paired phones over the mesh, so
-  a room updates with no internet. Android asks before installing.
-- **Share Myco** gives the app to a phone without it, over a hotspot or the
-  share menu.
-- Myco reaches the mesh without taking Android's VPN slot, so your own VPN
-  keeps working beside it.
-- Napplet games can read a game controller.
-- The USB lane comes back by itself after a restart or a quick replug.
+- Start a neighborhood ("Household", "Sports club") and invite people by QR
+  code, share link or NFC tap. Apps, updates and posts travel through it.
+- **Nearby** links phones that hear each other over Bluetooth, with no
+  invitation and no names, and forgets them when they leave.
+- Share a photo or any file into Myco; the person it's for scans a code to
+  get it, from your phone, while you're in reach.
+- Napplets can open a data channel to other people, over the mesh when it
+  reaches them.
+- Bluetooth comes back by itself after Android restarts it.
 
-**Myco's own messages are unchanged from v0.12**: v0.13.0 and v0.12.x phones
-pair and exchange messages as before, and everything upgrades in place. A
-v0.12 phone is told about this release; from v0.13 on, phones also carry the
-update itself.
+**This release is a clean break from the Circle.** Pairing and the Circle are
+gone and an existing Circle is not carried over: **invite people to a
+neighborhood again** after updating. v0.13 and v0.14 phones still mesh, but
+apps, updates and posts pass only between v0.14 phones in a shared
+neighborhood. A v0.13 phone hears about this release from Zapstore.
 
 ## At a glance
 
-- **Updates from your Circle.** Every phone keeps the newest Myco release APK
-  and serves it to paired phones over the mesh.
-  - It comes from the phone's own install when it is that release, from a
-    paired phone, or, on unmetered Wi-Fi outside mesh-only, from the release
-    download.
-  - It is accepted only as the exact bytes Zapstore's publisher-signed file
-    event names, and installed only if it is signed with the release key.
-    Android asks before installing.
-  - It travels zstd-compressed (25 MB to about 11 MB). Only the newest
-    release is kept.
-- **Share Myco.** A **Share Myco** bubble on the Apps tab.
-  - **Over a hotspot** needs no internet: the other phone joins this phone's
-    Wi-Fi, opens the page and downloads Myco. The page shows the APK's
-    SHA-256.
-  - **Send the app file** hands the APK to the Android share menu (Quick
-    Share, Bluetooth, a messenger).
-  - The file-share hotspot page on the Circle tab offers Myco too.
-- **No VPN needed.** Myco's own relay, Blossom and pairing traffic runs on a
-  TCP/IP stack inside the app.
-  - The mesh is on from the first launch. Setup asks only for nearby devices
-    and your name. After updating, Myco says once what changed.
-  - The VPN is still there, off by default, for letting other apps on the
-    phone reach the mesh: **Settings › Mesh › Allow other apps to use mesh**.
-    The exit proxy still uses it.
-- **Controllers for napplet games (NAP-GAMEPAD).** A napplet with the new
-  permission reads controllers through `window.napplet.gamepad`, or through
-  `navigator.getGamepads()` as on the web.
-  - Only the app in front gets live input; others see an idle controller.
-- **Smaller APK.** The Myco mark is a WebP: 1.3 MB to 0.3 MB.
+- **Neighborhoods.** The **Neighbors** tab replaces the Circle tab.
+  - Each invitation sets up a link with its own key, used once. The join
+    sheet shows where it came from and a short code the inviter's sheet
+    shows too. An invitation lasts as long as its sheet, unless you sent the
+    link.
+  - Posts travel as far as the neighborhood's **Posts reach** allows (Close,
+    Friends of friends, Wide).
+  - Two switches per neighborhood, both on: *Install updates from people
+    here* and *Send my updates to people here*, for apps, sites and Myco.
+  - Each neighborhood holds up to 10 000 posts and 256 MiB of files, oldest
+    out first. Leaving deletes what only it held.
+  - Napplets reach neighborhoods through NAP-NEIGHBOR
+    ([napplet/naps#146](https://github.com/napplet/naps/pull/146)).
+- **Nearby.** A neighborhood of whoever is in Bluetooth reach.
+  - A phone links only by proving it heard the other's one-time Bluetooth
+    secret. It never sees a name.
+  - Everything Nearby knew is forgotten once nobody is in reach, or when
+    Nearby or the mesh is switched.
+  - On by default, with a switch on its card in the Neighbors tab.
+- **Share a file with someone near you.** Pick Myco in any app's share
+  menu. The file is encrypted and kept for Nearby; you show a code (QR, NFC
+  or link) to the person it's for. Up to 64 MB.
+- **Direct connections for apps (NAP-WEBRTC).** Data channels for games and
+  calls. Works with Kehto, napplet.soy and kernl over relays, and between
+  Myco phones through a neighborhood with no internet, including people
+  you're linked to only through someone else, as far as its **Posts reach**
+  allows.
+- **ContextVM tools for apps (NAP-CVM).** A napplet granted `cvm` calls MCP
+  tools on ContextVM servers, under a throwaway key per window. Needs the
+  internet; Myco pays nothing.
+- **NAP-INTENT, current draft.** Apps can recommend the app they want to
+  open and Myco offers to install it. `intent.launch(naddr)` opens or
+  installs one specific app. Apps are named by publisher (`<npub>:<d>`).
+- **Three more apps out of the box.** New installs come with Doodle Duo,
+  Minesweeper and the bitchat napplet, which replaces the myco-bitchat
+  nsite. A phone set up with no internet gets its preinstalled apps from
+  the phones around it.
+- **Simpler screens.** Round Scan and Invite/Share buttons on Neighbors and
+  Apps; one Scan sheet takes app shares and invitations alike. Setup no
+  longer asks for a name.
 
-## USB and the LAN
+## Privacy and security
 
-- **USB relinks without a replug.** Restarting Myco, or switching the mesh
-  off and on, with the cable in brings the link back by itself.
-- **Quick replugs work.** Plugging two phones together again and again links
-  them every time.
-- **Fewer permission prompts.** "Allow Myco to access …" no longer appears on
-  every re-enumeration. On stock Android it is once per plug; elsewhere,
-  after "Always", not at all.
-- **No stale USB after unplugging.** A peer reached only over the LAN no
-  longer shows USB.
-- **A desktop fips finds phones on the LAN**, not only the other way round.
-- **A restarted peer is dialled again over the network**, instead of only
-  over the link it had.
+- **One port open to other phones:** the link service on `:4873`. Myco's
+  relay listens on this phone only, and Blossom on no port.
+- **Bluetooth no longer advertises your device name.** Names travel only in
+  invitations, to the person invited.
+- **Invitation secrets stay off the web.** They ride after `#` in
+  `https://napplet.link/neighborhood/join#invite=…`, and the code is kept out
+  of screenshots, Recents and the clipboard preview.
+- **The link service is hardened:** signed requests that can't be replayed,
+  pacing and caps per source, and capped answers.
+- **Opening a missing app asks only your neighborhoods**, then the internet.
+  Nobody else is contacted, including the person in a share link.
 
-## Also
+## Battery and reliability
 
-- **Apps survive rotation.** Turning the phone, or resizing the window, no
-  longer restarts an open app: it keeps its place and lays itself out for the
-  new size.
+- **About a hundred energy and memory fixes.** Idle polling is gone from
+  neighborhood subscriptions, update subscriptions, the VPN reader,
+  permissions settings and invitation countdowns; many copies of events and
+  files were removed.
+- **Bluetooth survives Android restarting it.** Myco rebuilds Bluetooth after
+  such a restart, and once more if its scanner hears nothing for two minutes.
+- **The mesh is up however Myco starts:** from a home-screen app icon, a
+  share, or after a reboot or update.
+- **Large apps arrive over slow links.** A fetch from a linked phone no
+  longer stops at 60 s; it gives up only when it stalls.
+- **Wi-Fi Aware reconnects** after a phone restarts its mesh.
+- **Updates reach phones that weren't around** when they were shared.
+- **Posts pass through the phone in the middle.** With three phones in a
+  chain, messages now reach both ends.
+
+## Removed
+
+- The Circle, pairing (`myco://pair/` and tap-to-pair) and NAP-MESH. Use
+  neighborhoods and NAP-NEIGHBOR.
+- The "App reach" setting (reach is per neighborhood), event gossip between
+  all nearby phones, file transfer between phones, and the Dev speedtest.
+- **Deprecated:** installing through `link.open("nostr:naddr…")`. Use
+  `intent.launch(naddr)`.
 
 ## Known issues
 
+- **A call can fail when a phone in the middle drops out.** The mesh takes
+  about 15 s to route around a dead hop (a pulled USB cable, say), and a
+  call setting up in that time gives up instead of trying again.
+- **Installing from someone you share no neighborhood with needs the
+  internet**, even when they're in reach.
+- **The update check asks public relays only**; neighbors share updates
+  through **Updates**.
+- **NAP-CVM has no tool registry yet**, and servers asking for payment are
+  refused.
 - **Private data with Amber asks a lot.** Unless Amber is set to "always
   allow", reading private data asks per event, and the app waits:
   [#161](https://github.com/Origami74/myco/issues/161).
@@ -97,3 +140,19 @@ update itself.
   [#71](https://github.com/Origami74/myco/issues/71).
 - **No "recently updated" mark on the Apps screen yet:**
   [#69](https://github.com/Origami74/myco/issues/69).
+
+## Thanks
+
+Thanks to **Sarthak** ([@0xEgao](https://github.com/0xEgao)) for five fixes
+in this release:
+
+- Closing a subscription to several neighborhoods lets go of all of them
+  ([#188](https://github.com/Origami74/myco/pull/188)).
+- A napplet can't grow memory with ContextVM request ids
+  ([#187](https://github.com/Origami74/myco/pull/187)).
+- Sending files to several neighbors at once can't run the phone out of
+  memory ([#193](https://github.com/Origami74/myco/pull/193)).
+- A neighborhood left and joined again keeps posts again
+  ([#196](https://github.com/Origami74/myco/pull/196)).
+- A post that arrives over two links at once is kept and counted once
+  ([#197](https://github.com/Origami74/myco/pull/197)).
