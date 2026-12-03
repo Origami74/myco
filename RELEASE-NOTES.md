@@ -1,6 +1,6 @@
 # Myco v0.14.0
 
-**Released**: 2026-12-02
+**Released**: 2026-12-03
 
 v0.14.0 **replaces the Circle with neighborhoods**, adds **Nearby** for the
 people around you, and lets you **share a file** with someone in reach. Napplets

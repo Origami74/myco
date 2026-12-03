@@ -11,9 +11,9 @@ map, the [index](./README.md).
 
 ---
 
-## Status — 2026-12-02
+## Status — 2026-12-03
 
-**Shipped in v0.14.0** (2026-12-02; the [CHANGELOG](../CHANGELOG.md) and
+**Shipped in v0.14.0** (2026-12-03; the [CHANGELOG](../CHANGELOG.md) and
 [release notes](../RELEASE-NOTES.md) have the detail):
 
 - **Neighborhoods replace the Circle.** Links set up from one-time
