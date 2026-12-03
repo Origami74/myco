@@ -86,6 +86,7 @@ async fn device_with(direct: Arc<dyn DirectPeers>, connect_info: bool) -> Device
         neighbors: Arc::default(),
         bases: vec![base],
         nearby: Arc::new(Nearby::with(direct)),
+        blob_sends: Arc::default(),
     };
     let _ = svc.neighbors.set(neighbors.clone());
     let app = routes(svc.clone());
@@ -437,7 +438,7 @@ async fn a_blob_kept_in_the_neighborhood_is_fetched_over_the_link() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn blobs_being_sent_count_against_the_read_limit() {
+async fn blobs_being_sent_are_held_to_a_budget() {
     let (alice, bob, alice_addr, _) = linked_club().await;
     let bytes = vec![7u8; 16 << 20];
     let sha = sha256_hex(&bytes);
@@ -450,30 +451,39 @@ async fn blobs_being_sent_count_against_the_read_limit() {
     let rest = format!("blob/{sha}?n={}", club_id(&bob).to_hex());
     let get = || super::service::call_transfer(&link, &rest);
 
-    // Bodies left unread hold their permits, so one fetch is turned away.
-    let mut stalled = Vec::new();
-    while stalled.len() < 8 {
-        let resp = get().await.unwrap();
-        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            break;
+    // Bodies left unread hold their bytes against the link's share, so one
+    // fetch is turned away.
+    let stall = || async {
+        let mut stalled = Vec::new();
+        while stalled.len() < 8 {
+            let resp = get().await.unwrap();
+            if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                return stalled;
+            }
+            stalled.push(resp);
         }
-        stalled.push(resp);
-    }
-    assert!(
-        stalled.len() < 8,
-        "every fetch was served while all stalled"
-    );
+        panic!("every fetch was served while all stalled");
+    };
+    let served = || async {
+        for _ in 0..20 {
+            if get().await.unwrap().status().is_success() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    };
 
+    // A peer that lets go gives the share back at once.
+    let stalled = stall().await;
     drop(stalled);
-    let mut status = reqwest::StatusCode::SERVICE_UNAVAILABLE;
-    for _ in 0..50 {
-        status = get().await.unwrap().status();
-        if status.is_success() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(status.is_success(), "permits come back when the bodies go");
+    assert!(served().await, "the share comes back when the bodies go");
+
+    // A peer that holds on but stops reading is cut off.
+    let stalled = stall().await;
+    tokio::time::sleep(super::service::BLOB_SEND_IDLE).await;
+    assert!(served().await, "the share comes back when a send stalls");
+    drop(stalled);
 }
 
 #[tokio::test(flavor = "multi_thread")]

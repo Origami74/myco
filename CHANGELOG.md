@@ -22,7 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so with three phones in a chain, messages reached one end and not the
   other.
 - Sending files to several neighbors at once can't run the phone out of
-  memory: at most 4 are held while they're sent.
+  memory: at most 128 MB is held while files are sent, at most 64 MB of it
+  for one neighbor, so small files still go out while a large one is sent.
+  A neighbor that stops reading for 30 seconds is cut off.
 - A neighbor that stopped answering is checked on less often, backing off
   from every minute to every 10 minutes. Opening Myco checks it again at once.
 - Reduce idle UDP descriptor fan-out polling while fencing already-received

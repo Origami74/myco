@@ -380,6 +380,7 @@ impl AppRuntime {
                     crate::auth_service::AUTH_PORT
                 )],
                 nearby: Arc::default(),
+                blob_sends: Arc::default(),
             }
         };
         // Myco's own sockets reach the mesh through a userspace stack on the
