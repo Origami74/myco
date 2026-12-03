@@ -1349,6 +1349,7 @@ mod tests {
             neighbors: Arc::default(),
             bases: vec!["http://127.0.0.1:1".into()],
             nearby: Arc::new(Nearby::with(Arc::new(NoDirectPeers))),
+            blob_sends: Arc::default(),
         };
         let _ = svc.neighbors.set(neighbors);
         svc

@@ -22,11 +22,12 @@
 //! check failed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -50,6 +51,8 @@ pub struct LinkService {
     pub bases: Vec<String>,
     /// Nearby: who is in reach, and the name nearby offers carry.
     pub nearby: Arc<super::nearby::Nearby>,
+    /// Blobs being read and sent to links, held to a budget.
+    pub blob_sends: Arc<BlobSends>,
 }
 
 impl LinkService {
@@ -629,24 +632,58 @@ async fn blob(
     if !link.neighborhoods.contains(&n) {
         return refused();
     }
-    // A blob is read whole into memory: only a few at once, so 64 requests
-    // in flight can't hold 64 large files.
-    static READING: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let Ok(_reading) = READING
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOBS_READING)))
-        .clone()
-        .try_acquire_owned()
-    else {
+    // A blob is read whole into memory: only a few reads at once, so 64
+    // requests in flight can't hold 64 large files while they read.
+    let Ok(reading) = svc.blob_sends.reading.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match neighbors.link_blob(n, &sha256).await {
-        Some(bytes) => (
-            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
-            bytes,
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    let Some(bytes) = neighbors.link_blob(n, &sha256).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Then it is held until sent: its bytes count against the budget.
+    let Some(sending) = svc.blob_sends.start(&link.id, bytes.len()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    drop(reading);
+    let len = HeaderValue::from(bytes.len());
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (header::CONTENT_LENGTH, len),
+        ],
+        Body::from_stream(send_blob(bytes, sending)),
+    )
+        .into_response()
+}
+
+/// A blob's body, in chunks, fed by a task that holds the blob and its
+/// share of the budget. A peer that stops reading for [`BLOB_SEND_IDLE`]
+/// is cut off: the task ends, the body ends short of its length, and the
+/// budget is freed.
+fn send_blob(
+    bytes: Vec<u8>,
+    sending: BlobSending,
+) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    tokio::spawn(async move {
+        let _sending = sending;
+        for chunk in bytes.chunks(BLOB_SEND_CHUNK) {
+            // Copied: a slice of one buffer would keep all of it alive for
+            // as long as the connection holds the chunk.
+            let sent =
+                tokio::time::timeout(BLOB_SEND_IDLE, tx.send(Bytes::copy_from_slice(chunk))).await;
+            if !matches!(sent, Ok(Ok(()))) {
+                tracing::debug!("link blob send stalled or dropped; cut off");
+                return;
+            }
+        }
+    });
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (Ok(chunk), rx))
+    })
 }
 
 /// `HEAD /nh/{pk}/blob/{sha256}?n=…`: whether [`blob`] would serve it, with
@@ -850,8 +887,86 @@ async fn check_presence(links: &Links, link: &Link) -> bool {
     })
 }
 
-/// Blobs served to links at once; past it, 503 and the peer tries later.
+/// Blobs read for links at once; past it, 503 and the peer tries later.
 const MAX_BLOBS_READING: usize = 4;
+
+/// Bytes of blobs held for links while they're sent, in all.
+const BLOB_SEND_BUDGET: usize = 128 << 20;
+
+/// One link's share of [`BLOB_SEND_BUDGET`]: room for the largest blob, so
+/// one peer pulling large files can't hold all of it.
+const BLOB_SEND_PER_LINK: usize = super::data::MAX_LINK_BLOB as usize;
+
+/// A blob is sent in chunks of this size.
+const BLOB_SEND_CHUNK: usize = 64 << 10;
+
+/// How long a peer may take to read one chunk before it is cut off: the
+/// same idle limit a fetching phone gives up after.
+#[cfg(not(test))]
+const BLOB_SEND_IDLE: std::time::Duration = crate::http::TRANSFER_IDLE;
+#[cfg(test)]
+pub(super) const BLOB_SEND_IDLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Blobs being read and sent to links: a few reads at once, then the bytes
+/// held while sending, in all and per link.
+pub struct BlobSends {
+    reading: Arc<tokio::sync::Semaphore>,
+    held: Arc<Mutex<BlobsHeld>>,
+}
+
+#[derive(Default)]
+struct BlobsHeld {
+    total: usize,
+    by_link: BTreeMap<String, usize>,
+}
+
+impl Default for BlobSends {
+    fn default() -> Self {
+        Self {
+            reading: Arc::new(tokio::sync::Semaphore::new(MAX_BLOBS_READING)),
+            held: Arc::default(),
+        }
+    }
+}
+
+impl BlobSends {
+    /// Holds `len` bytes for `link` while they're sent, or `None` if that
+    /// is past the budget in all or the link's share.
+    fn start(&self, link: &str, len: usize) -> Option<BlobSending> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let link_held = held.by_link.get(link).copied().unwrap_or(0);
+        if held.total + len > BLOB_SEND_BUDGET || link_held + len > BLOB_SEND_PER_LINK {
+            return None;
+        }
+        held.total += len;
+        held.by_link.insert(link.to_owned(), link_held + len);
+        Some(BlobSending {
+            held: self.held.clone(),
+            link: link.to_owned(),
+            len,
+        })
+    }
+}
+
+/// Bytes held for one blob being sent; given back on drop.
+struct BlobSending {
+    held: Arc<Mutex<BlobsHeld>>,
+    link: String,
+    len: usize,
+}
+
+impl Drop for BlobSending {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.total -= self.len;
+        if let Some(n) = held.by_link.get_mut(&self.link) {
+            *n -= self.len;
+            if *n == 0 {
+                held.by_link.remove(&self.link);
+            }
+        }
+    }
+}
 
 /// The most of a peer's link URLs a call tries. An offer is the peer's
 /// to write: a thousand blackholed URLs must not cost a thousand dials.
@@ -1041,6 +1156,22 @@ mod tests {
 
     const BASE: &str = "http://alice.fips:4873";
 
+    #[test]
+    fn blob_sends_are_held_to_a_budget_in_all_and_per_link() {
+        let sends = BlobSends::default();
+        let big = BLOB_SEND_PER_LINK;
+        let a = sends.start("a", big).unwrap();
+        assert!(sends.start("a", 1).is_none(), "a link's share is full");
+        let b = sends.start("b", BLOB_SEND_BUDGET - big).unwrap();
+        assert!(sends.start("c", 1).is_none(), "the budget is full");
+        drop(a);
+        let a = sends.start("a", 1).unwrap();
+        assert!(sends.start("c", big - 1).is_some());
+        drop((a, b));
+        assert_eq!(sends.held.lock().unwrap().total, 0);
+        assert!(sends.held.lock().unwrap().by_link.is_empty());
+    }
+
     fn service() -> LinkService {
         let d = std::env::temp_dir().join(format!("myco-linksvc-{}", super::super::id::token()));
         std::fs::create_dir_all(&d).unwrap();
@@ -1049,6 +1180,7 @@ mod tests {
             neighbors: Arc::default(),
             bases: vec![BASE.into()],
             nearby: Arc::default(),
+            blob_sends: Arc::default(),
         }
     }
 
