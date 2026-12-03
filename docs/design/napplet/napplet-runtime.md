@@ -1189,6 +1189,15 @@ later release reaches entries seeded before it, and a review answered since cann
 it. It widens only the reviewed list — nothing is granted until a served version declares
 it, and a domain in `denied` stays off.
 
+The seed fetches each default where any napplet is looked for (`napplet_sources`): the
+neighborhoods that get `napplet-updates`, then the internet unless offline-only. At first
+run no neighborhood is linked yet, so a default the internet could not deliver stays
+"Not on this phone". Every 30 s (`LIBRARY_RETRY_EVERY`, with the Library nsite retry),
+`retry_missing_defaults` fetches again each entry still marked preinstalled whose tile
+reads missing, one attempt at a time per napplet: a phone in reach that holds it, or the
+internet coming back, finishes it with no tap. A napplet the user installed themselves
+is not retried; its dimmed tile still reloads through the review sheet.
+
 Guards: the table is keyed on the author as well as the `d` tag, so someone else's
 napplet at `d=discover` gets nothing from it. Only the seed sets the mark, so a napplet
 the user installed themselves — including a default they removed and added again — is

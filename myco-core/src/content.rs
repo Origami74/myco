@@ -1766,6 +1766,26 @@ impl Content {
         *self.napplet_status.lock().unwrap() = fresh;
     }
 
+    /// The Library pointers of preinstalled napplets not on this phone: the
+    /// seed put them there, but their files never arrived.
+    pub fn missing_preinstalled_napplets(&self) -> Vec<String> {
+        // Never nest the mutexes: copy out of `library`, then read the status.
+        let preinstalled: Vec<(String, String)> = self
+            .library
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|i| i.kind == LibraryKind::Napplet && i.preinstalled)
+            .map(|i| (i.url_host.clone(), i.pointer.clone()))
+            .collect();
+        let status = self.napplet_status.lock().unwrap();
+        preinstalled
+            .into_iter()
+            .filter(|(host, _)| status.get(host).is_some_and(|s| s.state == "missing"))
+            .map(|(_, pointer)| pointer)
+            .collect()
+    }
+
     pub fn napplet_status_snapshot(&self) -> Vec<NappletStatusView> {
         let mut out: Vec<NappletStatusView> = self
             .napplet_status
