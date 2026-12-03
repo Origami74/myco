@@ -2726,6 +2726,39 @@ mod tests {
         assert!(n.scoped.has(id, &late), "joined again: kept again");
     }
 
+    /// Joined again through an invitation or a napplet: kept in again.
+    #[tokio::test]
+    async fn a_neighborhood_joined_again_keeps_again() {
+        let n = open();
+        let shared = super::super::link::Shared {
+            id: NeighborhoodId::random(),
+            name: "Shared".into(),
+        };
+        n.adopt(&shared);
+        // The shell's Leave, with the content purge it spawns awaited here.
+        n.forget(shared.id);
+        n.scoped.leave(shared.id).await;
+        n.adopt(&shared);
+
+        let request = || CreateRequest {
+            name: "Open club".into(),
+            auto_accept: true,
+        };
+        let club = n.create(&app(), request()).await.unwrap().id;
+        n.leave(&app(), &club).await.unwrap();
+        n.create(&app(), request()).await.unwrap();
+        let club = NeighborhoodId::from_name("Open club");
+
+        for id in [shared.id, club] {
+            let event = note("again");
+            n.scoped
+                .add(id, event.clone(), Provenance::pulled(), None)
+                .await
+                .unwrap();
+            assert!(n.scoped.has(id, &event));
+        }
+    }
+
     /// The shell's Leave arrives on the JNI thread, outside any runtime:
     /// the content still goes, on the runtime the host was given.
     #[test]
