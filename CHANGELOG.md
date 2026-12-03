@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New installs come with Doodle Duo, Minesweeper and the bitchat napplet
   preinstalled. The myco-bitchat nsite is no longer installed on first run;
   devices that already have it keep it.
+- A preinstalled app that could not be downloaded on first run is fetched
+  again on its own every 30 seconds while it is missing, from a phone in
+  reach first, then the internet. A phone set up with no internet gets its
+  apps from the phones around it, with no tap on the dimmed tile.
 
 ### Fixed
 

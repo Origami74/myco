@@ -676,12 +676,13 @@ impl AppRuntime {
                 });
             }
 
-            // Library sites not ready yet, retried on their own slower
-            // cadence: a neighbor coming into reach, or the internet coming
-            // back, finishes them.
+            // Library sites and preinstalled napplets not here yet, retried
+            // on their own slower cadence: a neighbor coming into reach, or
+            // the internet coming back, finishes them.
             {
                 let content = content.clone();
                 let node_live = node_live.clone();
+                let fetching = Arc::default();
                 rt.spawn(async move {
                     let mut tick = tokio::time::interval(LIBRARY_RETRY_EVERY);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -694,6 +695,7 @@ impl AppRuntime {
                             let content = content.clone();
                             tokio::spawn(async move { content.open_site(addr).await });
                         }
+                        retry_missing_defaults(&content, &fetching);
                     }
                 });
             }
@@ -3691,38 +3693,20 @@ fn seed_default_napplets(content: &Arc<Content>, rt: &Runtime, data_dir: &Path) 
         );
         content.mark_napplet_preinstalled(&npub, addr.d_tag.as_deref(), &expected);
 
+        // At first run no neighborhood is linked yet and the internet may be
+        // missing: one still not here is fetched again while it is missing
+        // ([`retry_missing_defaults`]), from phones in reach as well.
         let content = content.clone();
         let addr = addr.clone();
         rt.spawn(async move {
-            if content.is_offline_only() {
-                // The marker is still written; the tile reads "Not on this
-                // phone — hold to reload", and that reload goes through the
-                // review sheet.
-                tracing::info!(
+            match fetch_default_napplet(content, addr).await {
+                Ok(()) => tracing::info!(title, "default napplet fetched"),
+                Err(e) => tracing::info!(
                     title,
-                    "offline only; default napplet pinned but not fetched"
-                );
-            } else {
-                let relay = content.relay();
-                let blobs = content.blobs();
-                let source = addr.public_source(relay.clone());
-                match crate::napplet::ingest_into(
-                    relay.as_ref(),
-                    blobs.as_ref(),
-                    &*content,
-                    &addr,
-                    &source,
-                )
-                .await
-                {
-                    Ok(_) => tracing::info!(title, "default napplet fetched"),
-                    // No internet on first run is normal; the tile stays
-                    // dimmed until a reload.
-                    Err(e) => tracing::warn!(title, error = %e, "default napplet fetch failed"),
-                }
+                    error = %e,
+                    "default napplet not fetched yet; looked for again while missing"
+                ),
             }
-            // Whichever way it went, the tile state is right.
-            content.refresh_napplet_status().await;
         });
     }
     // Rewritten only when it changes: a new default seeded, or a legacy `1`
@@ -3736,6 +3720,68 @@ fn seed_default_napplets(content: &Arc<Content>, rt: &Runtime, data_dir: &Path) 
     let tmp = marker.with_extension("tmp");
     if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &marker)) {
         tracing::warn!(error = %e, "could not write default-napplet-seed marker");
+    }
+}
+
+/// Fetch preinstalled napplet `addr` onto this phone from where
+/// [`napplet_sources`] looks (the neighborhoods, then the internet unless
+/// offline-only), then bring the tiles up to date. The first-run seed and
+/// [`retry_missing_defaults`] both fetch through here.
+async fn fetch_default_napplet(
+    content: Arc<crate::content::Content>,
+    addr: crate::napplet::NappletAddr,
+) -> anyhow::Result<()> {
+    let sources = napplet_sources(
+        &addr,
+        content.extension_source(crate::neighbor::extensions::NAPPLET_UPDATES),
+        content.relay(),
+        content.is_offline_only(),
+    );
+    let (relay, blobs) = (content.relay(), content.blobs());
+    let mut fetched = Err(anyhow::anyhow!("no neighborhood or relay to ask"));
+    for source in &sources {
+        fetched = crate::napplet::ingest_into(
+            relay.as_ref(),
+            blobs.as_ref(),
+            &*content,
+            &addr,
+            source.as_ref(),
+        )
+        .await
+        .map(|_| ());
+        if fetched.is_ok() {
+            break;
+        }
+    }
+    // Whichever way it went, the tile state is right.
+    content.refresh_napplet_status().await;
+    fetched
+}
+
+/// Fetch again each preinstalled napplet that is still not on this phone,
+/// one attempt at a time per napplet (`fetching`). Run every
+/// [`LIBRARY_RETRY_EVERY`]: a phone in reach that holds it, or the internet
+/// coming back, finishes it with no tap on the dimmed tile.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn retry_missing_defaults(
+    content: &Arc<crate::content::Content>,
+    fetching: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+) {
+    for pointer in content.missing_preinstalled_napplets() {
+        let Ok(addr) = crate::napplet::NappletAddr::parse(&pointer) else {
+            continue;
+        };
+        if !fetching.lock().unwrap().insert(pointer.clone()) {
+            continue;
+        }
+        let (content, fetching) = (content.clone(), fetching.clone());
+        tokio::spawn(async move {
+            match fetch_default_napplet(content, addr).await {
+                Ok(()) => tracing::info!(pointer, "missing default napplet fetched"),
+                Err(e) => tracing::debug!(pointer, error = %e, "default napplet still missing"),
+            }
+            fetching.lock().unwrap().remove(&pointer);
+        });
     }
 }
 
@@ -5833,6 +5879,110 @@ mod tests {
         ) -> anyhow::Result<Option<Vec<u8>>> {
             Ok(None)
         }
+    }
+
+    /// A peer source holding one napplet, files and all: a phone in reach.
+    struct InReach(myco_napplet_runtime::testing::TestNapplet);
+
+    #[async_trait::async_trait]
+    impl nsite_deck::seams::PeerSource for InReach {
+        async fn fetch_manifest(
+            &self,
+            author: &nostr::PublicKey,
+            d_tag: Option<&str>,
+        ) -> anyhow::Result<Option<nostr::Event>> {
+            let m = &self.0.manifest;
+            Ok((m.pubkey == *author && m.tags.identifier() == d_tag).then(|| m.clone()))
+        }
+
+        async fn fetch_blob(
+            &self,
+            sha256_hex: &str,
+            _servers: &[String],
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .blobs
+                .iter()
+                .find(|(h, _)| h == sha256_hex)
+                .map(|(_, b)| b.clone()))
+        }
+    }
+
+    /// A preinstalled napplet the first run could not fetch is fetched from a
+    /// phone in reach once one has it, offline-only and with no tap; one the
+    /// user installed is left to them.
+    #[test]
+    fn a_missing_default_napplet_is_fetched_from_a_phone_in_reach() {
+        use myco_napplet_runtime::testing::NappletBuilder;
+        use nostr::nips::nip19::ToBech32;
+
+        let dir = temp_dir("default-from-reach");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = AppRuntime::new(dir.to_str().unwrap(), "0.0.1");
+        rt.dispatch(NativeAppAction::SetOfflineOnly { enabled: true });
+        let content = rt.content.clone().unwrap();
+        let handle = rt.rt.as_ref().unwrap().handle().clone();
+
+        let add = |napplet: &myco_napplet_runtime::testing::TestNapplet, d: &str| {
+            let npub = napplet.author.to_bech32().unwrap();
+            content.add_napplet_to_library(
+                &npub,
+                Some(d),
+                Some(d),
+                &myco_napplet_runtime::host::shell_host(&napplet.author.to_bytes(), Some(d)),
+                crate::napplet::effective_grants(&[]),
+                Vec::new(),
+                &format!("{npub}:{d}"),
+                0,
+            );
+            npub
+        };
+        let game = NappletBuilder::new().d_tag(Some("game")).build();
+        let (game_key, npub) = (game.author, add(&game, "game"));
+        content.mark_napplet_preinstalled(&npub, Some("game"), &[]);
+        let own = NappletBuilder::new().d_tag(Some("own")).build();
+        let (own_key, own_npub) = (own.author, add(&own, "own"));
+        handle.block_on(content.refresh_napplet_status());
+        // Next to the real defaults the first run seeded, missing here too.
+        let pointer = format!("{npub}:game");
+        let missing = content.missing_preinstalled_napplets();
+        assert!(missing.contains(&pointer), "{missing:?}");
+        assert!(!missing.contains(&format!("{own_npub}:own")), "{missing:?}");
+
+        let fetching = Arc::default();
+        // Nobody in reach yet: still missing, and asked again later.
+        handle.block_on(async { retry_missing_defaults(&content, &fetching) });
+        // A phone with it comes into reach.
+        content.set_extension_source(
+            crate::neighbor::extensions::NAPPLET_UPDATES,
+            Arc::new(InReach(game)),
+        );
+        let mut fetched = false;
+        for _ in 0..250 {
+            handle.block_on(async { retry_missing_defaults(&content, &fetching) });
+            if !content.missing_preinstalled_napplets().contains(&pointer) {
+                fetched = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            fetched,
+            "the default was never fetched from the phone in reach"
+        );
+        let state = |author: &nostr::PublicKey, d: &str| {
+            let host = myco_napplet_runtime::host::shell_host(&author.to_bytes(), Some(d));
+            content
+                .napplet_status_snapshot()
+                .into_iter()
+                .find(|s| s.host == host)
+                .map(|s| s.state)
+        };
+        assert_eq!(state(&game_key, "game").as_deref(), Some("ready"));
+        assert_eq!(state(&own_key, "own").as_deref(), Some("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The neighborhoods are asked first, then the public relays; offline-only
