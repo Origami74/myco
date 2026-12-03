@@ -298,23 +298,24 @@ impl Neighbors {
                     .cloned()
                     .unwrap_or_else(|| Record::new(id, &name, auto_accept));
             }
-            if s.get(id).is_none() {
-                self.scoped.rejoin(id);
-                s.neighborhoods.push(Record::new(id, &name, auto_accept));
-            }
-            s.get(id).cloned().expect("just ensured")
+            self.join(s, Record::new(id, &name, auto_accept))
         })
+    }
+
+    /// Carry `record` if it isn't already, keeping in it again if it was
+    /// left. Returns what is carried.
+    fn join(&self, s: &mut Store, record: Record) -> Record {
+        if s.get(record.id).is_none() {
+            self.scoped.rejoin(record.id);
+            s.neighborhoods.push(record.clone());
+        }
+        s.get(record.id).cloned().expect("just ensured")
     }
 
     /// Carry a neighborhood someone shared over a link: known from now on,
     /// under the name it was shared with. Granted to no napplet.
     pub fn adopt(&self, shared: &super::link::Shared) {
-        self.change(|s| {
-            if s.get(shared.id).is_none() {
-                s.neighborhoods
-                    .push(Record::new(shared.id, &shared.name, false));
-            }
-        });
+        self.change(|s| self.join(s, Record::new(shared.id, &shared.name, false)));
     }
 
     /// Set a neighborhood's reach. The Neighbors tab's.
@@ -360,15 +361,17 @@ impl Neighbors {
             s.neighborhoods.retain(|r| r.id != id);
             s.neighborhoods.len() != before
         });
-        // Its content goes too, off this thread.
+        // Nothing more is kept in it from now; its content goes too, off
+        // this thread.
         if known {
+            self.scoped.mark_left(id);
             let handle = tokio::runtime::Handle::try_current()
                 .ok()
                 .or_else(|| self.rt.get().cloned());
             match handle {
                 Some(handle) => {
                     let scoped = self.scoped.clone();
-                    handle.spawn(async move { scoped.leave(id).await });
+                    handle.spawn(async move { scoped.purge_left(id).await });
                 }
                 None => tracing::warn!("no runtime: a left neighborhood's content stays"),
             }
@@ -571,11 +574,7 @@ impl NeighborHost for Neighbors {
             } else {
                 NeighborhoodId::random()
             };
-            if s.get(id).is_none() {
-                s.neighborhoods
-                    .push(Record::new(id, &name, request.auto_accept));
-            }
-            s.get(id).expect("just ensured").clone()
+            self.join(s, Record::new(id, &name, request.auto_accept))
         });
         Ok(self.view(&key, &record))
     }

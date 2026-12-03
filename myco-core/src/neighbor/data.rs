@@ -1286,6 +1286,19 @@ impl Scoped {
     /// [`Scoped::forget`] for a neighborhood left: nothing is kept in it
     /// again until it is joined again.
     pub(super) async fn leave(&self, id: NeighborhoodId) {
+        self.mark_left(id);
+        self.purge_left(id).await;
+    }
+
+    /// Keep nothing more in `id`, from now: the first half of
+    /// [`Scoped::leave`], for a caller that purges later.
+    pub(super) fn mark_left(&self, id: NeighborhoodId) {
+        self.left.lock().unwrap().insert(id);
+    }
+
+    /// The second half of [`Scoped::leave`]: purge `id` if it is still left.
+    /// Joined again before this ran, it keeps what it holds.
+    pub(super) async fn purge_left(&self, id: NeighborhoodId) {
         self.purge(id, true).await;
     }
 
@@ -1296,11 +1309,12 @@ impl Scoped {
 
     async fn purge(&self, id: NeighborhoodId, leaving: bool) {
         // All under the write gate: a keep in flight either lands before
-        // and is purged, or after and finds the neighborhood left.
+        // and is purged, or after and finds the neighborhood left. A
+        // neighborhood left, then joined again before this ran, is not.
         let orphans = {
             let _all = self.gate.write().await;
-            if leaving {
-                self.left.lock().unwrap().insert(id);
+            if leaving && !self.left.lock().unwrap().contains(&id) {
+                return;
             }
             let orphans = {
                 let mut table = self.table.lock().unwrap();
@@ -2724,6 +2738,77 @@ mod tests {
             .await
             .unwrap();
         assert!(n.scoped.has(id, &late), "joined again: kept again");
+    }
+
+    /// Joined again through an invitation or a napplet: kept in again.
+    #[tokio::test]
+    async fn a_neighborhood_joined_again_keeps_again() {
+        let n = open();
+        let shared = super::super::link::Shared {
+            id: NeighborhoodId::random(),
+            name: "Shared".into(),
+        };
+        n.adopt(&shared);
+        // The shell's Leave, with the content purge it spawns awaited here.
+        n.forget(shared.id);
+        n.scoped.leave(shared.id).await;
+        n.adopt(&shared);
+
+        let request = || CreateRequest {
+            name: "Open club".into(),
+            auto_accept: true,
+        };
+        let club = n.create(&app(), request()).await.unwrap().id;
+        n.leave(&app(), &club).await.unwrap();
+        n.create(&app(), request()).await.unwrap();
+        let club = NeighborhoodId::from_name("Open club");
+
+        for id in [shared.id, club] {
+            let event = note("again");
+            n.scoped
+                .add(id, event.clone(), Provenance::pulled(), None)
+                .await
+                .unwrap();
+            assert!(n.scoped.has(id, &event));
+        }
+    }
+
+    /// Left and joined again before Leave's purge ran: the late purge
+    /// neither marks it left again nor deletes what it kept since.
+    #[tokio::test]
+    async fn a_neighborhood_joined_again_before_the_purge_keeps_again() {
+        let n = open();
+        let shared = super::super::link::Shared {
+            id: NeighborhoodId::random(),
+            name: "Shared".into(),
+        };
+        n.adopt(&shared);
+        n.forget(shared.id);
+        let while_left = note("while left");
+        assert!(
+            n.scoped
+                .add(shared.id, while_left.clone(), Provenance::pulled(), None)
+                .await
+                .is_ok_and(|added| added == Added::Already),
+            "left at once, before the purge runs"
+        );
+        n.adopt(&shared);
+        let kept = note("kept");
+        n.scoped
+            .add(shared.id, kept.clone(), Provenance::pulled(), None)
+            .await
+            .unwrap();
+        // The purge Leave spawned runs now, after the rejoin.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let after = note("after");
+        n.scoped
+            .add(shared.id, after.clone(), Provenance::pulled(), None)
+            .await
+            .unwrap();
+        assert!(n.scoped.has(shared.id, &kept), "what it kept since stays");
+        assert!(n.scoped.has(shared.id, &after), "kept in again");
     }
 
     /// The shell's Leave arrives on the JNI thread, outside any runtime:

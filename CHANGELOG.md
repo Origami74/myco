@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A neighborhood left and joined again through an invitation, a share or
+  an app keeps posts again; until a restart it quietly kept nothing. Joined
+  again right after leaving, it no longer loses what arrived in between.
 - **Posts pass through the phone in the middle again.** A post a linked
   phone pushed in was kept but not given to anyone following this phone,
   so with three phones in a chain, messages reached one end and not the
