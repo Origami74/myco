@@ -164,6 +164,34 @@ fn a_stop_cancels_a_queued_start() {
     assert!(!host.is_pending());
 }
 
+/// A second stop while the first one's drain is still running leaves the
+/// gate to the watchdog: a start stays queued, and nothing is retracted early.
+/// The gate is held by hand, as the real drain is over in microseconds.
+#[test]
+fn a_second_stop_during_a_drain_keeps_the_gate() {
+    let rt = runtime();
+    let log = Arc::new(Log::default());
+    let mut host = NodeHost::new(log.clone());
+    host.stopping.store(true, Ordering::Release);
+    host.stop();
+    assert!(host.is_stopping(), "the watchdog still owns the gate");
+    assert!(log.calls().is_empty(), "retracted under a draining node");
+    assert_eq!(host.start(rt.handle()), Ok(Started::Queued));
+}
+
+/// Once a start is let through, the queued one is spent, even if the app's
+/// node build then fails and it never calls `start`.
+#[test]
+fn a_start_let_through_clears_the_queue() {
+    let rt = runtime();
+    let mut host = NodeHost::new(Arc::new(Log::default()));
+    host.stopping.store(true, Ordering::Release);
+    assert_eq!(host.start(rt.handle()), Ok(Started::Queued));
+    host.stopping.store(false, Ordering::Release);
+    assert_eq!(host.ready(), Ok(()));
+    assert!(!host.is_pending());
+}
+
 /// A stop with nothing running still retracts what a start would publish.
 #[test]
 fn a_stop_with_nothing_running_still_retracts() {

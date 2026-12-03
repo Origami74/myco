@@ -231,6 +231,10 @@ impl NodeHost {
             self.pending = true;
             return Err(Started::Queued);
         }
+        // The start goes ahead now, so a queued one is spent even if the app's
+        // build of the node then fails: that failure is reported once, not
+        // retried on every poll.
+        self.pending = false;
         Ok(())
     }
 
@@ -323,6 +327,11 @@ impl NodeHost {
                     stopping.store(false, Ordering::Release);
                 });
             }
+            // A second stop during a drain: the first stop's watchdog owns the
+            // gate and the retraction. Clearing them here would let a start
+            // through beside the old node, whose late `stopped` would then
+            // retract the new node's responder and descriptors.
+            _ if self.stopping.load(Ordering::Acquire) => {}
             _ => {
                 stopped(&*self.hooks);
                 self.stopping.store(false, Ordering::Release);
