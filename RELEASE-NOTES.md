@@ -58,6 +58,10 @@ neighborhood. A v0.13 phone hears about this release from Zapstore.
 - **NAP-INTENT, current draft.** Apps can recommend the app they want to
   open and Myco offers to install it. `intent.launch(naddr)` opens or
   installs one specific app. Apps are named by publisher (`<npub>:<d>`).
+- **Three more apps out of the box.** New installs come with Doodle Duo,
+  Minesweeper and the bitchat napplet, which replaces the myco-bitchat
+  nsite. A phone set up with no internet gets its preinstalled apps from
+  the phones around it.
 - **Simpler screens.** Round Scan and Invite/Share buttons on Neighbors and
   Apps; one Scan sheet takes app shares and invitations alike. Setup no
   longer asks for a name.
@@ -136,3 +140,19 @@ neighborhood. A v0.13 phone hears about this release from Zapstore.
   [#71](https://github.com/Origami74/myco/issues/71).
 - **No "recently updated" mark on the Apps screen yet:**
   [#69](https://github.com/Origami74/myco/issues/69).
+
+## Thanks
+
+Thanks to **Sarthak** ([@0xEgao](https://github.com/0xEgao)) for five fixes
+in this release:
+
+- Closing a subscription to several neighborhoods lets go of all of them
+  ([#188](https://github.com/Origami74/myco/pull/188)).
+- A napplet can't grow memory with ContextVM request ids
+  ([#187](https://github.com/Origami74/myco/pull/187)).
+- Sending files to several neighbors at once can't run the phone out of
+  memory ([#193](https://github.com/Origami74/myco/pull/193)).
+- A neighborhood left and joined again keeps posts again
+  ([#196](https://github.com/Origami74/myco/pull/196)).
+- A post that arrives over two links at once is kept and counted once
+  ([#197](https://github.com/Origami74/myco/pull/197)).
