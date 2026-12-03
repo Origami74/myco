@@ -166,6 +166,7 @@ picks up the latest ticks from the phones near it, even after joining late.
 | Joining a neighborhood, while both phones have Myco open | Installing Myco itself |
 | Handing an app to someone in your neighborhood | Adding an app nobody here has yet |
 | Opening any app already on your phone | Public Nostr content, like profiles and the AppStore feed |
+| Getting the built-in apps on a phone set up with no internet, from a neighbor who has them | |
 | Apps built to talk over nearby phones, while those phones are in reach | Anything an app loads from the web |
 
 ### Know before you rely on it
