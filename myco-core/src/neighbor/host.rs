@@ -361,15 +361,17 @@ impl Neighbors {
             s.neighborhoods.retain(|r| r.id != id);
             s.neighborhoods.len() != before
         });
-        // Its content goes too, off this thread.
+        // Nothing more is kept in it from now; its content goes too, off
+        // this thread.
         if known {
+            self.scoped.mark_left(id);
             let handle = tokio::runtime::Handle::try_current()
                 .ok()
                 .or_else(|| self.rt.get().cloned());
             match handle {
                 Some(handle) => {
                     let scoped = self.scoped.clone();
-                    handle.spawn(async move { scoped.leave(id).await });
+                    handle.spawn(async move { scoped.purge_left(id).await });
                 }
                 None => tracing::warn!("no runtime: a left neighborhood's content stays"),
             }
