@@ -1176,8 +1176,12 @@ and marks the entry `preinstalled`:
 | AppStore | `d=discover` | `outbox`, `theme` | `outbox`, `theme` |
 | Chronofeed | `d=chronofeed` | as expected | `identity`, `outbox`, `relay`, `resource`, `theme` |
 | Simple Profile, Noris, Composer | `d=simpleprofile`, `d=noris`, `d=composer` | as expected | `identity`, `inc`, `outbox`, `relay`, `resource`, `theme` |
+| Doodle Duo | `d=doodleduo` | as expected | `identity`, `intent`, `neighbor`, `outbox`, `relay`, `theme`, `upload`, `webrtc` |
+| Minesweeper | `d=minesweeper` (another author) | as expected | `common`, `config`, `identity`, `outbox` |
+| bitchat | `d=bitchat` | as expected | `identity`, `neighbor`, `outbox`, `relay`, `storage`, `theme` |
 
-The last four are seeded on new installs only. The first open, and any update from the same author that declares no
+All but DingDong and AppStore are seeded on new installs only. bitchat replaces the
+myco-bitchat nsite, which is no longer seeded. The first open, and any update from the same author that declares no
 more than the expected set, is granted what it declares with no sheet; anything beyond it
 goes through the sheet above. The expected set is also read at every open and review
 (`library_grants`), for any entry still marked preinstalled: an expected set widened in a

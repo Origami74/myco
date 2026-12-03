@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a call between two people linked through a third never started. Signals
   now travel the neighborhood like posts, as far as its **Posts reach**
   allows, and are still never kept.
+- New installs come with Doodle Duo, Minesweeper and the bitchat napplet
+  preinstalled. The myco-bitchat nsite is no longer installed on first run;
+  devices that already have it keep it.
 
 ### Fixed
 
