@@ -32,7 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use async_trait::async_trait;
 use myco_napplet_runtime::nap::neighbor::{Feed, NeighborData, NeighborError, Offer};
@@ -1067,9 +1067,11 @@ impl Scoped {
             return Ok(Added::Already);
         }
         let key = event.id.to_hex();
-        let before = self.table.lock().unwrap().get(&key, n);
-        if let Some(before) = before {
-            return Ok(self.again(n, &key, before, event, provenance, from));
+        {
+            let table = self.table.lock().unwrap();
+            if let Some(before) = table.get(&key, n) {
+                return Ok(self.again(table, n, before, event, provenance, from));
+            }
         }
         let store = self.stores.store(n)?;
         let before_slot = Self::slot_ids(&store, &event).await;
@@ -1089,8 +1091,7 @@ impl Scoped {
             let mut table = self.table.lock().unwrap();
             // Another link's copy may have been kept while this one was stored.
             if let Some(before) = table.get(&key, n) {
-                drop(table);
-                return Ok(self.again(n, &key, before, event, provenance, from));
+                return Ok(self.again(table, n, before, event, provenance, from));
             }
             table.insert(&key, n, provenance, 0);
             let before = table.usage.get(&n).map_or(0, |u| u.events);
@@ -1142,12 +1143,12 @@ impl Scoped {
         Ok(Added::New)
     }
 
-    /// `event` is already kept in `n`: upgraded if `provenance` takes it
-    /// further than before.
+    /// `event` is already kept in `n`, as `before` under the `table` lock
+    /// still held: upgraded if `provenance` takes it further than before.
     fn again(
         &self,
+        mut table: MutexGuard<'_, Table>,
         n: NeighborhoodId,
-        key: &str,
         before: Held,
         event: Event,
         provenance: Provenance,
@@ -1157,7 +1158,8 @@ impl Scoped {
         if merged == before.provenance() {
             return Added::Already;
         }
-        self.table.lock().unwrap().upgrade(key, n, merged);
+        table.upgrade(&event.id.to_hex(), n, merged);
+        drop(table);
         self.changed();
         self.announce(Kept {
             n,
