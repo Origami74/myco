@@ -1554,6 +1554,8 @@ name = "fips-host"
 version = "0.0.1"
 dependencies = [
  "fips-mesh",
+ "serde_json",
+ "simple-dns",
  "smoltcp",
  "tokio",
  "tracing",

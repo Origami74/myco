@@ -30,7 +30,7 @@ start".
 | `cache/blobs/` | the shell blob cache: content-addressed blobs (`blobs/`) and its index snapshot (`index.bin`) | `myco-cache` |
 | `blossom/` | content-addressed blobs, named by sha256 | `myco-blossom` |
 | `ble-attempts.jsonl` | the BLE connect-attempt log the Dev tab shows | `attempt_store.rs` |
-| `fips-control.sock` | the node's control socket (runtime, not state) | `control_client.rs` |
+| `fips-control.sock` | the node's control socket (runtime, not state) | `fips-host/src/control.rs` |
 | `profileInstalled` | one-shot marker | `user_key.rs` |
 | `seeded-defaults` | left by builds that seeded the myco-bitchat nsite; no longer read | — |
 | `seeded-napplets` | the default napplets already pinned on this install, one `<npub>:<d>` key per line, so a default added later still arrives and one the user removed stays gone. A legacy `1` means DingDong | `runtime.rs` |

@@ -129,15 +129,12 @@ async fn serve(proxy: String, rx: UnboundedReceiver<Vec<u8>>) {
 /// key: the system resolver fails the name from inside this process (seen on
 /// device), and the address needs no lookup anyway. Also warms the route, which a
 /// non-neighbour exit needs before its address is routable (see
-/// [`crate::dns_intercept::warm_route`]). `None` for any other host.
+/// [`fips_host::names::warm`]). `None` for any other host.
 fn mesh_addr(proxy: &str) -> Option<String> {
     let (host, port) = proxy.rsplit_once(':')?;
     let npub = host.strip_suffix(".fips")?;
-    let ip = fips::fips_core::identity::PeerIdentity::from_npub(npub)
-        .ok()?
-        .address()
-        .to_ipv6();
-    crate::dns_intercept::warm_route(npub);
+    let ip = fips_host::names::mesh_addr(npub)?;
+    fips_host::names::warm(npub);
     Some(format!("[{ip}]:{port}"))
 }
 

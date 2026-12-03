@@ -22,6 +22,8 @@
 //!   [`NodeHost::poll_pending`] replays it once the old node is down.
 //! - **A task that ended on its own** (start failed, packet channel closed)
 //!   counts as stopped, so the next start rebuilds rather than sticking.
+//! - **The `.fips` responder.** Published for [`crate::names`] once the node
+//!   has started, retracted once it is down.
 //!
 //! The host's methods take `&mut self` and never await, so an app can call
 //! them from a UI or FFI thread under its own lock.
@@ -45,7 +47,8 @@ pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// - **The `.fips` DNS responder on, port 0.** Answering `<npub>.fips` is
 ///   what puts a peer's key in the node's identity cache, and a dial to the
 ///   address alone has no key. Port 0 lets the kernel pick; read the address
-///   back with `Node::dns_local_addr` once started.
+///   back with `Node::dns_local_addr` once started; [`NodeHost`] publishes
+///   it for [`crate::names`].
 /// - **The control socket on, at `control_socket`.** It carries peer state
 ///   and platform-discovered peers. The default paths (`/run/fips`,
 ///   `$XDG_RUNTIME_DIR`, `/tmp`) are not writable by a sandboxed app, so the
@@ -249,9 +252,10 @@ impl NodeHost {
                 // A partial start can leave children up: tear down what exists.
                 hooks.draining();
                 node.finish_shutdown().await;
-                hooks.stopped();
+                stopped(&*hooks);
                 return;
             }
+            publish_responder(&node);
             hooks.started(&node);
             if let Err(e) = node
                 .run_rx_loop_with_shutdown(async {
@@ -264,7 +268,7 @@ impl NodeHost {
             // What actually stops the transports' own tasks.
             hooks.draining();
             node.finish_shutdown().await;
-            hooks.stopped();
+            stopped(&*hooks);
             tracing::info!("fips node stopped and its transports torn down");
         });
         self.handle = Some(rt.clone());
@@ -312,7 +316,7 @@ impl NodeHost {
                         let _ = task.await;
                         // The task never reached its own.
                         hooks.draining();
-                        hooks.stopped();
+                        stopped(&*hooks);
                     }
                     // Opens the gate in `ready`, after the hooks above, so a
                     // queued start only ever publishes over a clean slate.
@@ -320,13 +324,33 @@ impl NodeHost {
                 });
             }
             _ => {
-                self.hooks.stopped();
+                stopped(&*self.hooks);
                 self.stopping.store(false, Ordering::Release);
             }
         }
         self.live.store(false, Ordering::Relaxed);
         self.running = false;
     }
+}
+
+/// Publish where the node's `.fips` responder bound, for
+/// [`crate::names::resolve`]. `None` means it never came up (its bind only
+/// warns), and `.fips` names then go unregistered rather than resolve to an
+/// address the node has no key for.
+fn publish_responder(node: &fips::Node) {
+    let addr = node.dns_local_addr();
+    match addr {
+        Some(addr) => tracing::info!(%addr, "fips DNS responder listening"),
+        None => tracing::warn!("fips DNS responder is not running; .fips will not resolve"),
+    }
+    crate::names::set_responder(addr);
+}
+
+/// The node is down: retract its responder, which kept answering for the
+/// whole drain, then tell the app.
+fn stopped(hooks: &dyn Hooks) {
+    crate::names::set_responder(None);
+    hooks.stopped();
 }
 
 #[cfg(test)]

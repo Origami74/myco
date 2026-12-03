@@ -61,7 +61,7 @@ use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr::{Event, PublicKey, TagKind};
 use serde::{Deserialize, Serialize};
 
-use crate::control_client::PeerView;
+use fips_host::control::PeerView;
 
 /// The fips UDP transport instance public nodes are dialled over.
 ///
@@ -930,7 +930,7 @@ impl PublicNodes {
     /// a tick and carry it out.
     pub async fn run(
         self: std::sync::Arc<Self>,
-        control: crate::control_client::ControlClient,
+        control: fips_host::control::ControlClient,
         content: std::sync::Arc<crate::content::Content>,
         peer_cache: std::sync::Arc<Mutex<Vec<PeerView>>>,
         node_live: std::sync::Arc<std::sync::atomic::AtomicBool>,

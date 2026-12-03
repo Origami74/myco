@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::control_client::ControlClient;
+use fips_host::control::ControlClient;
 
 /// Queued pushes held before the drainer gets to them.
 ///

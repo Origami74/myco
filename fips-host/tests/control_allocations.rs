@@ -1,14 +1,9 @@
 //! Exercise the actual control client without requiring a running FIPS node.
-// Including the module also lets a lightweight standalone harness run these tests.
-#[path = "../src/control_client.rs"]
-// Most commands are unused by this integration target, but used by the app.
-#[allow(dead_code)]
-mod control_client;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use control_client::ControlClient;
+use fips_host::control::ControlClient;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -141,7 +136,7 @@ async fn peer_poll_allocates_large_diagnostic_strings_only_during_json_parse() {
             assert_eq!(peer.npub, format!("npub1peer{i}"));
             assert!(peer.connected);
             assert_eq!(peer.srtt_ms, Some(42.5));
-            assert_eq!(peer.paths[0].lane, "aware");
+            assert_eq!(peer.paths[0].instance, "aware2");
             assert!(peer.paths[0].active);
         }
         std::fs::remove_file(&path).unwrap();

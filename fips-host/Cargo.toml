@@ -8,12 +8,15 @@ description = "Host a FIPS node inside an app: its lifecycle, and a userspace TC
 
 [features]
 default = ["node"]
-# The node's lifecycle (`node`). Off, the crate is the netstack alone, with no
-# dependency on fips itself.
-node = ["dep:fips"]
+# The node's lifecycle (`node`), `.fips` names (`names`) and `connect`. Off,
+# the crate is the netstack and control client alone, with no dependency on
+# fips itself.
+node = ["dep:fips", "dep:simple-dns"]
 
 [dependencies]
 fips = { workspace = true, optional = true }
+serde_json = { workspace = true }
+simple-dns = { version = "0.11.2", optional = true }
 smoltcp = { workspace = true, features = [
     "std",
     "medium-ip",

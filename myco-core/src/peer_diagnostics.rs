@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use crate::control_client::PeerView;
+use fips_host::control::PeerView;
 
 use crate::ble_diag::{BlePeerAttempts, MAX_ATTEMPTS_PER_PEER};
 
@@ -138,7 +138,7 @@ pub fn merge_peers(
                 p.paths
                     .iter()
                     .map(|path| PeerPathView {
-                        lane: path.lane.clone(),
+                        lane: crate::runtime::path_lane(path).to_string(),
                         state: path.state.clone(),
                         active: path.active,
                         role: path.role.clone(),
@@ -778,9 +778,15 @@ mod tests {
         assert_eq!(ordered, vec!["ble", "aware", "usb", "udp", "tcp"]);
     }
 
-    fn path(lane: &str, state: &str, active: bool) -> crate::control_client::PeerPath {
-        crate::control_client::PeerPath {
-            lane: lane.to_string(),
+    fn path(lane: &str, state: &str, active: bool) -> fips_host::control::PeerPath {
+        let (transport_type, instance) = match lane {
+            "aware" => ("udp", "aware0"),
+            "udp" => ("udp", "lan"),
+            other => (other, other),
+        };
+        fips_host::control::PeerPath {
+            transport_type: transport_type.to_string(),
+            instance: instance.to_string(),
             state: state.to_string(),
             active,
             ..Default::default()

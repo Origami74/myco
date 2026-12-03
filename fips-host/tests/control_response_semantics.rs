@@ -1,10 +1,6 @@
 //! Socket-level envelope compatibility tests for the control client.
-#[path = "../src/control_client.rs"]
-// The app uses the remaining commands; this target focuses on request envelopes.
-#[allow(dead_code)]
-mod control_client;
 
-use control_client::ControlClient;
+use fips_host::control::ControlClient;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

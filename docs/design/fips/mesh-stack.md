@@ -157,7 +157,17 @@ forever or take everyone's. The defaults (`fips_host::netstack::Config`):
 `fips-host` is the start of a library for hosting FIPS in any app. It already
 runs the node's lifecycle (`fips_host::node`): the config every embedder
 needs, start, a stop that drains without blocking, and never two nodes at
-once. Myco plugs its platform bridges in through `Hooks`. Still to come:
+once. Myco plugs its platform bridges in through `Hooks`. It also holds:
+
+- `fips_host::names`: `<npub>.fips` resolved the way a dial needs. The
+  node's responder is asked first, which teaches the node the peer's key, so
+  the first packet finds a route. `NodeHost` publishes the responder.
+- `fips_host::connect(stack, npub, port)`: a TCP connection to a peer, built
+  on `names`.
+- `fips_host::control`: the control-socket client (peer state, and peers the
+  platform found).
+
+Still to come:
 
 - the transports;
 - finding a FIPS node another app already runs, and using it;

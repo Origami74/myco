@@ -8,11 +8,11 @@ use tokio::runtime::Runtime;
 
 use crate::action::NativeAppAction;
 use crate::content::{CacheView, Content};
-use crate::control_client::PeerView;
 use crate::identity_store;
 use crate::state::{
     AppState, BleAdvert, BlePeer, BleStatus, IdentityView, NodeStatus, WifiAwareStatus,
 };
+use fips_host::control::PeerView;
 
 /// The node runs **several** UDP transport instances, not one, and everything
 /// below names them: one for the LAN/AP lane, and a fixed pool for Wi-Fi Aware.
@@ -110,6 +110,20 @@ pub(crate) fn udp_instance_for_lane(lane: &str) -> &'static str {
         .find(|instance| **instance == lane)
         .copied()
         .unwrap_or(LAN_UDP_INSTANCE)
+}
+
+/// Myco's lane for one of a peer's paths: `ble`, `aware`, `udp` (the LAN/AP
+/// lane), `usb` or `tcp`. The transport type answers for every transport but
+/// UDP, where Wi-Fi Aware and the LAN/AP lane share the type and only the
+/// instance name tells them apart: the node binds the Aware pool as
+/// [`AWARE_UDP_INSTANCES`] and the LAN lane as [`LAN_UDP_INSTANCE`]. This is
+/// the instance the path really runs over, not a guess from the address.
+pub(crate) fn path_lane(path: &fips_host::control::PeerPath) -> &str {
+    if path.transport_type == "udp" && path.instance.starts_with("aware") {
+        "aware"
+    } else {
+        &path.transport_type
+    }
 }
 
 /// The lane *family* a slot-qualified label belongs to: `"aware2"` → `"aware"`,
@@ -579,9 +593,8 @@ impl AppRuntime {
             }
             // The node's control socket: peer state, and platform-discovered
             // peers pushed in.
-            let control = crate::control_client::ControlClient::new(
-                crate::control_client::socket_path(data_dir),
-            );
+            let control =
+                fips_host::control::ControlClient::new(fips_host::control::socket_path(data_dir));
 
             // Platform-discovered peers (Wi-Fi Aware, the AP lane) reach the
             // node over the same socket. The Kotlin radios push into a bounded
@@ -738,7 +751,7 @@ impl AppRuntime {
         // and every platform-discovered peer push.
         fips_host::node::prepare(
             &mut config,
-            Path::new(&crate::control_client::socket_path(data_dir)),
+            Path::new(&fips_host::control::socket_path(data_dir)),
         );
         // On Android, configure a BLE transport instance so node.start() brings up
         // the AndroidIo backend (the Kotlin radio drives it via the injected
@@ -4726,6 +4739,21 @@ mod tests {
     /// The Dev tab reports which *radio* saw a peer, which is one fact however
     /// many sockets the lane owns — so the slot digits come off before the lane
     /// is recorded.
+    /// Only the UDP instance name separates Aware from the LAN lane.
+    #[test]
+    fn a_path_lane_comes_from_its_udp_instance() {
+        let path = |transport_type: &str, instance: &str| fips_host::control::PeerPath {
+            transport_type: transport_type.into(),
+            instance: instance.into(),
+            ..Default::default()
+        };
+        assert_eq!(path_lane(&path("ble", "ble")), "ble");
+        assert_eq!(path_lane(&path("udp", "aware2")), "aware");
+        assert_eq!(path_lane(&path("udp", "lan")), "udp");
+        assert_eq!(path_lane(&path("tcp", "")), "tcp");
+        assert_eq!(path_lane(&path("", "")), "");
+    }
+
     #[test]
     fn lane_family_strips_the_slot() {
         assert_eq!(lane_family("aware0"), "aware");
@@ -4959,7 +4987,7 @@ mod tests {
         );
         assert_eq!(
             config.node.control.socket_path,
-            crate::control_client::socket_path(dir.to_str().unwrap()),
+            fips_host::control::socket_path(dir.to_str().unwrap()),
             "the default path resolves to /run, $XDG_RUNTIME_DIR or /tmp — none \
              writable by an Android app UID"
         );

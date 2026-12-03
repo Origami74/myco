@@ -205,7 +205,7 @@ A `VpnService` TUN routing `fd00::/8` runs only when the user lets other apps on
 the mesh ("Allow other apps to use mesh") or sets an exit proxy. Packets the
 stack doesn't claim go to it. `.fips` DNS is answered by the node's own
 resolver. Rust reads peer state through the node's control socket
-(`control_client.rs`). Design: [../fips/](../fips/).
+(`fips_host::control`). Design: [../fips/](../fips/).
 
 ---
 

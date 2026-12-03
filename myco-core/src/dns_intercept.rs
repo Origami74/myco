@@ -9,15 +9,11 @@
 //! later, aliases) to a mesh `fd00::` address — without a real DNS server socket.
 //!
 //! Resolution itself is **not** done here. The node runs its own `.fips`
-//! responder and publishes the address it bound to ([`set_responder_addr`]);
-//! this module lifts the DNS payload out of the packet, sends it there over an
-//! ordinary UDP socket, and splices the answer back into a reply packet. That
-//! is the whole point of the indirection: answering a `<npub>.fips` query is
-//! what puts the peer's public key into the node's identity cache, and a mesh
-//! address is a truncated hash — the key cannot be recovered from it. With no
-//! cache entry the first packet to a freshly-resolved name is rejected with
-//! ICMPv6 "No route", a failure direct neighbours mask entirely because their
-//! identity arrives with the Noise handshake.
+//! responder ([`fips_host::names`]); this module lifts the DNS payload out of
+//! the packet, sends it there, and splices the answer back into a reply
+//! packet. Answering a `<npub>.fips` query is what puts the peer's public key
+//! into the node's identity cache, so the first packet to the name finds a
+//! route.
 //!
 //! Because the sentinel is the *only* resolver the tunnel advertises, this
 //! module owns every name the device looks up, not just mesh ones: non-`.fips`
@@ -26,148 +22,25 @@
 //! not work — the OS may send a `.fips` query to any server in the list, and a
 //! real one denies it authoritatively, so mesh names would resolve or not
 //! depending on which server happened to be picked.
+//!
+//! Myco's own dials resolve `.fips` in process, through
+//! [`fips_host::names::resolve`] or [`mesh_literal_url`], never through the
+//! system resolver.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use fips::ipv6tun::tcp_mss::recalculate_l4_checksum;
+pub use fips_host::names::NotReady;
+use fips_host::names::Registration;
 
-/// Where the node's built-in `.fips` responder is listening, or `None` when it
-/// is not running.
-///
-/// Published by `runtime::start_node` from `Node::dns_local_addr()` once
-/// `start()` has returned — a one-shot read, because `run_rx_loop` then borrows
-/// the node for the rest of its life. The responder is either up for that whole
-/// life or it never came up.
-///
-/// This replaces the app-owned DNS identity channel, and inverts the data path
-/// while it is at it. Myco used to answer `.fips` itself and push each resolved
-/// identity *into* the node; the node's own responder start-up then overwrote
-/// the receiver on that channel, so every push was silently dropped and route
-/// warming quietly stopped. Now the responder answers and registers the
-/// identity as its own side effect, and there is no channel left to clobber.
-static RESPONDER: OnceLock<Mutex<Option<SocketAddr>>> = OnceLock::new();
-
-fn responder() -> &'static Mutex<Option<SocketAddr>> {
-    RESPONDER.get_or_init(|| Mutex::new(None))
-}
-
-/// Publish (or retract) the responder's address. Replaces any prior value: the
-/// node is rebuilt on a transport off→on cycle and binds a fresh socket.
-///
-/// Clears the warmed-npub set, because a fresh node has a fresh, empty identity
-/// cache and everything has to be warmed again.
-pub fn set_responder_addr(addr: Option<SocketAddr>) {
-    *responder().lock().unwrap() = addr;
-    warmed().lock().unwrap().clear();
-}
-
-fn responder_addr() -> Option<SocketAddr> {
-    *responder().lock().unwrap()
-}
-
-/// How long to wait for the responder. It is in-process on loopback, so this is
-/// a liveness bound, not a latency budget.
-const RESPONDER_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// npubs already resolved through the responder since the current node started.
-///
-/// [`warm_route`] is a UDP round trip, possibly on a battery-sensitive
-/// background path, so it happens once per npub per node.
-static WARMED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn warmed() -> &'static Mutex<HashSet<String>> {
-    WARMED.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Transaction ids for synthesised queries, so a reply can be matched to the
-/// query that asked for it.
-static QUERY_ID: AtomicU16 = AtomicU16::new(1);
-
-/// The mesh address behind a `<npub>.fips` host name. The address is a
-/// function of the key, so no resolver is needed to find it; `None` for any
-/// other host.
-fn fips_name_ip(host: &str) -> Option<(String, std::net::Ipv6Addr)> {
-    let npub = host.trim_end_matches('.').strip_suffix(".fips")?;
-    let ip = fips::fips_core::identity::PeerIdentity::from_npub(npub)
-        .ok()?
-        .address()
-        .to_ipv6();
-    Some((npub.to_string(), ip))
-}
-
-/// Whether a `<npub>.fips` name was registered with the node before a dial.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Registration {
-    /// The responder answered, so the node now knows the identity.
-    Registered,
-    /// The responder was asked but did not answer within [`RESPONDER_TIMEOUT`].
-    /// The node is up; the dial goes ahead and succeeds or fails on its own.
-    NoAnswer,
-    /// There is no responder to ask: no node yet (the mesh TUN is still coming
-    /// up), or one whose responder never bound. A dial now is a startup race,
-    /// not a verdict on the peer.
-    NoResponder,
-}
-
-/// Resolve a `<npub>.fips` host for a dial, the way a lookup through the mesh
-/// resolver would: the node's responder is asked first, which registers the
-/// npub's identity with the node, and only then is the address handed back —
-/// so the first packet of the dial finds a route. Every call asks, so a peer
-/// the node has since forgotten is taught again, as each DNS lookup used to.
-/// `None` for any host that is not a `<npub>.fips` name.
-///
-/// Never through the system resolver: some firmware adds its own DNS servers
-/// to every network, the VPN's included, and Android then sends queries to
-/// those (over DoH, when Private DNS is on), so a `.fips` name never reaches
-/// the mesh resolver and answers NXDOMAIN.
-///
-/// The computed address is returned whatever the [`Registration`]; the caller
-/// decides what an unregistered dial means. Asking costs one loopback round
-/// trip on a blocking thread, so a wedged responder holds each call for up to
-/// [`RESPONDER_TIMEOUT`] (2 s) before it gives up with
-/// [`Registration::NoAnswer`].
-pub async fn resolve_mesh_name(host: &str) -> Option<(std::net::Ipv6Addr, Registration)> {
-    resolve_mesh_name_via(host, responder_addr()).await
-}
-
-/// [`resolve_mesh_name`] against an explicit responder, so tests need not
-/// share the process-wide one with a running node.
-pub(crate) async fn resolve_mesh_name_via(
-    host: &str,
-    responder: Option<SocketAddr>,
-) -> Option<(std::net::Ipv6Addr, Registration)> {
-    let (npub, ip) = fips_name_ip(host)?;
-    let Some(addr) = responder else {
-        return Some((ip, Registration::NoResponder));
-    };
-    let registered = tokio::task::spawn_blocking(move || register_route(&npub, addr))
-        .await
-        .unwrap_or(false);
-    if !registered {
-        tracing::debug!(
-            host,
-            "mesh name not registered with the node before the dial"
-        );
-        return Some((ip, Registration::NoAnswer));
-    }
-    Some((ip, Registration::Registered))
-}
-
-/// A `<npub>.fips` dial asked for before the node has a responder (see
-/// [`Registration::NoResponder`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotReady;
-
-/// `url` with a `<npub>.fips` host replaced by its mesh address, resolved as
-/// in [`resolve_mesh_name`]; unchanged when the host is anything else.
-/// [`NotReady`] when the host is a mesh name but the node has no responder to
-/// register it with yet.
+/// `url` with a `<npub>.fips` host replaced by its mesh address, registered
+/// with the node first ([`fips_host::names::resolve`]); unchanged when the
+/// host is anything else. [`NotReady`] when the host is a mesh name but the
+/// node has no responder to register it with yet.
 pub async fn mesh_literal_url(url: &str) -> Result<String, NotReady> {
-    mesh_literal_url_via(url, responder_addr()).await
+    mesh_literal_url_via(url, fips_host::names::responder()).await
 }
 
 /// [`mesh_literal_url`] against an explicit responder.
@@ -181,7 +54,7 @@ pub(crate) async fn mesh_literal_url_via(
     let Some(host) = parsed.host_str().map(str::to_string) else {
         return Ok(url.to_string());
     };
-    let Some((ip, registration)) = resolve_mesh_name_via(&host, responder).await else {
+    let Some((ip, registration)) = fips_host::names::resolve_via(&host, responder).await else {
         return Ok(url.to_string());
     };
     if registration == Registration::NoResponder {
@@ -191,96 +64,6 @@ pub(crate) async fn mesh_literal_url_via(
         return Ok(url.to_string());
     }
     Ok(parsed.to_string())
-}
-
-/// Ask the node's responder for `<npub>.fips` and wait for the answer, which
-/// registers the identity as its side effect. Blocking (one loopback round
-/// trip, bounded by [`RESPONDER_TIMEOUT`]); false without an answer.
-fn register_route(npub: &str, addr: SocketAddr) -> bool {
-    let Some(query) = build_aaaa_query(&format!("{npub}.fips")) else {
-        return false;
-    };
-    let answered = resolve_via_responder(addr, &query).is_some();
-    if answered {
-        warmed().lock().unwrap().insert(npub.to_string());
-    }
-    answered
-}
-
-/// Teach the node an npub's address→pubkey mapping ahead of any dial, so the
-/// first packet to that mesh address can open a session.
-///
-/// A FIPS address is a truncated double hash of the public key, so the node
-/// cannot recover the key from the address; with no cache entry the send is
-/// dropped and the address looks unroutable. A *direct* neighbour hides this,
-/// since its identity came from the Noise handshake.
-///
-/// A link's dials register their peer themselves, right before they connect
-/// ([`mesh_literal_url`]). This is the cheap once-per-node head start for a
-/// peer reached some other way (the SOCKS exit), so a route is already known
-/// when it is reached for. Fire-and-forget on its own thread: the caller is a
-/// tokio task and this must not be what stalls it.
-pub fn warm_route(npub: &str) {
-    if fips::fips_core::identity::PeerIdentity::from_npub(npub).is_err() {
-        return;
-    }
-    let Some(addr) = responder_addr() else {
-        return; // no node, nothing to warm; retried on the next tick
-    };
-    if !warmed().lock().unwrap().insert(npub.to_string()) {
-        return;
-    }
-    let Some(query) = build_aaaa_query(&format!("{npub}.fips")) else {
-        return;
-    };
-    std::thread::spawn(move || {
-        // The answer is discarded — registering the identity is the side
-        // effect this exists for.
-        let _ = resolve_via_responder(addr, &query);
-    });
-}
-
-/// A minimal AAAA query for `name`, as the responder expects it: payload only,
-/// no IP or UDP header.
-fn build_aaaa_query(name: &str) -> Option<Vec<u8>> {
-    use simple_dns::{Name, Packet, Question, CLASS, QCLASS, QTYPE, TYPE};
-    let mut packet = Packet::new_query(QUERY_ID.fetch_add(1, Ordering::Relaxed));
-    packet.questions.push(Question::new(
-        Name::new(name).ok()?,
-        QTYPE::TYPE(TYPE::AAAA),
-        QCLASS::CLASS(CLASS::IN),
-        false,
-    ));
-    packet.build_bytes_vec().ok()
-}
-
-/// One blocking UDP round trip to the responder at `addr`, returning the DNS
-/// reply payload. `None` if it did not answer in time, or the answer did not
-/// match the question.
-///
-/// Takes the address rather than reading the published one so the round trip is
-/// testable without publishing a responder — publishing one would leak DNS
-/// replies into the shared TUN queue that other tests read.
-fn resolve_via_responder(addr: SocketAddr, dns_query: &[u8]) -> Option<Vec<u8>> {
-    if dns_query.len() < 2 {
-        return None;
-    }
-    let bind: SocketAddr = if addr.is_ipv6() {
-        "[::1]:0".parse().ok()?
-    } else {
-        "127.0.0.1:0".parse().ok()?
-    };
-    let sock = std::net::UdpSocket::bind(bind).ok()?;
-    sock.set_read_timeout(Some(RESPONDER_TIMEOUT)).ok()?;
-    sock.send_to(dns_query, addr).ok()?;
-
-    let mut buf = [0u8; 1500];
-    let (n, from) = sock.recv_from(&mut buf).ok()?;
-    // Only the server we asked, and only an answer to the question we sent.
-    if from.ip() != addr.ip() || n < 2 || buf[..2] != dns_query[..2] {
-        return None;
-    }
-    Some(buf[..n].to_vec())
 }
 
 /// The sentinel DNS-server address, `fd00::53`. Chosen inside the routed
@@ -370,7 +153,7 @@ fn parse_query(packet: &[u8]) -> Option<(&[u8], u16, &[u8])> {
 /// the name simply does not resolve, which is the honest outcome: answering it
 /// here would resolve the name while leaving the node unable to reach it.
 fn forward_to_responder(src_addr: &[u8], src_port: u16, dns_query: &[u8]) {
-    let Some(addr) = responder_addr() else {
+    let Some(addr) = fips_host::names::responder() else {
         return;
     };
     let mut querier = [0u8; 16];
@@ -378,7 +161,7 @@ fn forward_to_responder(src_addr: &[u8], src_port: u16, dns_query: &[u8]) {
     let query = dns_query.to_vec();
 
     std::thread::spawn(move || {
-        if let Some(reply) = resolve_via_responder(addr, &query) {
+        if let Some(reply) = fips_host::names::ask(addr, &query) {
             crate::tun_bridge::push_local(build_reply(&querier, src_port, &reply));
         }
     });
@@ -537,29 +320,13 @@ mod tests {
         nostr::Keys::generate().public_key().to_bech32().unwrap()
     }
 
-    #[test]
-    fn a_fips_name_maps_to_its_mesh_address_without_a_lookup() {
-        let npub = some_npub();
-        let want = fips::fips_core::identity::PeerIdentity::from_npub(&npub)
-            .unwrap()
-            .address()
-            .to_ipv6();
-        assert_eq!(
-            fips_name_ip(&format!("{npub}.fips")),
-            Some((npub.clone(), want))
-        );
-        assert_eq!(fips_name_ip(&format!("{npub}.fips.")), Some((npub, want)));
-        assert_eq!(fips_name_ip("example.com"), None);
-        assert_eq!(fips_name_ip("not-an-npub.fips"), None);
-    }
-
     /// With a responder that answers, a `.fips` host is rewritten to its mesh
     /// address and every other URL passes through untouched.
     #[tokio::test]
     async fn mesh_literal_url_rewrites_only_fips_hosts() {
         let responder = Some(fake_responder());
         let npub = some_npub();
-        let (_, ip) = fips_name_ip(&format!("{npub}.fips")).unwrap();
+        let ip = fips_host::names::mesh_addr(&npub).unwrap();
         assert_eq!(
             mesh_literal_url_via(&format!("ws://{npub}.fips:4870"), responder).await,
             Ok(format!("ws://[{ip}]:4870/"))
@@ -585,7 +352,7 @@ mod tests {
     async fn a_fips_dial_without_a_responder_is_not_ready() {
         let npub = some_npub();
         assert_eq!(
-            resolve_mesh_name_via(&format!("{npub}.fips"), None)
+            fips_host::names::resolve_via(&format!("{npub}.fips"), None)
                 .await
                 .map(|(_, r)| r),
             Some(Registration::NoResponder)
@@ -598,21 +365,6 @@ mod tests {
             mesh_literal_url_via("wss://relay.example/", None).await,
             Ok("wss://relay.example/".into())
         );
-    }
-
-    /// A responder that is there but never answers still yields the address,
-    /// marked unregistered, after the bounded wait.
-    #[tokio::test]
-    async fn a_silent_responder_still_yields_the_address() {
-        let silent = std::net::UdpSocket::bind("[::1]:0").unwrap();
-        let addr = silent.local_addr().unwrap();
-        let npub = some_npub();
-        let (_, ip) = fips_name_ip(&format!("{npub}.fips")).unwrap();
-        assert_eq!(
-            resolve_mesh_name_via(&format!("{npub}.fips"), Some(addr)).await,
-            Some((ip, Registration::NoAnswer))
-        );
-        drop(silent);
     }
 
     /// Build a minimal IPv6/UDP DNS query packet for `qname` to `[fd00::53]:53`.
@@ -660,38 +412,6 @@ mod tests {
             }
         });
         addr
-    }
-
-    /// The load-bearing leg: a `.fips` query is proxied to the responder and its
-    /// answer comes back, matched by transaction id. Route warming rides on this
-    /// round trip actually happening — the responder registering the peer's
-    /// public key is the side effect the whole indirection exists for.
-    #[test]
-    fn a_fips_query_round_trips_through_the_responder() {
-        let addr = fake_responder();
-        let query = build_aaaa_query(&format!("{NPUB}.fips")).expect("query builds");
-        let reply = resolve_via_responder(addr, &query).expect("responder answered");
-
-        assert_eq!(&reply[..2], &query[..2], "transaction id must match");
-        assert_ne!(
-            reply[2] & 0x80,
-            0,
-            "must be a response, not the echo of a query"
-        );
-    }
-
-    /// An answer from somewhere other than the responder, or to a different
-    /// question, must not be spliced into the tunnel.
-    #[test]
-    fn a_mismatched_transaction_id_is_rejected() {
-        let addr = fake_responder();
-        let query = build_aaaa_query(&format!("{NPUB}.fips")).expect("query builds");
-        let mut different = query.clone();
-        different[0] ^= 0xff;
-        // The fake echoes the id it was sent, so asking with one id and
-        // checking against another is the same shape as an off-query reply.
-        let reply = resolve_via_responder(addr, &different).expect("responder answered");
-        assert_ne!(&reply[..2], &query[..2]);
     }
 
     /// A `.fips` query is consumed here whatever happens next — never handed to

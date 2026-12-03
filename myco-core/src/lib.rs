@@ -27,7 +27,6 @@ mod content;
 // has borrowed it. Polled only by the Android peer-state tick and the platform
 // peer drainer, so it reads as dead on the host build (its own tests aside).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-mod control_client;
 mod node_hooks;
 // Every HTTP client, held to where it may connect.
 mod http;

@@ -142,7 +142,7 @@ pub fn fips_address(npub: &str) -> Option<Ipv6Addr> {
 ///
 /// fips lists only its direct link peers, so nothing reached multi-hop is
 /// in the snapshot to begin with.
-pub fn reach_of(peer: &crate::control_client::PeerView, lane: Option<&str>) -> Option<Reach> {
+pub fn reach_of(peer: &fips_host::control::PeerView, lane: Option<&str>) -> Option<Reach> {
     const RADIO: [&str; 3] = ["ble", "aware", "usb"];
     if !peer.connected {
         return None;
@@ -150,7 +150,7 @@ pub fn reach_of(peer: &crate::control_client::PeerView, lane: Option<&str>) -> O
     let radio_path = peer
         .paths
         .iter()
-        .any(|p| p.state == "live" && RADIO.contains(&p.lane.as_str()));
+        .any(|p| p.state == "live" && RADIO.contains(&crate::runtime::path_lane(p)));
     let transport = match (peer.transport.as_str(), lane) {
         ("udp", Some(lane)) => lane,
         (t, _) => t,
@@ -170,7 +170,7 @@ pub fn reach_of(peer: &crate::control_client::PeerView, lane: Option<&str>) -> O
 /// [`DirectPeers`] over the runtime's peer snapshot (`show_peers`, polled
 /// every second) and the radios' lane record.
 pub struct SnapshotPeers {
-    pub peers: Arc<Mutex<Vec<crate::control_client::PeerView>>>,
+    pub peers: Arc<Mutex<Vec<fips_host::control::PeerView>>>,
     pub lanes: Box<dyn Fn() -> std::collections::HashMap<String, String> + Send + Sync>,
 }
 
@@ -1045,7 +1045,7 @@ pub async fn keep_nearby(svc: LinkService, own: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control_client::{PeerPath, PeerView};
+    use fips_host::control::{PeerPath, PeerView};
 
     fn pv(transport: &str, addr: &str) -> PeerView {
         PeerView {
@@ -1086,7 +1086,7 @@ mod tests {
         // A live BLE path counts even while the internet path is active.
         let mut multi = pv("tcp", "8.8.8.8:443");
         multi.paths = vec![PeerPath {
-            lane: "ble".into(),
+            transport_type: "ble".into(),
             state: "live".into(),
             ..PeerPath::default()
         }];

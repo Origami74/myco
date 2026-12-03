@@ -35,19 +35,6 @@ impl Hooks for MycoHooks {
         crate::usb_bridge::install(node.enable_app_owned_usb());
     }
 
-    /// Publish where the built-in `.fips` responder bound, so the TUN pump
-    /// can forward queries to it. `None` means the responder never came up
-    /// (its bind only warns), and `.fips` then resolves to nothing rather
-    /// than to an address the node has no key for.
-    fn started(&self, node: &fips::Node) {
-        let dns_addr = node.dns_local_addr();
-        match dns_addr {
-            Some(addr) => tracing::info!(%addr, "fips DNS responder listening"),
-            None => tracing::warn!("fips DNS responder is not running; .fips will not resolve"),
-        }
-        crate::dns_intercept::set_responder_addr(dns_addr);
-    }
-
     /// Withdraw the UDP descriptors, so the radios stop pinning a number that
     /// is about to be closed and may then be reused. Android-only like the
     /// `install` it undoes: on the host the lane registry belongs to the
@@ -55,11 +42,5 @@ impl Hooks for MycoHooks {
     fn draining(&self) {
         #[cfg(target_os = "android")]
         crate::udp_fd_bridge::withdraw_all();
-    }
-
-    /// The responder socket is gone with the node's children. Retracted here,
-    /// not at stop: it kept answering for the whole drain.
-    fn stopped(&self) {
-        crate::dns_intercept::set_responder_addr(None);
     }
 }

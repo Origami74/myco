@@ -2,8 +2,8 @@
 //!
 //! The node no longer exposes an in-process read handle or a Rust API for
 //! pushing platform-discovered peers; both are control-socket commands now
-//! (`show_peers`, `connect`). This module is Myco's only way to talk to a node
-//! that `run_rx_loop` has borrowed for its whole life.
+//! (`show_peers`, `connect`). This module is an app's only way to talk to a
+//! node that `run_rx_loop` has borrowed for its whole life.
 //!
 //! The wire format is fips's own (`docs/reference/control-socket.md`):
 //! newline-delimited JSON, one request line per connection, the write half shut
@@ -12,8 +12,8 @@
 //! client lives in fips's `src/bin/`, not its library, so it cannot be imported.
 //!
 //! **Never call this from the FFI thread.** A connect + write + read with a 5s
-//! timeout is not a substitute for the lock-free `peer_views()` read it
-//! replaces; `AppRuntime::state()` reads a cached snapshot the 8s tick writes.
+//! timeout is not a substitute for a lock-free read: poll it from a background
+//! task and let the UI read a cached snapshot.
 
 use std::time::Duration;
 
@@ -24,9 +24,10 @@ use tokio::time::timeout;
 /// File name of the control socket inside the app-private data dir.
 ///
 /// The default fips path resolves `/run/fips` → `$XDG_RUNTIME_DIR` → `/tmp`,
-/// none of which an Android app UID can write, so Myco always sets this
-/// explicitly. `/data/user/0/app.myco/files/fips-control.sock` is 45 of the
-/// 108 `sun_path` bytes bionic allows — verified on device.
+/// none of which an Android app UID can write, so an app sets this
+/// explicitly ([`crate::node::prepare`]). Keep the data dir short:
+/// `sun_path` holds 108 bytes on bionic, and
+/// `/data/user/0/<package>/files/fips-control.sock` has to fit.
 pub const SOCKET_FILE_NAME: &str = "fips-control.sock";
 
 /// Where the control socket lives for a given app data dir.
@@ -37,12 +38,9 @@ pub fn socket_path(data_dir: &str) -> String {
 /// Matches the 5s both fips's server and its reference client use.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One peer, as Myco needs it — the fields it consumes out of a `show_peers`
-/// row, not the whole row (which carries MMP link quality, tree position, noise
-/// counters and more).
-///
-/// Named after the `fips::control::read_handle::PeerView` it replaces so the
-/// merge in [`crate::peer_diagnostics`] keeps its shape, but Myco-owned now.
+/// One peer, as an app needs it — the fields worth reading out of a
+/// `show_peers` row, not the whole row (which carries MMP link quality, tree
+/// position, noise counters and more).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerView {
     /// The peer's `node_addr`, hex-encoded (`node_addr` on the wire — the value
@@ -51,8 +49,7 @@ pub struct PeerView {
     /// The peer's npub. `show_peers` returns authenticated peers only, so this
     /// is always a real npub rather than an address stand-in.
     pub npub: String,
-    /// Whether Myco should treat this peer as usable right now — see
-    /// [`is_connected`].
+    /// Whether the peer is usable right now — see [`is_connected`].
     pub connected: bool,
     /// Milliseconds since the epoch this peer was last heard from.
     pub last_seen_ms: u64,
@@ -69,10 +66,8 @@ pub struct PeerView {
     /// the IP transports. Empty when the peer has no resolved address.
     ///
     /// For BLE this is the one thing that ties an authenticated peer to the
-    /// address its scan adverts arrive on. Without it a peer that connected
-    /// *inbound* has no recorded address at all — the connect-attempt log only
-    /// covers dials we made — so its adverts, and the RSSI and self-advertised
-    /// name they carry, could never be attributed to it.
+    /// address its scan adverts arrive on, including a peer that connected
+    /// *inbound*, which no dial of ours recorded.
     pub transport_addr: String,
     /// Smoothed round-trip time over this peer's link, milliseconds, as MMP
     /// measured it. `None` when MMP has taken no measurement yet — fips omits
@@ -92,9 +87,13 @@ pub struct PeerView {
 /// can hold several at once (BLE + Aware + LAN) and fips sends on exactly one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerPath {
-    /// Myco's lane name: `ble`, `aware`, `udp` (the LAN/AP lane) or `tcp`.
-    /// See [`lane_for_path`] for how the UDP instance name decides.
-    pub lane: String,
+    /// Transport type the path runs over (`ble`, `udp`, `tcp`, …). Empty when
+    /// fips could not find the transport handle.
+    pub transport_type: String,
+    /// Name of the transport instance the path runs over, as the app named it
+    /// in its config. Several UDP instances can share a type (one per radio,
+    /// say), and only this tells them apart. Empty when fips gave none.
+    pub instance: String,
     /// fips's path lifecycle: `probing`, `live`, `suspect` or `dead`.
     pub state: String,
     /// Whether this is the path fips currently sends on.
@@ -114,28 +113,13 @@ pub struct PeerPath {
     pub score: Option<f64>,
 }
 
-/// The lane a path belongs to. `transport_type` is the answer for every
-/// transport but UDP, where Wi-Fi Aware and the LAN/AP lane share the type
-/// and only the instance name tells them apart: the node binds the Aware
-/// pool as `aware0`…`aware7` and the LAN lane as `lan` (see `runtime.rs`).
-/// This is the instance the path really runs over, not a guess from the
-/// address shape.
-fn lane_for_path(transport_type: &str, instance: &str) -> String {
-    if transport_type == "udp" && instance.starts_with("aware") {
-        "aware".to_string()
-    } else {
-        transport_type.to_string()
-    }
-}
-
-/// Myco's notion of "connected", derived from fips's `connectivity` string.
+/// Whether a peer is usable, derived from fips's `connectivity` string.
 ///
 /// `connectivity` is `ConnectivityState`'s `Display` — a closed set of exactly
 /// four values (`connected`, `stale`, `reconnecting`, `disconnected`) — and
 /// fips has three disagreeing predicates over it. This one is `can_send()`:
 /// `connected` **or** `stale`. A stale peer is still routable, so matching only
-/// the literal `"connected"` would silently drop usable peers out of the
-/// content sync tick and leave their relay dial backoff un-reset.
+/// the literal `"connected"` would silently drop usable peers.
 pub fn is_connected(connectivity: &str) -> bool {
     matches!(connectivity, "connected" | "stale")
 }
@@ -160,8 +144,8 @@ impl ControlClient {
     ///
     /// Every failure mode — the socket not existing (the bind failed, or the
     /// node has not started), a timeout, an `{"status":"error"}` envelope — is
-    /// an `Err` with a human-readable reason, because Myco has to be able to
-    /// tell "no peers" from "no peer feed" (fips's bind failure is non-fatal
+    /// an `Err` with a human-readable reason, because a caller has to be able
+    /// to tell "no peers" from "no peer feed" (fips's bind failure is non-fatal
     /// and warns only, so an unbound socket is otherwise invisible).
     pub async fn request(&self, command: &str, params: Option<Value>) -> Result<Value, String> {
         let mut req = json!({ "command": command });
@@ -242,8 +226,8 @@ impl ControlClient {
     ///
     /// This is a *mutation*, so it takes the rx-loop path rather than being
     /// served off a snapshot: it is serialised behind whatever the packet loop
-    /// is doing. Call it only from the drain task in
-    /// [`crate::platform_peers`], never from a radio callback thread.
+    /// is doing. Call it from one background task, never from a radio
+    /// callback thread.
     pub async fn connect_peer(
         &self,
         npub: &str,
@@ -306,11 +290,12 @@ fn peer_from_json(peer: &Value) -> PeerView {
 
 /// Map one entry of a `show_peers` row's `paths` array. `transport` (the
 /// instance name) is nullable on the wire; `transport_type` is absent when
-/// fips could not find the transport handle, which leaves the lane empty.
+/// fips could not find the transport handle. Both degrade to empty.
 fn path_from_json(path: &Value) -> PeerPath {
     let s = |key: &str| path.get(key).and_then(Value::as_str).unwrap_or_default();
     PeerPath {
-        lane: lane_for_path(s("transport_type"), s("transport")),
+        transport_type: s("transport_type").to_string(),
+        instance: s("transport").to_string(),
         state: s("state").to_string(),
         active: path.get("active").and_then(Value::as_bool).unwrap_or(false),
         role: s("role").to_string(),
@@ -341,7 +326,7 @@ mod tests {
     }
 
     /// Field mapping against a row observed verbatim on device (probe
-    /// 260811-urj), trimmed to the keys Myco reads. The key names are the
+    /// 260811-urj), trimmed to the keys [`PeerView`] reads. The key names are the
     /// non-obvious part: `node_addr` not `node_addr_hex`, `transport_type` not
     /// `transport`, and `connectivity` (a string) not `connected` (a bool).
     #[test]
@@ -406,11 +391,11 @@ mod tests {
         assert_eq!(view.authenticated_at_ms, 0);
     }
 
-    /// The `paths` array from the multi-path branch: the UDP instance name is
-    /// what separates Aware from the LAN lane, and `active` marks the one path
-    /// fips sends on.
+    /// The `paths` array from the multi-path branch: each path keeps its
+    /// transport type and instance name (two UDP instances share a type), and
+    /// `active` marks the one path fips sends on.
     #[test]
-    fn maps_every_path_with_its_lane_and_active_flag() {
+    fn maps_every_path_with_its_transport_and_active_flag() {
         let row = serde_json::json!({
             "npub": "npub1x",
             "connectivity": "connected",
@@ -428,15 +413,17 @@ mod tests {
             ],
         });
         let paths = peer_from_json(&row).paths;
-        let lanes: Vec<&str> = paths.iter().map(|p| p.lane.as_str()).collect();
-        assert_eq!(lanes, ["ble", "aware", "udp", "tcp"]);
+        let types: Vec<&str> = paths.iter().map(|p| p.transport_type.as_str()).collect();
+        assert_eq!(types, ["ble", "udp", "udp", "tcp"]);
+        let instances: Vec<&str> = paths.iter().map(|p| p.instance.as_str()).collect();
+        assert_eq!(instances, ["ble", "aware2", "lan", ""]);
         let states: Vec<&str> = paths.iter().map(|p| p.state.as_str()).collect();
         assert_eq!(states, ["live", "probing", "dead", "live"]);
         assert_eq!(
             paths
                 .iter()
                 .filter(|p| p.active)
-                .map(|p| p.lane.as_str())
+                .map(|p| p.instance.as_str())
                 .collect::<Vec<_>>(),
             ["ble"]
         );
