@@ -37,7 +37,7 @@ The workspace depends on `fips` (package `fips-mesh`, in the fips workspace's `c
 
 Seven Rust crates build into the one `cdylib`, `libmyco_core.so`:
 
-- **`fips-host`** — hosting a FIPS node inside an app, with no Myco types: today the userspace TCP/IP stack (`netstack`, smoltcp) that terminates the node's packets in process, so Myco needs no `VpnService`. Headed to own the node lifecycle, transports, shared-node detection and the system TUN, and to be extracted as a library; new FIPS plumbing goes here.
+- **`fips-host`** — hosting a FIPS node inside an app, with no Myco types: the node's lifecycle (`node::NodeHost`: start, draining stop, one node at a time; Myco plugs in through `Hooks` in `myco-core/src/node_hooks.rs`) and the userspace TCP/IP stack (`netstack`, smoltcp) that terminates the node's packets in process, so Myco needs no `VpnService`. Headed to own the transports, shared-node detection and the system TUN, and to be extracted as a library; new FIPS plumbing goes here.
 
 - **`myco-napplet-runtime`** — the napplet host: NIP-5D manifest, verified resolve, sessions and grants, one module per NAP.
 - **`myco-core`** — the app crate and only cdylib. Owns device identity (one Nostr keypair, persisted on first launch), embeds the FIPS mesh node, and wires everything together: Tokio multi-thread runtime (`runtime.rs`), TUN packet bridge, `.fips` DNS interception, BLE/Wi-Fi Aware/AP lane bridges, peer diagnostics, neighborhoods (`neighbor/`: links, the link service on :4873 — the only port open to other phones — scoped neighborhood traffic, and the update extensions `napplet-updates` / `nsite-updates` / `myco-release` that carry apps and updates between phones).

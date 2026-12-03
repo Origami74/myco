@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::node_hooks::MycoHooks;
 use tokio::runtime::Runtime;
-use tokio::task::JoinHandle;
 
 use crate::action::NativeAppAction;
 use crate::content::{CacheView, Content};
@@ -176,17 +176,6 @@ const LIBRARY_RETRY_EVERY: Duration = Duration::from_secs(30);
 /// exit; the node keeps running.
 const PEER_FEED_FAILURES_BEFORE_ERROR: u32 = 3;
 
-/// How long a `StopNode` waits for the node's own graceful teardown before
-/// giving up and aborting the loop task.
-///
-/// fips bounds the drain itself with `node.drain_timeout_secs` (2s by default)
-/// and the teardown after it is a handful of `abort()`s plus a best-effort
-/// `stop_advertising`, so this only has to be comfortably longer than that.
-/// Reaching it means the transports leaked — exactly the failure the graceful
-/// path exists to prevent — so it is logged at error level, and the abort is the
-/// last resort that keeps the toggle from wedging forever.
-const NODE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Empty the shell cache on the runtime rather than the caller's thread:
 /// deleting up to the whole blob budget must not hold the UI. Usage figures
 /// follow on the next state poll.
@@ -249,34 +238,15 @@ pub struct AppRuntime {
     identity: IdentityView,
     ble_enabled: bool,
     wifi_aware_enabled: bool,
-    node_running: bool,
     node_status: String,
     /// Tokio runtime hosting the node's tasks. `None` only if it failed to build.
     rt: Option<Runtime>,
-    /// The embedded fips node, held until `StartNode` moves it into the loop task.
-    node: Option<fips::Node>,
-    /// Whether the node's loop task is live, shared with the detached 8s tick so
-    /// it does not query a control socket that cannot exist yet. Mirrors
-    /// `node_running`, which the tick has no `&self` to read.
+    /// The embedded fips node and its lifecycle: start, a draining stop, and
+    /// never a second node while the first one's transports are up.
+    node_host: fips_host::node::NodeHost,
+    /// [`fips_host::node::NodeHost::live`], shared with the detached 8s tick
+    /// so it does not query a control socket that cannot exist yet.
     node_live: Arc<AtomicBool>,
-    /// The background task running `node.start()`, the rx loop, and the node's
-    /// own graceful teardown. It is *completing* — not aborting — that stops the
-    /// transports; see [`AppRuntime::stop_node`].
-    loop_task: Option<JoinHandle<()>>,
-    /// Fires the rx loop's shutdown signal. Sending on it (or dropping it) makes
-    /// `Node::run_rx_loop_with_shutdown` enter fips's bounded drain and return,
-    /// after which the loop task calls `Node::finish_shutdown` and the
-    /// transports are genuinely down.
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Set at `StopNode` and cleared only once the loop task has actually
-    /// finished. [`AppRuntime::start_node`] refuses to build a second node while
-    /// it is set: two live nodes fighting over the single Kotlin BLE radio is
-    /// the failure this whole dance exists to prevent. Shared and atomic because
-    /// the detached watchdog that clears it has no `&mut self`.
-    stopping: Arc<AtomicBool>,
-    /// A `StartNode` that arrived while `stopping` was still set, replayed by
-    /// [`AppRuntime::poll_pending_start`] on the next state read.
-    start_pending: bool,
     /// The content layer (embedded relay + Blossom + gateway + Library). `None`
     /// only on a startup error (no valid data dir).
     content: Option<Arc<Content>>,
@@ -364,6 +334,7 @@ impl AppRuntime {
 
         let aware_slots = Self::configured_aware_slots(data_dir);
         let node = Self::build_node(data_dir, false, aware_slots)?;
+        let mut node_host = fips_host::node::NodeHost::new(Arc::new(MycoHooks));
         let mut identity = IdentityView::from_identity(node.identity());
         // FIPS's effective IPv6 MTU (transport_mtu - 77). The VpnService sets this
         // on the TUN and the MSS clamp derives from it, so packets fit the mesh.
@@ -509,7 +480,8 @@ impl AppRuntime {
                     }
                 }),
             }));
-        let node_live = Arc::new(AtomicBool::new(false));
+        node_host.set_node(node);
+        let node_live = node_host.live();
         let presence_wake = Arc::new(tokio::sync::Notify::new());
         let public_nodes = Arc::new(crate::public_nodes::PublicNodes::new(
             data_dir,
@@ -724,15 +696,10 @@ impl AppRuntime {
             identity,
             ble_enabled: false,
             wifi_aware_enabled: false,
-            node_running: false,
             node_status: "fips node constructed (not started)".to_string(),
             rt: Some(rt),
-            node: Some(node),
+            node_host,
             node_live,
-            loop_task: None,
-            shutdown_tx: None,
-            stopping: Arc::new(AtomicBool::new(false)),
-            start_pending: false,
             content: Some(content),
             peer_cache,
             peer_feed,
@@ -763,40 +730,16 @@ impl AppRuntime {
         let identity = fips::Identity::from_secret_str(&nsec)
             .map_err(|e| anyhow::anyhow!("stored fips identity unreadable: {e}"))?;
         let mut config = fips::Config::new();
-        config.tun.enabled = false;
-        // The built-in `.fips` responder runs, and Myco proxies to it.
-        //
-        // Android has no system DNS socket to point at the responder — the
-        // VpnService aims the OS resolver into the tunnel, so queries surface
-        // as IPv6/UDP packets on the app's own fd. Myco still owns the packet
-        // plane, but it lifts the DNS payload out and forwards it here instead
-        // of resolving in-app: answering a `<npub>.fips` query is what puts
-        // that peer's public key in the node's identity cache, and the key
-        // cannot be recovered from the mesh address.
-        //
-        // This is the inversion of the previous fix, not a regression of it.
-        // Before, Myco answered and pushed identities *into* the node over a
-        // channel that the responder's own start-up then overwrote — so the
-        // responder had to be off. Now there is no app-owned channel to
-        // clobber, and the responder being off is what would break warming.
-        //
-        // Port 0: the address is read back off the bound socket via
-        // `dns_local_addr()`, so the kernel picks and nothing squats on 5354.
-        config.dns.enabled = true;
-        config.dns.port = Some(0);
-        // The control socket is now load-bearing, not an operator convenience:
-        // it carries peer state (`show_peers`, the 8s tick) and every
-        // platform-discovered peer push (`connect`). Without it the Wi-Fi Aware
-        // and AP lanes carry no peers at all.
-        //
-        // The default path resolves `/run/fips` → `$XDG_RUNTIME_DIR` → `/tmp`,
-        // none of which an Android app UID can write, so it is pointed at
-        // app-private storage. Verified on device under SELinux Enforcing: the
-        // socket binds with the app's own `app_data_file` label, and a stale
-        // file from a force-stop is removed and rebound on the next launch.
-        config.node.control.enabled = true;
-        config.node.control.socket_path = crate::control_client::socket_path(data_dir);
-        Self::clear_control_socket(&config.node.control.socket_path);
+        // No system TUN, the `.fips` responder on port 0, and the control
+        // socket in app-private storage (the default paths are not writable
+        // by an Android app UID). Myco proxies `.fips` queries to the
+        // responder: answering `<npub>.fips` is what puts the peer's key in
+        // the node's identity cache. The control socket carries peer state
+        // and every platform-discovered peer push.
+        fips_host::node::prepare(
+            &mut config,
+            Path::new(&crate::control_client::socket_path(data_dir)),
+        );
         // On Android, configure a BLE transport instance so node.start() brings up
         // the AndroidIo backend (the Kotlin radio drives it via the injected
         // bridge). Host builds have no BLE backend, so this is Android-only.
@@ -898,34 +841,6 @@ impl AppRuntime {
             .map_err(|e| anyhow::anyhow!("fips Node::with_identity failed: {e}"))
     }
 
-    /// Unlink the control socket file before a node is built, so the next
-    /// `ControlSocket::bind` inside `run_rx_loop` always gets the path.
-    ///
-    /// fips spawns its control accept loop from `run_rx_loop` without keeping
-    /// the `JoinHandle`, so the previous node's accept task — and the
-    /// `UnixListener` it owns — survives that node's teardown. `bind` treats a
-    /// path that still answers `connect()` as "already in use" and refuses,
-    /// which would leave the freshly started node with no control socket at all:
-    /// no `show_peers`, no platform peer pushes, an empty Dev tab.
-    ///
-    /// Unlinking first leaves the orphan bound to an unnamed inode — unreachable
-    /// by any new client, and harmless — while the new node binds a fresh one.
-    /// Safe because Myco is a single process and the path is app-private, so the
-    /// "someone else is listening" case `bind` guards against cannot arise; and
-    /// because the only caller either has no node running yet (`try_new`) or has
-    /// waited for the previous one to finish (`start_node`).
-    fn clear_control_socket(socket_path: &str) {
-        match std::fs::remove_file(socket_path) {
-            Ok(()) => tracing::info!(path = socket_path, "removed the previous control socket"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(
-                path = socket_path,
-                error = %e,
-                "could not remove the previous control socket; the node may fail to bind it"
-            ),
-        }
-    }
-
     fn from_error(app_version: &str, msg: &str) -> Self {
         Self {
             app_version: app_version.to_string(),
@@ -950,15 +865,10 @@ impl AppRuntime {
             identity: IdentityView::default(),
             ble_enabled: false,
             wifi_aware_enabled: false,
-            node_running: false,
             node_status: "error".to_string(),
             rt: None,
-            node: None,
+            node_host: fips_host::node::NodeHost::new(Arc::new(MycoHooks)),
             node_live: Arc::new(AtomicBool::new(false)),
-            loop_task: None,
-            shutdown_tx: None,
-            stopping: Arc::new(AtomicBool::new(false)),
-            start_pending: false,
             content: None,
             peer_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
             peer_feed: Arc::new(std::sync::Mutex::new(PeerFeedHealth::default())),
@@ -2893,44 +2803,30 @@ impl AppRuntime {
     }
 
     fn start_node(&mut self) {
-        // A loop task that has already finished on its own — `node.start()`
-        // failed, or the packet channel closed — otherwise leaves
-        // `node_running` stuck true and the mesh permanently down, with no way
-        // back short of a process restart. Treat it as stopped so this call can
-        // rebuild. The task tears its own node down before returning, so there
-        // is nothing left running to collide with.
-        if self.node_running && self.loop_task.as_ref().is_some_and(|t| t.is_finished()) {
-            tracing::warn!("fips loop task exited on its own; rebuilding the node");
-            self.loop_task = None;
-            self.shutdown_tx = None;
-            self.node_running = false;
-            self.node_live.store(false, Ordering::Relaxed);
-        }
-        if self.node_running {
+        let Some(rt) = self.rt.as_ref().map(|rt| rt.handle().clone()) else {
+            self.error = "no runtime".to_string();
             return;
+        };
+        // A start during the previous node's drain is queued: two nodes would
+        // both drive the one Kotlin BLE radio, and the UI would read the idle
+        // one. `poll_pending_start` replays it.
+        match self.node_host.ready() {
+            Ok(()) => {}
+            Err(fips_host::node::Started::Queued) => {
+                self.node_status = "waiting for the previous node to stop".to_string();
+                return;
+            }
+            Err(_) => return,
         }
-        // Never build a second node while the previous one's transports are
-        // still up. They would both drive the one shared Kotlin BLE radio, and
-        // the node the UI reads (the new one, which rebinds the control socket
-        // last) is not the node doing the work — so the app reports an empty
-        // room while BLE is genuinely peered. Queue the start instead;
-        // `poll_pending_start` replays it on the next state read, within a
-        // second of the drain finishing.
-        if self.stopping.load(Ordering::Acquire) {
-            self.start_pending = true;
-            self.node_status = "waiting for the previous node to stop".to_string();
-            return;
-        }
-        self.start_pending = false;
         self.forget_nearby();
         // Rebuild the node if a prior stop consumed it (BLE toggled off then on).
         // A capability report that arrived since the last build is picked up
         // here — this is the "next node start" the Aware pool is resized at.
-        if self.node.is_none() {
+        if !self.node_host.has_node() {
             let aware_slots = Self::configured_aware_slots(&self.data_dir);
             match Self::build_node(&self.data_dir, self.wifi_aware_enabled, aware_slots) {
                 Ok(n) => {
-                    self.node = Some(n);
+                    self.node_host.set_node(n);
                     self.aware_slots = aware_slots;
                 }
                 Err(e) => {
@@ -2939,198 +2835,35 @@ impl AppRuntime {
                 }
             }
         }
-        // `mut` is used only on Android (enable_app_owned_tun); allow on the host.
-        #[allow(unused_mut)]
-        let mut node = self.node.take().expect("node present after rebuild");
-        let rt = match self.rt.as_ref() {
-            Some(rt) => rt,
-            None => {
-                self.error = "no runtime".to_string();
-                return;
+        match self.node_host.start(&rt) {
+            Ok(fips_host::node::Started::Running) => {
+                self.node_status = "running".to_string();
             }
-        };
-        // Enable the app-owned TUN before the node moves into the loop task: the
-        // Android VpnService owns the fd, so FIPS exchanges IPv6 packet bytes over
-        // channels (and skips system-TUN creation). The JNI packet bridge pumps
-        // these channels. Android-only (the host has no VpnService).
-        #[cfg(target_os = "android")]
-        {
-            // MSS ceiling from FIPS's effective IPv6 MTU (transport_mtu-77) minus
-            // the IPv6+TCP headers — same as the system-TUN path's max_mss.
-            let max_mss = node.effective_ipv6_mtu().saturating_sub(60);
-            let (tun_outbound_tx, tun_inbound_rx) = node.enable_app_owned_tun();
-            crate::tun_bridge::install(tun_outbound_tx, tun_inbound_rx, max_mss);
-            // Let Android learn each UDP transport's raw fd once it opens, so
-            // every lane can pin its own socket to its own local-only network
-            // (the Wi-Fi Aware NDP, the `!FIPS` AP) — otherwise handshake
-            // replies are lost to a competing validated default network (e.g.
-            // cellular), and worse, a socket pinned to one lane's network
-            // cannot reach the other lane's peers at all. Deliveries are
-            // labelled with the instance name, so a radio can only ever be
-            // handed its own descriptor.
-            crate::udp_fd_bridge::install(node.enable_app_owned_udp_fd());
-            // Hand this node's BLE radio slot to the JNI bridge. The radio
-            // itself belongs to `BleService` and may already be running (it
-            // deliberately does not bounce the node when it starts a fresh
-            // one), so the bridge installs whatever it is holding into the new
-            // slot rather than waiting to be handed a radio.
-            crate::ble_bridge_jni::set_radio_slot(node.enable_app_owned_ble_radio());
-            // USB accessories opened before this node existed are handed to
-            // it now, and later ones go straight to it.
-            crate::usb_bridge::install(node.enable_app_owned_usb());
+            Ok(_) => {}
+            Err(e) => self.error = format!("start node: {e}"),
         }
-        // The rx loop serves until this fires, then drains in place. Dropping
-        // the sender resolves the receiver too, so a runtime torn down without a
-        // `StopNode` still asks the node to shut down rather than vanishing.
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let task = rt.spawn(async move {
-            let mut node = node;
-            if let Err(e) = node.start().await {
-                tracing::error!("fips node start failed: {e}");
-                // A partial start can still have left children up (a transport
-                // bound, the responder listening). Tear down what exists rather
-                // than dropping the node on top of them.
-                #[cfg(target_os = "android")]
-                crate::udp_fd_bridge::withdraw_all();
-                node.finish_shutdown().await;
-                return;
-            }
-            // Publish where the built-in `.fips` responder bound, so the TUN
-            // pump can forward queries to it. This has to happen *here*, inside
-            // the task: `dns_local_addr()` is only meaningful after `start()`
-            // returns, and `run_rx_loop` below borrows the node for the rest of
-            // its life, so this is the only moment a `&Node` exists and the
-            // value is settled. `None` means the responder never came up (its
-            // bind only warns), and `.fips` then resolves to nothing rather
-            // than to an address the node has no key for.
-            let dns_addr = node.dns_local_addr();
-            match dns_addr {
-                Some(addr) => tracing::info!(%addr, "fips DNS responder listening"),
-                None => tracing::warn!("fips DNS responder is not running; .fips will not resolve"),
-            }
-            crate::dns_intercept::set_responder_addr(dns_addr);
-            // Serves until `StopNode` fires the signal (or the packet channel
-            // closes), then runs fips's bounded in-place drain and returns.
-            if let Err(e) = node
-                .run_rx_loop_with_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-            {
-                tracing::warn!("fips rx loop ended: {e}");
-            }
-            // The half that actually stops the radios. The BLE accept loop, the
-            // scan+probe loop and the advertiser are separately spawned tasks
-            // holding `Arc` clones of the pool, the io and the stats; only
-            // `Transport::stop` — reached from here — aborts them, and `Drop`
-            // cannot run async teardown to catch them.
-            //
-            // Withdraw the UDP descriptors first, so the radios stop pinning
-            // a number that is about to be closed and may then be reused.
-            // Android-only like the `install` it undoes: on the host the lane
-            // registry belongs to the bridge's own tests, which this would race.
-            #[cfg(target_os = "android")]
-            crate::udp_fd_bridge::withdraw_all();
-            node.finish_shutdown().await;
-            // The responder socket is gone with the node's children, so retract
-            // its address now (not at `StopNode`: it kept answering for the
-            // whole drain window). Nothing can have republished it in between —
-            // `start_node` will not build a new node until this task has
-            // finished.
-            crate::dns_intercept::set_responder_addr(None);
-            tracing::info!("fips node stopped and its transports torn down");
-        });
-        // The control socket is bound inside `run_rx_loop`, so peer queries only
-        // start making sense once this flag is up — and even then not for the
-        // first tick or two.
-        self.node_live.store(true, Ordering::Relaxed);
-        self.loop_task = Some(task);
-        self.shutdown_tx = Some(shutdown_tx);
-        self.node_running = true;
-        self.node_status = "running".to_string();
     }
 
-    /// Stop the node — without blocking, and without leaving its transports
-    /// running.
-    ///
-    /// This used to be `loop_task.abort()`, on the belief that dropping the node
-    /// stopped its transports. It does not. The BLE accept loop, the scan+probe
-    /// loop and the advertiser are *separately spawned* tokio tasks holding
-    /// `Arc` clones of the connection pool, the io backend and the stats;
-    /// aborting the parent touches none of them, and async teardown cannot run
-    /// from `Drop`. The old node kept scanning, advertising and dialling the one
-    /// shared Kotlin radio forever, and the next `StartNode` stacked a second
-    /// node on top of it — two DNS responders, two BLE transports, one process.
-    /// The new node rebound the control socket last, so `show_peers` reported
-    /// *its* peers (none) while the old node held the live BLE session.
-    ///
-    /// The constraint that makes this awkward: `stop_node` runs on the FFI
-    /// thread under the reducer mutex, so it must never await the teardown.
-    /// Instead it fires the shutdown signal and hands the waiting to a detached
-    /// watchdog. `start_node` refuses to build a new node until that watchdog
-    /// clears [`Self::stopping`], and `poll_pending_start` replays the queued
-    /// start when it does.
+    /// Stop the node without blocking the FFI thread, and without leaving its
+    /// transports running: `NodeHost::stop` signals the drain and a detached
+    /// watchdog waits for it.
     fn stop_node(&mut self) {
-        // An explicit stop cancels a start that was queued behind an earlier one.
-        self.start_pending = false;
         self.forget_nearby();
-        // Ask the rx loop to drain. Dropping the sender would do it too; sending
-        // says so explicitly, and a closed receiver just means the task is
-        // already on its way out.
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        let task = self.loop_task.take();
-        if let (Some(task), Some(rt)) = (task, self.rt.as_ref()) {
-            self.stopping.store(true, Ordering::Release);
-            let stopping = self.stopping.clone();
-            rt.spawn(async move {
-                let mut task = task;
-                if tokio::time::timeout(NODE_STOP_TIMEOUT, &mut task)
-                    .await
-                    .is_err()
-                {
-                    tracing::error!(
-                        timeout_secs = NODE_STOP_TIMEOUT.as_secs(),
-                        "fips node teardown did not finish; aborting the loop task as a last \
-                         resort — its BLE loops may survive and fight the next node for the radio"
-                    );
-                    task.abort();
-                    let _ = task.await;
-                    // The task never reached its own retraction.
-                    #[cfg(target_os = "android")]
-                    crate::udp_fd_bridge::withdraw_all();
-                    crate::dns_intercept::set_responder_addr(None);
-                }
-                // Releases the gate in `start_node`: the transports are down (or
-                // as down as an abort can make them), so a new node may claim
-                // the radio. Ordered after the retraction above so a queued
-                // start can only ever publish a fresh responder address.
-                stopping.store(false, Ordering::Release);
-            });
-        } else {
-            // Nothing was running (or there is no runtime): no drain to wait
-            // for, so retract the responder address here instead.
-            crate::dns_intercept::set_responder_addr(None);
-            self.stopping.store(false, Ordering::Release);
-        }
-        // Gates the 8s peer tick and the platform-peer drainer off immediately:
-        // the node is on its way out and must not be handed new peers to dial.
-        // The control socket does keep answering for the drain window, but
-        // nothing should be reading a draining node's peer list.
-        self.node_live.store(false, Ordering::Relaxed);
+        self.node_host.stop();
+        // The node is on its way out and must not be handed new peers to
+        // dial, nor have its draining peer list read.
         self.peer_cache.lock().unwrap().clear();
         *self.peer_feed.lock().unwrap() = PeerFeedHealth::default();
-        self.node_running = false;
         self.node_status = "stopped".to_string();
     }
 
     /// Replay a `StartNode` that arrived while the previous node was still
     /// draining. Called from `state_json` — which the UI polls at 1Hz and which
     /// every `dispatch_json` ends with — so a queued start lands within about a
-    /// second of the old node actually being down.
+    /// second of the old node actually being down. Goes through `start_node`
+    /// so a consumed node is rebuilt first.
     fn poll_pending_start(&mut self) {
-        if self.start_pending && !self.stopping.load(Ordering::Acquire) {
+        if self.node_host.is_pending() && !self.node_host.is_stopping() {
             tracing::info!("previous node is down; starting the queued node");
             self.start_node();
         }
@@ -3239,12 +2972,12 @@ impl AppRuntime {
             intent_handlers: self.intent_views(),
             identity: self.identity.clone(),
             node: NodeStatus {
-                running: self.node_running,
+                running: self.node_host.is_running(),
                 // The drain is a real, visible state: the node is neither
                 // running nor yet gone, and a queued start is waiting on it.
                 // Saying so beats a flat "stopped" that the toggle contradicts.
-                status_text: if self.stopping.load(Ordering::Acquire) {
-                    if self.start_pending {
+                status_text: if self.node_host.is_stopping() {
+                    if self.node_host.is_pending() {
                         "restarting (draining the previous node)".to_string()
                     } else {
                         "stopping (draining)".to_string()
@@ -3263,7 +2996,7 @@ impl AppRuntime {
                     scanning_known,
                     advertising,
                     advertising_known,
-                    adapter_name: if self.node_running {
+                    adapter_name: if self.node_host.is_running() {
                         "ble0".to_string()
                     } else {
                         "—".to_string()
@@ -5134,102 +4867,14 @@ mod tests {
     }
 
     /// Wait for the detached stop watchdog to report the old node down.
-    /// Generous: the point is to catch "never finishes", not to time it.
+    /// The drain and the start gate themselves are tested in
+    /// `fips_host::node`; these check Myco drives them.
     fn await_stopped(rt: &AppRuntime) {
-        let deadline = Instant::now() + NODE_STOP_TIMEOUT + Duration::from_secs(5);
-        while rt.stopping.load(Ordering::Acquire) && Instant::now() < deadline {
+        let deadline =
+            Instant::now() + fips_host::node::DEFAULT_STOP_TIMEOUT + Duration::from_secs(5);
+        while rt.node_host.is_stopping() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    /// `StopNode` must actually take the node down, and must do it gracefully —
-    /// the loop task has to run to completion (rx-loop drain →
-    /// `Node::finish_shutdown` → `Transport::stop`), not be aborted.
-    ///
-    /// Aborting is what the old code did, and it is why two nodes could be live
-    /// in one process: the BLE accept / scan+probe / advertiser tasks hold `Arc`
-    /// clones and survive their parent, so nothing but `finish_shutdown` stops
-    /// them. There is no BLE transport on the host, so what this pins down is
-    /// the sequencing: the stop completes on its own well inside
-    /// [`NODE_STOP_TIMEOUT`], i.e. the last-resort abort never had to fire.
-    #[test]
-    fn stopping_the_node_completes_the_loop_task_rather_than_aborting_it() {
-        let dir = temp_dir("node-graceful-stop");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut rt = AppRuntime::new(dir.to_str().unwrap(), "0.0.1");
-
-        rt.dispatch(NativeAppAction::StartNode);
-        assert!(rt.state().node.running, "node should be running");
-
-        let stopped_at = Instant::now();
-        rt.dispatch(NativeAppAction::StopNode);
-        await_stopped(&rt);
-
-        assert!(
-            !rt.stopping.load(Ordering::Acquire),
-            "the graceful stop never finished — the watchdog would have had to abort"
-        );
-        assert!(
-            stopped_at.elapsed() < NODE_STOP_TIMEOUT,
-            "stop took {:?}, which means the last-resort abort fired",
-            stopped_at.elapsed()
-        );
-        assert!(
-            rt.loop_task.is_none() && rt.shutdown_tx.is_none(),
-            "the loop task and its shutdown signal must be released by StopNode"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A `StartNode` that lands while the previous node is still draining must
-    /// be queued, not honoured. Honouring it is the bug: two nodes in one
-    /// process, both driving the single Kotlin BLE radio, with the UI reading
-    /// the idle one.
-    ///
-    /// The gate is driven directly here rather than by racing a real drain —
-    /// on the host, with no transports and no peers, the drain finishes in
-    /// microseconds and the window would be untestable.
-    #[test]
-    fn a_start_during_a_drain_is_queued_until_the_old_node_is_down() {
-        let dir = temp_dir("node-restart-gate");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut rt = AppRuntime::new(dir.to_str().unwrap(), "0.0.1");
-
-        // Stand in for "the previous node is still tearing down".
-        rt.stopping.store(true, Ordering::Release);
-
-        rt.dispatch(NativeAppAction::StartNode);
-        assert!(
-            !rt.node_running && rt.loop_task.is_none(),
-            "no second node may be built while the first one's transports are up"
-        );
-        assert!(
-            rt.start_pending,
-            "the start must be remembered, not dropped"
-        );
-        let status = rt.state().node.status_text;
-        assert!(
-            status.contains("draining"),
-            "the UI needs to see the restart in flight, got: {status}"
-        );
-
-        // A state read while still draining must not start it either.
-        let _ = rt.state_json();
-        assert!(!rt.node_running, "still draining — still no node");
-
-        // The watchdog's release edge.
-        rt.stopping.store(false, Ordering::Release);
-        let _ = rt.state_json();
-        assert!(
-            rt.node_running && rt.loop_task.is_some(),
-            "the queued start must be replayed once the old node is down"
-        );
-        assert!(!rt.start_pending, "the queued start must be consumed");
-
-        rt.dispatch(NativeAppAction::StopNode);
-        await_stopped(&rt);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An off→on cycle must leave exactly one node behind. Same shape as the
@@ -5247,20 +4892,23 @@ mod tests {
         // The toggle's own start, fired before the drain can possibly be done.
         rt.dispatch(NativeAppAction::StartNode);
         assert!(
-            rt.node_running || rt.start_pending,
+            rt.node_host.is_running() || rt.node_host.is_pending(),
             "the restart is either immediate or queued, never lost"
         );
 
         // Drive the 1Hz poll the UI would be doing.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !rt.node_running && Instant::now() < deadline {
+        while !rt.node_host.is_running() && Instant::now() < deadline {
             let _ = rt.state_json();
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(rt.node_running, "the node must come back after an off→on");
-        assert!(!rt.start_pending);
         assert!(
-            !rt.stopping.load(Ordering::Acquire),
+            rt.node_host.is_running(),
+            "the node must come back after an off→on"
+        );
+        assert!(!rt.node_host.is_pending());
+        assert!(
+            !rt.node_host.is_stopping(),
             "the old node must be down before the new one exists"
         );
 

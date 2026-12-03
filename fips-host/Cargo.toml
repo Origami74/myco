@@ -4,9 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Host a FIPS node inside an app: a userspace TCP/IP stack over the node's packet channels, so the app reaches the mesh without a VPN"
+description = "Host a FIPS node inside an app: its lifecycle, and a userspace TCP/IP stack over its packet channels, so the app reaches the mesh without a VPN"
+
+[features]
+default = ["node"]
+# The node's lifecycle (`node`). Off, the crate is the netstack alone, with no
+# dependency on fips itself.
+node = ["dep:fips"]
 
 [dependencies]
+fips = { workspace = true, optional = true }
 smoltcp = { workspace = true, features = [
     "std",
     "medium-ip",

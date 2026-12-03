@@ -1553,6 +1553,7 @@ dependencies = [
 name = "fips-host"
 version = "0.0.1"
 dependencies = [
+ "fips-mesh",
  "smoltcp",
  "tokio",
  "tracing",

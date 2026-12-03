@@ -154,10 +154,11 @@ forever or take everyone's. The defaults (`fips_host::netstack::Config`):
 
 ## Where this goes
 
-`fips-host` is the start of a library for hosting FIPS in any app. Its planned
-scope:
+`fips-host` is the start of a library for hosting FIPS in any app. It already
+runs the node's lifecycle (`fips_host::node`): the config every embedder
+needs, start, a stop that drains without blocking, and never two nodes at
+once. Myco plugs its platform bridges in through `Hooks`. Still to come:
 
-- the node's lifecycle;
 - the transports;
 - finding a FIPS node another app already runs, and using it;
 - the system TUN.

@@ -28,6 +28,7 @@ mod content;
 // peer drainer, so it reads as dead on the host build (its own tests aside).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod control_client;
+mod node_hooks;
 // Every HTTP client, held to where it may connect.
 mod http;
 mod identity_store;
