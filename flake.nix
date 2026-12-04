@@ -114,13 +114,11 @@
           hostEnv = ''
             export LIBCLANG_PATH="${libclang.lib}/lib"
 
-            # The workspace's `fips` path dependency (gitignored local checkout).
+            # fips comes from upstream git; a local checkout at reference/fips
+            # (gitignored) is patched into the Android build when present.
+            # See docs/how-to/build.md §4.
             if [ -z "''${MYCO_FIPS_REPO_PATH:-}" ] && [ -f "$PWD/reference/fips/Cargo.toml" ]; then
               export MYCO_FIPS_REPO_PATH="$PWD/reference/fips"
-            fi
-            if [ ! -f "''${MYCO_FIPS_REPO_PATH:-$PWD/reference/fips}/Cargo.toml" ]; then
-              echo "warning: no fips checkout at reference/fips — nothing will build." >&2
-              echo "         See docs/how-to/build.md §4 (upstream: github.com/k0sti/fips)." >&2
             fi
           '';
         in

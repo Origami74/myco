@@ -25,7 +25,7 @@ Required before opening a PR (per CONTRIBUTING.md): `cargo fmt --check`, `cargo 
 
 ### The fips dependency
 
-The workspace depends on `fips` (package `fips-mesh`, in the fips workspace's `crates/fips`) as a **path dependency at `reference/fips/crates/fips`** — `reference/fips` being a local, gitignored checkout of the **`master`** branch of github.com/jmcorgan/fips (build against `master`, not a feature branch) carrying local patches (app-owned TUN, injectable `BleIo`, per-peer PSM discovery, macOS `BleIo`). Nothing builds without it. The Android Gradle build additionally reads `MYCO_FIPS_REPO_PATH` to emit a `patch.crates-io` override; `patch.crates-io` builds perturb `Cargo.lock`, so watch for a dirty lockfile after Android builds. Details: `docs/how-to/build.md` §4.
+The workspace depends on `fips` (package `fips-mesh`, in the fips workspace's `crates/fips`) as a **git dependency on upstream github.com/jmcorgan/fips, branch `feat/usb-transport`**, pinned by `Cargo.lock`. A local checkout at `reference/fips` (gitignored) is for development only: patch it in with a gitignored `.cargo/config.toml` (`[patch."https://github.com/jmcorgan/fips.git"]`), or `MYCO_FIPS_REPO_PATH` for the Android build. A patched build rewrites `Cargo.lock`; never commit that. Details: `docs/how-to/build.md` §4.
 
 ### Android constraints
 

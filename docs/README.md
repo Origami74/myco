@@ -167,7 +167,7 @@ and the `VpnService`. Start with [concepts.md](./design/core/concepts.md), then
 
 | Doc | Description |
 | --- | --- |
-| [build.md](./how-to/build.md) | Build the Rust core and the arm64 APK; the local `reference/fips` checkout. |
+| [build.md](./how-to/build.md) | Build the Rust core and the arm64 APK; the `fips` dependency and building against a local checkout. |
 | [run-two-device-demo.md](./how-to/run-two-device-demo.md) | Two phones, airplane mode: invite to a neighborhood, share an app, browse it offline. |
 | [publish.md](./how-to/publish.md) | Release to GitHub Releases and Zapstore. |
 | [exit-node-demo.md](./how-to/exit-node-demo.md) | Experimental: a BLE-only phone browsing the internet through a mesh exit node. |

@@ -10,18 +10,19 @@
 #   myco-napplet-runtime — NIP-5D napplet runtime: manifests, resolution, seams
 #   myco-cache   — shell-wide bounded event + blob cache (segmented LRU)
 #
-# `fips` is a LOCAL checkout of the fips repository under reference/fips
-# (gitignored). fips is a workspace: Myco depends on its `fips-mesh` package in
-# crates/fips, which brings `fips-core` (crates/fips-core) with it. See
-# docs/how-to/build.md.
+# `fips` comes from upstream (github.com/jmcorgan/fips, branch
+# `feat/usb-transport`), pinned to a commit by Cargo.lock. fips is a workspace:
+# Myco depends on its `fips-mesh` package in crates/fips, which brings
+# `fips-core` (crates/fips-core) with it. To build against a local checkout in
+# reference/fips (gitignored) instead, see docs/how-to/build.md §4.
 [workspace]
 resolver = "2"
 members = ["myco-core", "fips-host", "nsite-deck", "myco-relay", "myco-blossom", "myco-cache", "myco-napplet-runtime"]
-# `reference/fips` is a path dependency that lives inside the workspace root,
-# which would make it an implicit member: `--workspace` would then lint, test
-# and format fips itself. It is upstream code with its own warnings; keep it a
-# dependency only, so `cargo clippy --workspace -- -D warnings` can gate on
-# Myco's crates alone.
+# A local fips checkout patched in at `reference/fips` lives inside the
+# workspace root, which would make it an implicit member: `--workspace` would
+# then lint, test and format fips itself. It is upstream code with its own
+# warnings; keep it a dependency only, so `cargo clippy --workspace -- -D
+# warnings` can gate on Myco's crates alone.
 exclude = ["reference/fips"]
 
 [workspace.package]
@@ -33,7 +34,7 @@ repository = "https://github.com/Origami74/myco"
 [workspace.dependencies]
 # default-features = false drops desktop-only `ethernet` + `system-tun`; Myco is
 # mobile-first (Android now, iOS later) and provides any TUN itself (app-owned).
-fips = { package = "fips-mesh", path = "reference/fips/crates/fips", default-features = false }
+fips = { package = "fips-mesh", git = "https://github.com/jmcorgan/fips.git", branch = "feat/usb-transport", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"

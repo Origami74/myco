@@ -18,8 +18,6 @@ on:
       - 'v*.*.*'   # e.g. v0.1.0
 
 env:
-  FIPS_REPO: https://github.com/jmcorgan/fips.git
-  FIPS_REF: feat/usb-transport
   NDK_VERSION: 26.1.10909125
 
 jobs:
@@ -31,11 +29,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # `fips` is a gitignored local path dep (reference/fips). A fresh checkout
-      # has no `reference/` at all, so clone the fork branch into place.
-      - name: Fetch fips core
-        run: git clone --depth 1 --branch "$FIPS_REF" "$FIPS_REPO" reference/fips
-
+      # `fips` is a git dependency pinned by Cargo.lock; cargo fetches it.
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:

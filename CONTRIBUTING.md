@@ -17,8 +17,9 @@ an Android app and a Rust core, top to bottom:
   and Blossom blob store that serve an nsite's signed manifest and
   blobs over the mesh and in-app loopback.
 - **`nsite-deck`** (Rust) — nsite manifest / deck handling.
-- **`reference/fips`** — the embedded FIPS mesh node (BLE L2CAP CoC
-  transport, IPv6 ULA addressing), consumed as a path dependency.
+- **`fips`** — the embedded FIPS mesh node (BLE L2CAP CoC transport, IPv6
+  ULA addressing), a git dependency on upstream; a local checkout in
+  `reference/fips` can be patched in for development.
 
 Most non-trivial changes affect behavior that only shows up on a real
 device — or across two linked phones: neighborhood links, BLE/NFC

@@ -53,6 +53,8 @@ node_modules/
 
 # GSD planning artifacts stay local
 .planning/
+# A local fips checkout patched in for development (docs/how-to/build.md §4).
+.cargo/config.toml
 
 # Runtime state a stray run can drop into a crate dir — never commit a device key
 *.nsec

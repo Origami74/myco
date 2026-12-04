@@ -43,9 +43,14 @@ fun localFipsPackageDir(): java.io.File? {
     }
 }
 
+/** Where the workspace takes fips from (root Cargo.toml); what a patch replaces. */
+val fipsGitSource = "https://github.com/jmcorgan/fips.git"
+
 /**
- * Wire in a LOCAL `fips` checkout via `patch.crates-io`. Set MYCO_FIPS_REPO_PATH
- * to the fips repository. See docs/how-to/build.md §4.
+ * For local development only: build against the `fips` checkout at
+ * MYCO_FIPS_REPO_PATH instead of the upstream commit Cargo.lock pins, by
+ * patching the git source. Unset, the build uses upstream. See
+ * docs/how-to/build.md §4.
  */
 fun localFipsCargoConfigArgs(): List<String> {
     val fipsPkg = localFipsPackageDir() ?: return emptyList()
@@ -55,17 +60,25 @@ fun localFipsCargoConfigArgs(): List<String> {
         .firstOrNull { it.trim().startsWith("name") }
         ?.substringAfter('"')?.substringBefore('"')
         ?: "fips"
-    return listOf("--config", "patch.crates-io.$pkg.path=\"${fipsPkg.absolutePath}\"")
+    val patch = "patch.\"$fipsGitSource\""
+    val args = mutableListOf("--config", "$patch.$pkg.path=\"${fipsPkg.absolutePath}\"")
+    // fips-core comes from the same source, so it is patched beside it.
+    val core = fipsPkg.resolveSibling("fips-core")
+    if (core.resolve("Cargo.toml").isFile) {
+        args += listOf("--config", "$patch.fips-core.path=\"${core.absolutePath}\"")
+    }
+    return args
 }
 
 /**
- * Cargo features for `myco-core` that depend on what the local fips checkout
- * carries. `fips-multipath` (BLE as a backup path) needs the path roles of the
- * multi-path branch; detected from the checkout rather than asked for, so a
- * build against fips master — which has no roles — needs nothing set.
+ * Cargo features for `myco-core` that depend on what fips carries.
+ * `fips-multipath` (BLE as a backup path) needs the path roles of the
+ * multi-path branch. The upstream branch the workspace pins has them, so it is
+ * on by default; a local checkout is inspected instead, so one on fips master
+ * (no roles) needs nothing set.
  */
 fun mycoCoreFeatureArgs(): List<String> {
-    val fipsPkg = localFipsPackageDir() ?: return emptyList()
+    val fipsPkg = localFipsPackageDir() ?: return listOf("--features", "fips-multipath")
     val transportConfig = fipsPkg.resolve("src/config/transport.rs")
     val multipath = transportConfig.isFile && transportConfig.readText().contains("pub enum TransportRole")
     return if (multipath) listOf("--features", "fips-multipath") else emptyList()

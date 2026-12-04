@@ -34,10 +34,9 @@ it AGP downloads an `aapt2` that cannot run on NixOS.
 Both shells export `LIBCLANG_PATH` (bindgen, via fips's `rustables` dependency)
 and carry dbus, which fips's Linux BLE backend (bluer) needs to link
 `libdbus-sys`. Both default `MYCO_FIPS_REPO_PATH` to `reference/fips` when that
-checkout is present, warning when it is not (§4).
+checkout is present, which builds Android against it instead of upstream (§4).
 
-The flake deliberately has **no `packages` output** — `fips` is a gitignored
-path dependency, so a hermetic build is impossible; the flake provides the
+The flake deliberately has **no `packages` output** — the flake provides the
 toolchain and cargo/Gradle drive the build — and **no udev rules** (`adb` needs
 `programs.adb.enable = true` in the host NixOS config). It sets `allowUnfree`
 and `android_sdk.accept_license` in its own nixpkgs import. Pins live at the top
@@ -60,7 +59,7 @@ of `flake.nix`; keep them in sync with `android/app/build.gradle.kts`.
 ```sh
 export ANDROID_HOME="$HOME/Library/Android/sdk"          # macOS default
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
-export MYCO_FIPS_REPO_PATH="$PWD/reference/fips"         # §4
+# export MYCO_FIPS_REPO_PATH="$PWD/reference/fips"       # local fips only, §4
 ```
 
 ---
@@ -77,8 +76,8 @@ fips-pop/
   nsite-deck/                 the nsite host (Android-free)
   myco-relay/                 embedded Nostr relay
   myco-blossom/               embedded Blossom store
-  reference/fips/             LOCAL fips checkout — gitignored, required (§4)
-  Cargo.toml                  the workspace; excludes reference/fips
+  reference/fips/             optional local fips checkout — gitignored (§4)
+  Cargo.toml                  the workspace; fips from upstream git
   justfile                    test / build / install recipes
   flake.nix                   the toolchain
 ```
@@ -138,57 +137,55 @@ Required before a PR (per `CONTRIBUTING.md`): `cargo fmt --check`,
 
 ## 4. The `fips` dependency
 
-Myco depends on the upstream [`fips`](https://github.com/jmcorgan/fips)
-repository, checked out at `reference/fips` — a local, gitignored checkout.
-Nothing builds without it.
+Myco depends on upstream [`fips`](https://github.com/jmcorgan/fips), branch
+`feat/usb-transport`, as a git dependency. `Cargo.lock` pins the commit, so a
+fresh clone builds with nothing else checked out; `cargo update -p fips-mesh`
+moves the pin.
 
 fips is a workspace: the `fips-mesh` package (library `fips`) lives in
 `crates/fips`, and the protocol core it brings, `fips-core`, in
-`crates/fips-core`. Myco depends on `fips-mesh` by path:
+`crates/fips-core`:
 
 ```toml
 # Cargo.toml (workspace)
-fips = { package = "fips-mesh", path = "reference/fips/crates/fips", default-features = false }
-exclude = ["reference/fips"]      # its own warnings, not ours; clippy skips it
+fips = { package = "fips-mesh", git = "https://github.com/jmcorgan/fips.git", branch = "feat/usb-transport", default-features = false }
 ```
 
-A checkout from before the split (one crate at the root) no longer builds:
-update it to a commit with `crates/`. Types that moved to `fips-core`
-(`PeerIdentity`, `Ipv6Address`, `encode_nsec`) are reached as
-`fips::fips_core::identity::…`, and the node is given its identity with
-`Node::with_identity`, since fips's config no longer holds a key.
+Types that live in `fips-core` (`PeerIdentity`, `Ipv6Address`, `encode_nsec`)
+are reached as `fips::fips_core::identity::…`, and the node is given its
+identity with `Node::with_identity`.
 
-### Which branch
+### Building against a local checkout
 
-Build against **`master`** — that is what CI clones (`FIPS_REF: master` in
-`.github/workflows/ci.yml`). The checkout may carry local patches on top:
-the app-owned TUN, injectable `BleIo`, per-peer PSM discovery, the macOS
-`BleIo` — see [ble-interop.md](../design/fips/ble-interop.md) for what each is
-and which are upstream candidates.
+For development only, patch the git source with a checkout at `reference/fips`
+(gitignored). For cargo, a `.cargo/config.toml` (gitignored too):
 
-### `MYCO_FIPS_REPO_PATH` and the Gradle build
+```toml
+[patch."https://github.com/jmcorgan/fips.git"]
+fips-mesh = { path = "reference/fips/crates/fips" }
+fips-core = { path = "reference/fips/crates/fips-core" }
+```
 
-The Android build additionally reads `MYCO_FIPS_REPO_PATH` and emits a
-`--config patch.crates-io.<package>.path="…"` override for the `cargo ndk` call
-(`localFipsCargoConfigArgs()` in `build.gradle.kts`). The variable names the
-fips repository; the build uses its `crates/fips` package (or the root, in a
-checkout from before the split), with the package name read from that
-`Cargo.toml`. fips is published as `fips-mesh` (crates.io's
-`fips` is another crate); its library is still `fips`, which is why the
-workspace depends on it as `fips = { package = "fips-mesh", path = … }`. It refuses to build if
-the variable is set and does not point at a fips checkout. A `patch.crates-io`
-build perturbs `Cargo.lock`; if it comes back dirty after an Android build,
-`git checkout Cargo.lock`.
+For the Android build, set `MYCO_FIPS_REPO_PATH` to the checkout; Gradle
+passes the same patch to `cargo ndk` as `--config` flags
+(`localFipsCargoConfigArgs()` in `build.gradle.kts`). It refuses to build if
+the variable is set and does not point at a fips checkout. The nix shells set
+it whenever `reference/fips` exists.
+
+A patched build rewrites `Cargo.lock` to the local packages. Don't commit the
+lock from a patched build: `git checkout Cargo.lock`. Remove the patch before
+anything lands.
 
 ### Features that follow the checkout
 
 What a newer fips branch adds is read when present and absent otherwise — the
 `paths` array of `show_peers` needs no flag. The one thing that does not compile
 against `master` is the BLE transport's `role: backup` (path roles exist only on
-`feat/multi-path-switchover`), so it sits behind the **`fips-multipath`** Cargo
-feature. Gradle turns it on by itself when the checkout has `TransportRole`
-(`mycoCoreFeatureArgs()`); a manual `cargo ndk … build -p myco-core` against
-that branch wants `--features fips-multipath` added by hand. `state.multipathCore`
+the multi-path branches, `feat/usb-transport` among them), so it sits behind the
+**`fips-multipath`** Cargo feature. Gradle turns it on for the pinned upstream
+branch, and for a local checkout only when it has `TransportRole`
+(`mycoCoreFeatureArgs()`); a manual `cargo ndk … build -p myco-core` wants
+`--features fips-multipath` added by hand. `state.multipathCore`
 tells the radios which core they got.
 
 ### macOS dev build (host, not cross-compiled)

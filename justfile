@@ -4,7 +4,8 @@
 # and runs myco-core's identity/reducer tests, no Android toolchain required.
 #
 # Android: `just build` needs cargo-ndk, the Android SDK + NDK (API 29+), and
-# JDK 17. Set MYCO_FIPS_REPO_PATH to the local fips checkout (see §4).
+# JDK 17. fips comes from upstream git; MYCO_FIPS_REPO_PATH swaps in a local
+# checkout for development (see §4).
 
 android_dir := justfile_directory() / "android"
 jni_dir     := android_dir / "app/src/main/jniLibs/arm64-v8a"
