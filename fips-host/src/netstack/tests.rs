@@ -1056,9 +1056,12 @@ async fn only_the_stacks_own_identity_opens_sockets() {
     let (a, b) = pair(lossless);
     let listener = b.bind(me(&b), 4870).unwrap();
     let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4870)), listener.accept());
-    client.unwrap();
-    accepted.unwrap();
-    a.bind_udp(me(&a), 0).unwrap();
+    // Held open: a dropped socket closes asynchronously, which would race the
+    // socket count below.
+    let _client = client.unwrap();
+    let _accepted = accepted.unwrap();
+    let _udp = a.bind_udp(me(&a), 0).unwrap();
+    let sockets = a.socket_count();
 
     // B's identity on A's stack: the npub does not matter, the address does.
     let stranger = me(&b);
@@ -1070,5 +1073,5 @@ async fn only_the_stacks_own_identity_opens_sockets() {
     refused(a.connect(stranger, at(B, 4870)).await.unwrap_err());
     refused(a.bind_udp(stranger, 0).unwrap_err());
     refused(a.ping(stranger, B, WAIT).await.unwrap_err());
-    assert_eq!(a.socket_count(), 1, "a refused call takes no socket");
+    assert_eq!(a.socket_count(), sockets, "a refused call takes no socket");
 }
