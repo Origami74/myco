@@ -19,6 +19,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.os.Build
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.util.Log
@@ -172,6 +173,12 @@ class BleRadio(context: Context) {
     private val scanNoPsmAddrs = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var scanSummaryTask: ScheduledFuture<*>? = null
 
+    /** Re-arms a foreground scan every [SCAN_REFRESH_MINS]: Android quietly
+     *  downgrades a scan left running past 30 min (LOW_LATENCY → LOW_POWER on
+     *  13+, opportunistic on older stacks with no filter slots). One
+     *  startScan per 20 min is far below the ~5 per 30 s throttle. */
+    @Volatile private var scanRefreshTask: ScheduledFuture<*>? = null
+
     // Background mode (set from the service via ProcessLifecycleOwner): while the
     // app is not visible, discovery drops from LOW_LATENCY (~100% RX duty) to
     // LOW_POWER (~10% duty, 512ms/5120ms) with batched delivery — the single
@@ -210,6 +217,39 @@ class BleRadio(context: Context) {
      *  had peers to protect. Bounded by [SIGHTINGS_BEFORE_UNIDENTIFIED_PUSH] so
      *  a peer that never sends a scan response is still reported. */
     private val unidentifiedSightings = ConcurrentHashMap<String, Int>()
+
+    /** The [BluetoothDevice] each address last came back as from a scan, so a
+     *  dial keeps the address type (random, for every Myco phone) the scanner
+     *  saw. Rebuilding it from the string types it PUBLIC, which only works
+     *  while the stack still remembers the scan. Written on the scan
+     *  callback thread, read on [io]; pruned by [pruneScannedDevices]. */
+    private val scannedDevices = ConcurrentHashMap<String, ScannedDevice>()
+
+    private class ScannedDevice(val device: BluetoothDevice, @Volatile var seenMs: Long)
+
+    /** Keep [scannedDevices] bounded: drop addresses not seen for
+     *  [SCANNED_DEVICE_TTL_MS], and if it is still full, the stalest one. */
+    private fun pruneScannedDevices(now: Long) {
+        if (scannedDevices.size < MAX_SCANNED_DEVICES) return
+        scannedDevices.entries.removeIf { now - it.value.seenMs > SCANNED_DEVICE_TTL_MS }
+        if (scannedDevices.size >= MAX_SCANNED_DEVICES) {
+            scannedDevices.entries.minByOrNull { it.value.seenMs }?.let { scannedDevices.remove(it.key) }
+        }
+    }
+
+    /** The device to dial for [mac]: as the scanner returned it, else typed
+     *  RANDOM where the API allows (every Myco phone advertises from a
+     *  resolvable private address), else the legacy PUBLIC-typed lookup. */
+    @SuppressLint("NewApi")
+    private fun deviceFor(mac: String): BluetoothDevice? {
+        scannedDevices[mac]?.let { return it.device }
+        val a = adapter ?: return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            a.getRemoteLeDevice(mac, BluetoothDevice.ADDRESS_TYPE_RANDOM)
+        } else {
+            a.getRemoteDevice(mac)
+        }
+    }
 
     /** The node_addr prefix carried by this scan record, if it brought one. */
     private fun nodePrefixOf(result: ScanResult): String? =
@@ -404,7 +444,7 @@ class BleRadio(context: Context) {
         var adopted = false
         var watchdog: ScheduledFuture<*>? = null
         try {
-            val device = adapter?.getRemoteDevice(mac)
+            val device = deviceFor(mac)
                 ?: throw IOException("no adapter / bad addr $addr")
             val s = device.createInsecureL2capChannel(psm)
             sock = s
@@ -645,6 +685,16 @@ class BleRadio(context: Context) {
                     TimeUnit.SECONDS,
                 )
             }.getOrNull()
+            // Background scans are LOW_POWER already; nothing to lose there.
+            if (!backgroundMode) {
+                scanRefreshTask = runCatching {
+                    retryExec.schedule(
+                        { if (!stopped && scanCallback != null && !backgroundMode) startScanning() },
+                        SCAN_REFRESH_MINS,
+                        TimeUnit.MINUTES,
+                    )
+                }.getOrNull()
+            }
         } catch (e: Exception) {
             Log.e(TAG, "startScanning failed", e)
             scheduleScanRetry(-1)
@@ -654,6 +704,11 @@ class BleRadio(context: Context) {
     private fun handleScanResult(result: ScanResult, delivery: ScanBatchDelivery? = null) {
         scanRetries = 0 // a result proves scanning is live; reset backoff
         val addr = "$ADAPTER/${result.device.address}"
+        SystemClock.elapsedRealtime().let { now ->
+            if (scannedDevices.put(result.device.address, ScannedDevice(result.device, now)) == null) {
+                pruneScannedDevices(now)
+            }
+        }
         // PSM rides in the primary advert under the compact 16-bit UUID;
         // fall back to the legacy 128-bit-keyed service-data for any peer
         // still on the old scan-response layout.
@@ -844,6 +899,8 @@ class BleRadio(context: Context) {
         // "0 adverts" against a scanner nobody asked to be running.
         scanSummaryTask?.cancel(false)
         scanSummaryTask = null
+        scanRefreshTask?.cancel(false)
+        scanRefreshTask = null
         // Silence only means something while we are listening. A stopped
         // scanner has heard nothing by definition, and leaving the streak
         // standing would accuse the phone of a fault while the mesh is off.
@@ -880,6 +937,7 @@ class BleRadio(context: Context) {
         // blocked in the BT stack. Closing the socket is what releases it.
         dialing.values.toList().forEach { closeQuietly(it) }
         dialing.clear()
+        scannedDevices.clear()
         channels.keys.toList().forEach { closeChannel(it) }
         gatts.keys.toList().forEach { dropGatt(it) }
         io.shutdownNow()
@@ -1119,6 +1177,9 @@ class BleRadio(context: Context) {
          *  summary costs one line a window instead of several a second, short
          *  enough that a scanner going silent shows up while you are watching. */
         private const val SCAN_SUMMARY_SECS = 30L
+        private const val SCAN_REFRESH_MINS = 20L
+        private const val MAX_SCANNED_DEVICES = 256
+        private const val SCANNED_DEVICE_TTL_MS = 10 * 60 * 1000L
 
         /** Consecutive empty [SCAN_SUMMARY_SECS] windows before the radio is
          *  called deaf ([BleHealth.scannerConfirmedSilent]). Two, not one: a

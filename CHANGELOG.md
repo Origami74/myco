@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The local network lane survives losing one of two Wi-Fi networks.** On
   phones connected to two Wi-Fi networks at once, losing the one Myco used
   now moves it to the other instead of leaving it on the dead one.
+- **Steadier Bluetooth dials and discovery.** A phone now dials a neighbour
+  with the random address type its scanner saw, instead of a rebuilt public
+  one that could fail after a Bluetooth restart, and re-arms its foreground
+  scan every 20 minutes so Android does not quietly slow it down.
 
 ## [0.14.0] - 2026-12-03
 
