@@ -149,6 +149,14 @@ forever or take everyone's. The defaults (`fips_host::netstack::Config`):
   carries whole. The stack doesn't reassemble IPv6 fragments, so a node set
   below the FIPS default transport MTU, or a narrower path, still stalls
   large transfers from a peer. No path-MTU discovery.
+  - The likely narrow path is BLE. Each L2CAP channel reports the size Android
+    negotiated, and a link under about 1357 bytes (1280 plus FIPS's 77) carries
+    less than the IPv6 minimum. No Packet Too Big brings a sender below 1280,
+    so neither this stack nor an app on the VPN gets past it. Not measured on
+    devices yet.
+  - The fix is to clamp per destination, to the path MTU the node has learned.
+    fips keeps that table to itself (`path_mtu_lookup_*` is `pub(crate)`).
+    fips2go carries a fork hook for it (`Node::tun_packet_processor()`).
 - **No TIME-WAIT.** A closed socket is freed once its close completes. Ports
   rotate through several thousand before one is reused.
 
