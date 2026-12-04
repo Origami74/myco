@@ -24,7 +24,8 @@
 //! Where it is headed, so new FIPS plumbing lands here rather than in the app:
 //! the platform transports (BLE, Wi-Fi Aware, hotspot,
 //! USB), and finding a FIPS node another app on the device already runs and
-//! using it instead of starting one.
+//! using it instead of starting one. The open design questions, and what has
+//! been settled, are in `docs/open-questions.md` beside this crate.
 
 #[cfg(unix)]
 pub mod control;
