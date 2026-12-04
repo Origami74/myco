@@ -14,7 +14,8 @@
 //! - [`names`] — `<npub>.fips` names, resolved so the node can route the
 //!   first packet, and [`connect`], a TCP connection to `npub:port` on top.
 //! - [`control`] — a client for the node's control socket: peer state, and
-//!   peers the platform discovered.
+//!   peers the platform discovered; and [`control::StatusCache`], the node's
+//!   status in memory for readers that must not wait on it.
 //!
 //! Where it is headed, so new FIPS plumbing lands here rather than in the app:
 //! the platform transports (BLE, Wi-Fi Aware, hotspot,

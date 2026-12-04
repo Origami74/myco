@@ -12,7 +12,7 @@ use crate::identity_store;
 use crate::state::{
     AppState, BleAdvert, BlePeer, BleStatus, IdentityView, NodeStatus, WifiAwareStatus,
 };
-use fips_host::control::PeerView;
+use fips_host::control::{PeerView, Status, StatusCache};
 
 /// The node runs **several** UDP transport instances, not one, and everything
 /// below names them: one for the LAN/AP lane, and a fixed pool for Wi-Fi Aware.
@@ -163,7 +163,7 @@ pub(crate) fn aware_udp_slots(reported: Option<u8>) -> u8 {
         .clamp(1, AWARE_UDP_INSTANCES.len() as u8)
 }
 
-/// How often the peer view is refreshed from the node. With the UI's own
+/// How often the peer status cache asks the node. With the UI's own
 /// one-second poll of the core, a peer appears or vanishes within ~2 s.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const PEER_REFRESH: Duration = Duration::from_secs(1);
@@ -173,14 +173,15 @@ const PEER_REFRESH: Duration = Duration::from_secs(1);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const LIBRARY_RETRY_EVERY: Duration = Duration::from_secs(30);
 
-/// Consecutive failed `show_peers` queries before the peer feed is reported as
+/// Consecutive failed `show_peers` reads before the peer feed is reported as
 /// broken in [`AppState::error`].
 ///
 /// A failure on the first tick after `StartNode` is normal: fips binds the
 /// control socket *inside* `run_rx_loop`, which only begins after
 /// `node.start()` completes, so there is a startup window where the node is up
-/// and the socket is not yet accepting. Three ticks is ~24s — long past that
-/// window, and short enough to be visible while the fault is still on screen.
+/// and the socket is not yet accepting. Three reads at the 1 s poll is ~3 s:
+/// past that window, and short enough to be visible while the fault is still
+/// on screen.
 ///
 /// Shouting matters because the failure is otherwise invisible at every layer
 /// at once: the Dev tab's peer rows come from this same source so they read as
@@ -189,6 +190,19 @@ const LIBRARY_RETRY_EVERY: Duration = Duration::from_secs(30);
 /// reporting "discovering". A bind failure in fips only warns and lets its task
 /// exit; the node keeps running.
 const PEER_FEED_FAILURES_BEFORE_ERROR: u32 = 3;
+
+/// The banner line for a peer feed that has failed
+/// [`PEER_FEED_FAILURES_BEFORE_ERROR`] reads running; `None` below that.
+fn feed_failure_note(status: &Status) -> Option<String> {
+    if status.consecutive_failures < PEER_FEED_FAILURES_BEFORE_ERROR {
+        return None;
+    }
+    Some(format!(
+        "peer state unavailable ({} failed queries): {}",
+        status.consecutive_failures,
+        status.error.as_deref().unwrap_or_default()
+    ))
+}
 
 /// Empty the shell cache on the runtime rather than the caller's thread:
 /// deleting up to the whole blob budget must not hold the UI. Usage figures
@@ -204,16 +218,6 @@ fn spawn_clear_cache(rt: &tokio::runtime::Runtime, content: Arc<Content>) {
 /// How often the shell cache is tidied: expired events swept (here and in
 /// the local relay), evicted to budget, index snapshotted if it changed.
 const CACHE_UPKEEP_EVERY: Duration = Duration::from_secs(15 * 60);
-
-/// How the control-socket peer feed is doing. Written by the 8s tick (a
-/// detached task with no `&mut self`), read synchronously by `state()`.
-#[derive(Clone, Debug, Default)]
-struct PeerFeedHealth {
-    /// Failed queries since the last success. Reset to zero on any success.
-    consecutive_failures: u32,
-    /// The most recent failure's reason, for the error banner.
-    last_error: String,
-}
 
 /// The app runtime behind the FFI. Owns the device identity, a multi-thread
 /// Tokio runtime, and the embedded fips node. A `Mutex<AppRuntime>` is what the
@@ -258,8 +262,9 @@ pub struct AppRuntime {
     /// The embedded fips node and its lifecycle: start, a draining stop, and
     /// never a second node while the first one's transports are up.
     node_host: fips_host::node::NodeHost,
-    /// [`fips_host::node::NodeHost::live`], shared with the detached 8s tick
-    /// so it does not query a control socket that cannot exist yet.
+    /// [`fips_host::node::NodeHost::live`], shared with the background tasks
+    /// (the peer status feed among them) so they do not query a control
+    /// socket that cannot exist yet.
     node_live: Arc<AtomicBool>,
     /// The content layer (embedded relay + Blossom + gateway + Library). `None`
     /// only on a startup error (no valid data dir).
@@ -298,15 +303,13 @@ pub struct AppRuntime {
     /// NAP-INTENT default handlers, from settings — shared with the catalog
     /// so a default the user sets routes the very next invoke.
     intent_defaults: crate::intent::IntentDefaults,
-    /// Last peer snapshot the peer tick pulled off the control socket.
+    /// The node's peers as last read off the control socket, and whether the
+    /// reads work, so an unbound control socket surfaces as an error instead
+    /// of an empty room (see [`PEER_FEED_FAILURES_BEFORE_ERROR`]).
     ///
     /// `state()` runs on the FFI thread holding the reducer mutex and must
     /// never block, so it reads this cache rather than querying.
-    peer_cache: Arc<std::sync::Mutex<Vec<PeerView>>>,
-    /// Whether the peer feed is working, so an unbound control socket surfaces
-    /// as an error instead of an empty room. See
-    /// [`PEER_FEED_FAILURES_BEFORE_ERROR`].
-    peer_feed: Arc<std::sync::Mutex<PeerFeedHealth>>,
+    peer_status: StatusCache,
     /// Crash-surviving history for the BLE attempt log (D-13). Shared so the
     /// rate-limited flush can be spawned onto the tokio runtime rather than
     /// running on the FFI thread. `None` only on a startup error, in which case
@@ -467,19 +470,16 @@ impl AppRuntime {
             rt.handle().clone(),
         );
 
-        // Peer state now comes off the node's control socket, so the tick needs
-        // somewhere to publish it and somewhere to record whether the feed
-        // works at all. Both are read synchronously by `state()`.
-        let peer_cache: Arc<std::sync::Mutex<Vec<PeerView>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        let peer_feed: Arc<std::sync::Mutex<PeerFeedHealth>> =
-            Arc::new(std::sync::Mutex::new(PeerFeedHealth::default()));
+        // Peer state comes off the node's control socket into a status cache,
+        // which also records whether the feed works at all. `state()` reads it
+        // synchronously.
+        let peer_status = StatusCache::new();
         // Nearby reads who is in reach off the same snapshot, with the
         // radios' lane record to tell Wi-Fi Aware from plain UDP.
         link_service
             .nearby
             .set_direct(Arc::new(crate::neighbor::nearby::SnapshotPeers {
-                peers: peer_cache.clone(),
+                peers: peer_status.clone(),
                 lanes: Box::new(|| {
                     #[cfg(target_os = "android")]
                     {
@@ -607,56 +607,23 @@ impl AppRuntime {
             rt.spawn(public_nodes.clone().run(
                 control.clone(),
                 content.clone(),
-                peer_cache.clone(),
+                peer_status.clone(),
                 node_live.clone(),
             ));
 
-            // Peer state, every second. fips's control socket has no push, so
-            // this is a poll — but `show_peers` is answered from a published
-            // snapshot, off the node's rx loop, so it is cheap.
-            {
-                let peer_cache = peer_cache.clone();
-                let peer_feed = peer_feed.clone();
-                let node_live = node_live.clone();
-                let control = control.clone();
-                rt.spawn(async move {
-                    let mut tick = tokio::time::interval(PEER_REFRESH);
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    loop {
-                        tick.tick().await;
-                        // Nothing binds the socket until the node's rx loop is
-                        // up; querying before then would only manufacture
-                        // failures for the health counter to shout about.
-                        if !node_live.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        match control.show_peers().await {
-                            Ok(peers) => {
-                                *peer_cache.lock().unwrap() = peers;
-                                let mut health = peer_feed.lock().unwrap();
-                                health.consecutive_failures = 0;
-                                health.last_error.clear();
-                            }
-                            Err(e) => {
-                                // The last snapshot is deliberately kept:
-                                // stale peer rows plus a visible error beat
-                                // an empty list that reads as a quiet room.
-                                let mut health = peer_feed.lock().unwrap();
-                                health.consecutive_failures =
-                                    health.consecutive_failures.saturating_add(1);
-                                health.last_error = e.clone();
-                                let n = health.consecutive_failures;
-                                drop(health);
-                                tracing::warn!(
-                                    error = %e,
-                                    consecutive_failures = n,
-                                    "peer state query failed"
-                                );
-                            }
-                        }
-                    }
-                });
-            }
+            // Peer state, every second, into the cache `state()` reads.
+            // fips's control socket has no push yet, so this is a poll; but
+            // `show_peers` is answered from a published snapshot, off the
+            // node's rx loop, so it is cheap. Nothing binds the socket until
+            // the node's rx loop is up, so the feed asks only while the node
+            // is live: asking earlier would only manufacture failures for the
+            // health banner to shout about.
+            peer_status.poll(
+                rt.handle(),
+                control.clone(),
+                PEER_REFRESH,
+                Some(node_live.clone()),
+            );
 
             // Library sites and preinstalled napplets not here yet, retried
             // on their own slower cadence: a neighbor coming into reach, or
@@ -711,8 +678,7 @@ impl AppRuntime {
             node_host,
             node_live,
             content: Some(content),
-            peer_cache,
-            peer_feed,
+            peer_status,
             // Load once here; a missing file is an empty history, and an
             // unreadable one degrades to empty rather than failing the launch.
             attempt_store: Some(Arc::new(crate::attempt_store::AttemptStore::load(
@@ -880,8 +846,7 @@ impl AppRuntime {
             node_host: fips_host::node::NodeHost::new(Arc::new(MycoHooks)),
             node_live: Arc::new(AtomicBool::new(false)),
             content: None,
-            peer_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
-            peer_feed: Arc::new(std::sync::Mutex::new(PeerFeedHealth::default())),
+            peer_status: StatusCache::new(),
             // No valid data dir on this path, so there is nowhere to persist to.
             // Attempts still render live; they just do not survive a restart.
             attempt_store: None,
@@ -2862,8 +2827,7 @@ impl AppRuntime {
         self.node_host.stop();
         // The node is on its way out and must not be handed new peers to
         // dial, nor have its draining peer list read.
-        self.peer_cache.lock().unwrap().clear();
-        *self.peer_feed.lock().unwrap() = PeerFeedHealth::default();
+        self.peer_status.clear();
         self.node_status = "stopped".to_string();
     }
 
@@ -2893,11 +2857,11 @@ impl AppRuntime {
     }
 
     pub fn state(&self) -> AppState {
-        // Peers as of the last 8s tick. `state()` holds the reducer mutex on the
-        // FFI thread, so it must never query the control socket itself — a
-        // connect + write + read with a 5s timeout is not a drop-in for the
-        // lock-free snapshot read this replaces.
-        let peer_views: Vec<PeerView> = self.peer_cache.lock().unwrap().clone();
+        // Peers as of the status cache's last read. `state()` holds the
+        // reducer mutex on the FFI thread, so it must never query the control
+        // socket itself: a connect + write + read with a 5s timeout is not a
+        // drop-in for a read from memory.
+        let peer_views: Vec<PeerView> = self.peer_status.snapshot().peers.clone();
 
         let ble_peers: Vec<BlePeer> = peer_views
             .iter()
@@ -3086,20 +3050,15 @@ impl AppRuntime {
     /// `self.error` plus, once the peer feed has failed
     /// [`PEER_FEED_FAILURES_BEFORE_ERROR`] ticks running, a line saying so.
     ///
-    /// The tick is a detached task with no `&mut self`, so it cannot write
-    /// `self.error` itself; it records into a shared health slot and the banner
+    /// The feed is a detached task with no `&mut self`, so it cannot write
+    /// `self.error` itself; it records into the status cache and the banner
     /// is composed here. Without this the only symptom of an unbound control
     /// socket is an empty peer list, which is exactly what a room with no peers
     /// in it looks like.
     fn error_with_feed_health(&self) -> String {
-        let health = self.peer_feed.lock().unwrap();
-        if health.consecutive_failures < PEER_FEED_FAILURES_BEFORE_ERROR {
+        let Some(note) = feed_failure_note(&self.peer_status.snapshot()) else {
             return self.error.clone();
-        }
-        let note = format!(
-            "peer state unavailable ({} failed queries): {}",
-            health.consecutive_failures, health.last_error
-        );
+        };
         if self.error.is_empty() {
             note
         } else {
@@ -5004,17 +4963,36 @@ mod tests {
 
         assert!(rt.state().error.is_empty(), "healthy by default");
 
-        {
-            let mut health = rt.peer_feed.lock().unwrap();
-            health.consecutive_failures = PEER_FEED_FAILURES_BEFORE_ERROR - 1;
-            health.last_error = "connect: No such file or directory".to_string();
-        }
-        assert!(
-            rt.state().error.is_empty(),
+        let failing = |n| Status {
+            consecutive_failures: n,
+            error: Some("connect: No such file or directory".to_string()),
+            ..Status::default()
+        };
+        assert_eq!(
+            feed_failure_note(&failing(PEER_FEED_FAILURES_BEFORE_ERROR - 1)),
+            None,
             "a startup-window failure must not shout"
         );
+        assert!(feed_failure_note(&failing(PEER_FEED_FAILURES_BEFORE_ERROR)).is_some());
 
-        rt.peer_feed.lock().unwrap().consecutive_failures = PEER_FEED_FAILURES_BEFORE_ERROR;
+        // End to end: the runtime's cache fed from a control socket that is
+        // not there, as after a failed bind.
+        let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+        let missing = dir.join("no-such-control.sock");
+        rt.peer_status.poll(
+            tokio_rt.handle(),
+            fips_host::control::ControlClient::new(missing.to_str().unwrap()),
+            Duration::from_millis(10),
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rt.peer_status.snapshot().consecutive_failures < PEER_FEED_FAILURES_BEFORE_ERROR {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the feed never failed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let error = rt.state().error;
         assert!(
             error.contains("peer state unavailable"),

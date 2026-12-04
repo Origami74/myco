@@ -170,7 +170,7 @@ pub fn reach_of(peer: &fips_host::control::PeerView, lane: Option<&str>) -> Opti
 /// [`DirectPeers`] over the runtime's peer snapshot (`show_peers`, polled
 /// every second) and the radios' lane record.
 pub struct SnapshotPeers {
-    pub peers: Arc<Mutex<Vec<fips_host::control::PeerView>>>,
+    pub peers: fips_host::control::StatusCache,
     pub lanes: Box<dyn Fn() -> std::collections::HashMap<String, String> + Send + Sync>,
 }
 
@@ -178,8 +178,8 @@ impl DirectPeers for SnapshotPeers {
     fn direct(&self) -> Vec<DirectPeer> {
         let lanes = (self.lanes)();
         self.peers
-            .lock()
-            .unwrap()
+            .snapshot()
+            .peers
             .iter()
             .filter_map(|p| {
                 Some(DirectPeer {

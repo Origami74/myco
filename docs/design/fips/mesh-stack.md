@@ -181,6 +181,15 @@ once. Myco plugs its platform bridges in through `Hooks`. It also holds:
   peer, built on `names`.
 - `fips_host::control`: the control-socket client (peer state, and peers the
   platform found).
+- `fips_host::control::StatusCache`: the node's status in memory, for
+  readers that must not wait on the node (a UI or FFI thread). A background
+  task polls `show_peers` and publishes an immutable snapshot: the peers,
+  when they were read, and the last error, so "no peer feed" reads
+  differently from "no peers". `snapshot()` reads it from any thread;
+  `changed()` waits for the next change. It asks nothing while the node is
+  down, and stops when the last cache is dropped. When fips can push its
+  state over the control socket, a subscription replaces the poller behind
+  the same readers.
 
 Still to come:
 

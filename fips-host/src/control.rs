@@ -12,13 +12,16 @@
 //! client lives in fips's `src/bin/`, not its library, so it cannot be imported.
 //!
 //! **Never call this from the FFI thread.** A connect + write + read with a 5s
-//! timeout is not a substitute for a lock-free read: poll it from a background
-//! task and let the UI read a cached snapshot.
+//! timeout is not a substitute for a lock-free read: let [`StatusCache`] poll
+//! it from a background task, and read its snapshot.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 /// File name of the control socket inside the app-private data dir.
@@ -244,6 +247,171 @@ impl ControlClient {
         )
         .await
         .map(|_| ())
+    }
+}
+
+/// The node's state as a [`StatusCache`] last read it, and how reading it
+/// went.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// The node's peers as of [`Self::read_at`]. Kept through the failed
+    /// reads that follow, so a reader shows stale rows beside the
+    /// [`Self::error`] rather than an empty list that reads as a quiet room.
+    /// Empty before the first read, and while the node is down.
+    pub peers: Vec<PeerView>,
+    /// When [`Self::peers`] were read; `None` if they have not been since the
+    /// cache was made, cleared, or saw the node go down.
+    pub read_at: Option<Instant>,
+    /// When the cache last asked the node, answered or not.
+    pub asked_at: Option<Instant>,
+    /// Why the last read failed: the socket is not there yet, a timeout, an
+    /// error from the node. `None` once a read succeeds. This is what tells
+    /// "no peer feed" from "no peers".
+    pub error: Option<String>,
+    /// Failed reads since the last one that succeeded.
+    pub consecutive_failures: u32,
+}
+
+/// The node's status, held in memory for readers that must not wait on the
+/// node: a UI or FFI thread reads [`Self::snapshot`], an async task awaits
+/// [`Self::changed`].
+///
+/// Something has to feed it. Today that is [`Self::poll`]: a background task
+/// that asks the control socket every so often. When the node can push its
+/// state over the control socket, a subscription replaces the poller behind
+/// the same readers.
+///
+/// Cheap to clone; every clone reads the same status. The feed stops once
+/// the last clone is dropped.
+#[derive(Clone, Debug)]
+pub struct StatusCache {
+    tx: watch::Sender<Arc<Status>>,
+    rx: watch::Receiver<Arc<Status>>,
+}
+
+impl Default for StatusCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StatusCache {
+    /// An empty cache, with nothing feeding it yet.
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(Arc::new(Status::default()));
+        Self { tx, rx }
+    }
+
+    /// The status as last read. Never waits on the node: it clones an `Arc`
+    /// under a brief lock, so any thread may call it.
+    pub fn snapshot(&self) -> Arc<Status> {
+        self.rx.borrow().clone()
+    }
+
+    /// Wait until the status changes, then return it. A change is in the
+    /// peers, the error or the failure count; a read that finds all three as
+    /// they were only moves the timestamps, which [`Self::snapshot`] shows
+    /// but which do not wake this. Each clone keeps its own place, so two
+    /// clones each see every change.
+    pub async fn changed(&mut self) -> Arc<Status> {
+        // Never an error: `self` holds a sender, so the channel stays open.
+        let _ = self.rx.changed().await;
+        self.rx.borrow_and_update().clone()
+    }
+
+    /// Forget what was read, at once: for when the node is being stopped,
+    /// so nothing reads a draining node's peers until the feed notices.
+    pub fn clear(&self) {
+        self.tx.send_if_modified(|status| {
+            let was = **status != Status::default();
+            *status = Arc::new(Status::default());
+            was
+        });
+    }
+
+    /// Feed the cache from `client`'s `show_peers` every `every`, the first
+    /// time at once, on `handle`.
+    ///
+    /// `live`, when given, says whether a node is up (see
+    /// [`crate::node::NodeHost::live`]). While it reads false the feed asks
+    /// nothing and the cache is empty, with no error: a node that is down
+    /// has no control socket, and asking would only count failures. A socket
+    /// that is not there while the node is up (it binds a moment after the
+    /// node starts, and a failed bind only warns) is a failure like any
+    /// other, recorded and retried on the next round.
+    ///
+    /// One feed per cache: a second call starts a second poller.
+    pub fn poll(
+        &self,
+        handle: &tokio::runtime::Handle,
+        client: ControlClient,
+        every: Duration,
+        live: Option<Arc<AtomicBool>>,
+    ) {
+        handle.spawn(poll_feed(self.tx.clone(), client, every, live));
+    }
+}
+
+/// [`StatusCache::poll`]'s task. Ends once no cache is left to read it.
+async fn poll_feed(
+    tx: watch::Sender<Arc<Status>>,
+    client: ControlClient,
+    every: Duration,
+    live: Option<Arc<AtomicBool>>,
+) {
+    let up = || live.as_ref().is_none_or(|l| l.load(Ordering::Relaxed));
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tx.closed() => return,
+            _ = tick.tick() => {}
+        }
+        if !up() {
+            // The node is down: what was read was a node that is gone.
+            tx.send_if_modified(|status| {
+                let was = **status != Status::default();
+                *status = Arc::new(Status::default());
+                was
+            });
+            continue;
+        }
+        let read = tokio::select! {
+            _ = tx.closed() => return,
+            read = client.show_peers() => read,
+        };
+        if !up() {
+            continue; // went down while asking; the next round empties it
+        }
+        let now = Instant::now();
+        tx.send_if_modified(|status| {
+            let mut next = Status {
+                asked_at: Some(now),
+                ..(**status).clone()
+            };
+            match read {
+                Ok(peers) => {
+                    next.peers = peers;
+                    next.read_at = Some(now);
+                    next.error = None;
+                    next.consecutive_failures = 0;
+                }
+                Err(e) => {
+                    next.consecutive_failures = next.consecutive_failures.saturating_add(1);
+                    tracing::warn!(
+                        error = %e,
+                        consecutive_failures = next.consecutive_failures,
+                        "node status read failed"
+                    );
+                    next.error = Some(e);
+                }
+            }
+            let changed = next.peers != status.peers
+                || next.error != status.error
+                || next.consecutive_failures != status.consecutive_failures;
+            *status = Arc::new(next);
+            changed
+        });
     }
 }
 
@@ -537,5 +705,185 @@ mod tests {
             "/data/user/0/app.myco/files/fips-control.sock"
         );
         assert_eq!(socket_path("/tmp/"), "/tmp/fips-control.sock");
+    }
+
+    // --- StatusCache ---------------------------------------------------------
+
+    fn peers_json(npubs: &[&str]) -> String {
+        let rows: Vec<String> = npubs
+            .iter()
+            .map(|n| format!("{{\"npub\":\"{n}\",\"connectivity\":\"connected\"}}"))
+            .collect();
+        format!(
+            "{{\"status\":\"ok\",\"data\":{{\"peers\":[{}]}}}}\n",
+            rows.join(",")
+        )
+    }
+
+    /// A fake node's control socket: answers every request with whatever
+    /// `answer` holds at the time, and counts the requests.
+    fn serve_status(
+        path: std::path::PathBuf,
+        answer: Arc<std::sync::Mutex<String>>,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                asked.fetch_add(1, Ordering::Relaxed);
+                let (reader, mut writer) = tokio::io::split(stream);
+                let mut request = String::new();
+                let _ = BufReader::new(reader).read_line(&mut request).await;
+                let response = answer.lock().unwrap().clone();
+                let _ = writer.write_all(response.as_bytes()).await;
+                let _ = writer.flush().await;
+            }
+        })
+    }
+
+    async fn next(cache: &mut StatusCache) -> Arc<Status> {
+        tokio::time::timeout(Duration::from_secs(5), cache.changed())
+            .await
+            .expect("the status should change")
+    }
+
+    #[tokio::test]
+    async fn the_cache_reads_peers_at_once_and_follows_changes() {
+        let path = temp_socket("status-follow");
+        let answer = Arc::new(std::sync::Mutex::new(peers_json(&["npub1a"])));
+        let server = serve_status(path.clone(), answer.clone(), Arc::default());
+        let mut cache = StatusCache::new();
+        assert_eq!(*cache.snapshot(), Status::default(), "empty until read");
+
+        let client = ControlClient::new(path.to_str().unwrap());
+        // The first read comes at once, not an interval later.
+        cache.poll(
+            &tokio::runtime::Handle::current(),
+            client,
+            Duration::from_millis(100),
+            None,
+        );
+        let first = next(&mut cache).await;
+        assert_eq!(first.peers.len(), 1);
+        assert_eq!(first.peers[0].npub, "npub1a");
+        assert!(first.read_at.is_some());
+        assert_eq!(first.error, None);
+
+        *answer.lock().unwrap() = peers_json(&["npub1a", "npub1b"]);
+        let second = next(&mut cache).await;
+        assert_eq!(second.peers.len(), 2);
+        assert!(second.read_at > first.read_at);
+        assert_eq!(*cache.snapshot(), *second, "snapshot and changed agree");
+
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A socket that is not there is an error with no peers, not an empty
+    /// room; and once it appears, the cache picks it up without help.
+    #[tokio::test]
+    async fn a_missing_socket_is_an_error_and_is_retried() {
+        let path = temp_socket("status-missing");
+        let _ = std::fs::remove_file(&path);
+        let mut cache = StatusCache::new();
+        cache.poll(
+            &tokio::runtime::Handle::current(),
+            ControlClient::new(path.to_str().unwrap()),
+            Duration::from_millis(30),
+            None,
+        );
+        let failed = next(&mut cache).await;
+        assert!(failed.peers.is_empty());
+        assert_eq!(failed.read_at, None, "nothing was ever read");
+        assert!(failed.asked_at.is_some());
+        assert!(failed.error.as_deref().unwrap().starts_with("connect "));
+        assert_eq!(failed.consecutive_failures, 1);
+        let again = next(&mut cache).await;
+        assert_eq!(again.consecutive_failures, 2, "each round counts");
+
+        let server = serve_status(
+            path.clone(),
+            Arc::new(std::sync::Mutex::new(peers_json(&["npub1a"]))),
+            Arc::default(),
+        );
+        let healed = loop {
+            let status = next(&mut cache).await;
+            if status.error.is_none() {
+                break status;
+            }
+        };
+        assert_eq!(healed.peers.len(), 1);
+        assert_eq!(healed.consecutive_failures, 0);
+
+        // The socket going away again keeps the rows, beside the error.
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+        let broken = next(&mut cache).await;
+        assert!(broken.error.is_some());
+        assert_eq!(broken.peers.len(), 1, "stale rows are kept");
+    }
+
+    /// The feed asks once per interval, not in a loop; asks nothing while the
+    /// node is down, and empties the cache then; and stops with the cache.
+    #[tokio::test]
+    async fn the_feed_keeps_its_pace_and_stops_with_the_cache() {
+        let path = temp_socket("status-pace");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = serve_status(
+            path.clone(),
+            Arc::new(std::sync::Mutex::new(peers_json(&["npub1a"]))),
+            asked.clone(),
+        );
+        let live = Arc::new(AtomicBool::new(true));
+        let mut cache = StatusCache::new();
+        cache.poll(
+            &tokio::runtime::Handle::current(),
+            ControlClient::new(path.to_str().unwrap()),
+            Duration::from_millis(100),
+            Some(live.clone()),
+        );
+        next(&mut cache).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let n = asked.load(Ordering::Relaxed);
+        assert!((3..=7).contains(&n), "asked {n} times in ~0.5 s at 100 ms");
+        assert_eq!(cache.snapshot().peers.len(), 1);
+
+        live.store(false, Ordering::Relaxed);
+        let down = next(&mut cache).await;
+        assert_eq!(*down, Status::default(), "a down node has no status");
+        let before = asked.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            before,
+            "nothing asked while down"
+        );
+
+        live.store(true, Ordering::Relaxed);
+        assert_eq!(next(&mut cache).await.peers.len(), 1, "back when it is up");
+
+        drop(cache);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let after = asked.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(asked.load(Ordering::Relaxed), after, "the feed stopped");
+
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clear_empties_the_cache_at_once() {
+        let cache = StatusCache::new();
+        cache.tx.send_replace(Arc::new(Status {
+            peers: vec![PeerView::default()],
+            error: Some("x".into()),
+            ..Status::default()
+        }));
+        let reader = cache.clone();
+        cache.clear();
+        assert_eq!(*cache.snapshot(), Status::default());
+        assert!(reader.rx.has_changed().unwrap(), "clearing is a change");
     }
 }

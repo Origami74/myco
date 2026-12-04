@@ -932,7 +932,7 @@ impl PublicNodes {
         self: std::sync::Arc<Self>,
         control: fips_host::control::ControlClient,
         content: std::sync::Arc<crate::content::Content>,
-        peer_cache: std::sync::Arc<Mutex<Vec<PeerView>>>,
+        peer_status: fips_host::control::StatusCache,
         node_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         loop {
@@ -945,9 +945,9 @@ impl PublicNodes {
                 internet_down: content.internet_looks_down(),
                 node_live: node_live.load(std::sync::atomic::Ordering::Relaxed),
             };
-            let connected: HashSet<String> = peer_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            let connected: HashSet<String> = peer_status
+                .snapshot()
+                .peers
                 .iter()
                 .filter(|p| p.connected && !p.npub.is_empty())
                 .map(|p| p.npub.clone())
