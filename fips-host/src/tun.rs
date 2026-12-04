@@ -13,6 +13,8 @@
 //!   it takes what an app sends into the TUN: DNS to [`DNS_SENTINEL`] is
 //!   answered here, mesh packets go to the node, anything else to
 //!   [`Hooks::off_mesh`].
+//! - [`Firewall`] — what the bridge lets through to the TUN: replies to flows
+//!   the device's apps opened, and new flows only to allowlisted ports.
 //! - [`Pump`] — two native threads that read and write the TUN's fd, so no
 //!   packet crosses into the platform's runtime.
 //!
@@ -28,9 +30,11 @@ use tokio::sync::mpsc::Sender as MeshSender;
 use crate::netstack::Netstack;
 
 mod dns;
+mod firewall;
 mod pump;
 
 pub use dns::DNS_SENTINEL;
+pub use firewall::{Firewall, MAX_FLOWS, TCP_IDLE, UDP_IDLE};
 pub use pump::Pump;
 
 /// What the embedder decides about packets the bridge does not handle itself.
@@ -78,6 +82,8 @@ struct Inner {
     /// See [`Bridge::mss_ceiling`].
     max_mss: AtomicU16,
     netstack: OnceLock<Netstack>,
+    /// Filters what reaches the TUN; outlives the fd.
+    firewall: Firewall,
     /// Real resolvers for non-`.fips` queries.
     upstream: Mutex<Vec<SocketAddr>>,
 }
@@ -96,6 +102,7 @@ impl Bridge {
                 // minimum, less the IPv6 and TCP headers.
                 max_mss: AtomicU16::new(1220),
                 netstack: OnceLock::new(),
+                firewall: Firewall::new(),
                 upstream: Mutex::new(Vec::new()),
             }),
         }
@@ -127,7 +134,8 @@ impl Bridge {
         self.inner.max_mss.store(max_mss, Ordering::Relaxed);
     }
 
-    /// One packet from the node: the netstack's, the TUN's, or nobody's.
+    /// One packet from the node: the netstack's, the TUN's if the firewall
+    /// lets it through, or nobody's.
     fn inbound(&self, mut packet: Vec<u8>) {
         // Whichever end terminates the flow, so a peer that does not clamp
         // its own SYN is still sent segments that fit.
@@ -140,6 +148,9 @@ impl Bridge {
             None => packet,
         };
         if !self.inner.attached.load(Ordering::Relaxed) {
+            return;
+        }
+        if !self.inner.firewall.allow_inbound(&packet) {
             return;
         }
         let _ = self.inner.to_tun_tx.send(packet);
@@ -161,7 +172,8 @@ impl Bridge {
     }
 
     /// app → mesh: a packet read from the TUN fd. DNS to the sentinel is
-    /// answered here; a mesh packet is clamped and sent to the node; anything
+    /// answered here; a mesh packet opens or refreshes its flow in the
+    /// [`Firewall`], is clamped and sent to the node; anything
     /// else goes to [`Hooks::off_mesh`]. False only when a mesh packet found
     /// no node or a full queue.
     pub fn send_packet(&self, mut packet: Vec<u8>) -> bool {
@@ -174,6 +186,7 @@ impl Bridge {
             self.inner.hooks.off_mesh(packet);
             return true; // consumed = carried or dropped
         }
+        self.inner.firewall.note_outbound(&packet);
         self.clamp_mss(&mut packet, Direction::Outbound);
         self.to_mesh(packet)
     }
@@ -187,6 +200,11 @@ impl Bridge {
     /// earlier set. The platform supplies them from the network underneath.
     pub fn set_upstream_dns(&self, servers: Vec<SocketAddr>) {
         *self.inner.upstream.lock().unwrap() = servers;
+    }
+
+    /// The firewall in front of the TUN, to allowlist ports on.
+    pub fn firewall(&self) -> &Firewall {
+        &self.inner.firewall
     }
 
     pub(crate) fn set_attached(&self, attached: bool) {
@@ -257,6 +275,23 @@ mod tests {
         p
     }
 
+    const APP: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const PEER: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    /// A UDP packet with an 8-byte header and no payload.
+    fn udp(src: [u8; 16], sport: u16, dst: [u8; 16], dport: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 48];
+        p[0] = 0x60;
+        p[5] = 8; // payload length
+        p[6] = 17;
+        p[8..24].copy_from_slice(&src);
+        p[24..40].copy_from_slice(&dst);
+        p[40..42].copy_from_slice(&sport.to_be_bytes());
+        p[42..44].copy_from_slice(&dport.to_be_bytes());
+        p[45] = 8;
+        p
+    }
+
     struct Collect(std::sync::mpsc::Sender<Vec<u8>>);
     impl Hooks for Collect {
         fn off_mesh(&self, packet: Vec<u8>) {
@@ -285,12 +320,15 @@ mod tests {
         assert!(out_rx.try_recv().is_err()); // …but nothing reached the mesh
         assert_eq!(off_rx.try_recv().unwrap(), public);
 
-        // mesh → app: a packet the node writes inbound is pulled by next_packet.
-        in_tx.send(vec![0x60, 1, 2, 3]).unwrap();
-        assert_eq!(
-            bridge.next_packet(Duration::from_millis(200)),
-            Some(vec![0x60, 1, 2, 3])
-        );
+        // mesh → app: an answer to a flow an app opened is pulled by
+        // next_packet; a packet opening a new flow is not.
+        let request = udp(APP, 40000, PEER, 7000);
+        assert!(bridge.send_packet(request.clone()));
+        assert_eq!(out_rx.recv().await.unwrap(), request);
+        in_tx.send(udp(PEER, 7001, APP, 40000)).unwrap();
+        let reply = udp(PEER, 7000, APP, 40000);
+        in_tx.send(reply.clone()).unwrap();
+        assert_eq!(bridge.next_packet(Duration::from_millis(200)), Some(reply));
 
         // A local packet wakes a waiting reader at once rather than after the
         // node channel's timeout — an exit's TCP depends on it.
@@ -310,10 +348,19 @@ mod tests {
         // Nothing pending → timeout.
         assert_eq!(bridge.next_packet(Duration::from_millis(20)), None);
 
+        // An allowlisted port takes new flows.
+        bridge.firewall().set_allowed_ports(&[8080]);
+        let new_flow = udp(PEER, 7000, APP, 8080);
+        in_tx.send(new_flow.clone()).unwrap();
+        assert_eq!(
+            bridge.next_packet(Duration::from_millis(200)),
+            Some(new_flow)
+        );
+
         // With no TUN attached, an inbound packet the netstack does not claim
         // is dropped, not queued.
         bridge.set_attached(false);
-        in_tx.send(vec![0x60, 7]).unwrap();
+        in_tx.send(udp(PEER, 7000, APP, 40000)).unwrap();
         assert_eq!(bridge.next_packet(Duration::from_millis(200)), None);
     }
 

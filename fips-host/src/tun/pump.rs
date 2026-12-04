@@ -784,11 +784,23 @@ mod tests {
         );
     }
 
+    /// UDP from `[::]:0` to `[fd00::]:0`, tagged in its last byte.
     fn mesh_packet(tag: u8) -> Vec<u8> {
         let mut p = vec![0u8; 60];
         p[0] = 0x60; // IPv6
+        p[6] = 17; // UDP
         p[24] = 0xfd; // dst in fd00::/8
         p[59] = tag;
+        p
+    }
+
+    /// `packet` coming back: addresses and ports swapped.
+    fn reply_to(packet: &[u8]) -> Vec<u8> {
+        let mut p = packet.to_vec();
+        p[8..24].copy_from_slice(&packet[24..40]);
+        p[24..40].copy_from_slice(&packet[8..24]);
+        p[40..42].copy_from_slice(&packet[42..44]);
+        p[42..44].copy_from_slice(&packet[40..42]);
         p
     }
 
@@ -819,14 +831,15 @@ mod tests {
             assert_eq!(got[59], tag);
         }
 
-        // Mesh → TUN.
-        in_tx.send(mesh_packet(9)).unwrap();
+        // Mesh → TUN: an answer to the flow sent above.
+        let reply = reply_to(&mesh_packet(9));
+        in_tx.send(reply.clone()).unwrap();
         theirs
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut buf = [0u8; 128];
         let n = theirs.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n], &mesh_packet(9)[..]);
+        assert_eq!(&buf[..n], &reply[..]);
 
         // A restart: the new tunnel carries traffic, and the old pump lets its
         // descriptor go (its far end sees the peer gone).
