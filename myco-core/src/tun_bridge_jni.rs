@@ -27,6 +27,32 @@ pub extern "system" fn Java_app_myco_core_NativeCore_tunStartPump(
     JNI_TRUE
 }
 
+/// Kotlin → Rust: move the pump onto the TUN `fd` of a tunnel just
+/// re-established to change its routes, keeping the bridge, its queue and the
+/// firewall's flows (see [`fips_host::tun::Pump::swap`]). Ownership passes
+/// here, as with `tunStartPump`. True once the old fd is no longer used, so
+/// Kotlin may close the old tunnel; false when the old pump did not stop in
+/// time, and is now stopped, or `fd` is not a descriptor: Kotlin then starts
+/// the pump afresh. Blocks for at most two seconds.
+#[no_mangle]
+pub extern "system" fn Java_app_myco_core_NativeCore_tunSwapPump(
+    _env: JNIEnv,
+    _class: JClass,
+    fd: jint,
+) -> jboolean {
+    if fd < 0 {
+        return JNI_FALSE;
+    }
+    // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
+    match crate::tun_bridge::pump().swap(unsafe { OwnedFd::from_raw_fd(fd) }) {
+        Ok(()) => JNI_TRUE,
+        Err(e) => {
+            tracing::warn!(error = %e, "TUN swap failed; Kotlin restarts the pump");
+            JNI_FALSE
+        }
+    }
+}
+
 /// Kotlin → Rust: stop the TUN pump. Returns at once; the pump closes its
 /// descriptor within a quarter second.
 #[no_mangle]

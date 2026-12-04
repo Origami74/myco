@@ -16,6 +16,13 @@
 //! socket allocation fails, the reader falls back to a timed wait. The writer
 //! keeps its queue timeout; receiver-lock contention and writing can delay
 //! retirement beyond that timeout. Each thread releases its fd share on exit.
+//!
+//! [`Pump::swap`] moves the pump onto a new fd: the platform re-establishes
+//! its tunnel to change routes or allowed apps, and hands over the new fd. The
+//! old reader and writer are stopped and waited for, then a new pair starts on
+//! the new fd. The bridge, its queue and the firewall's flows carry on, so
+//! packets queued meanwhile are written to the new fd and apps' flows survive.
+//! (After fips2go's `Pump::swap_fd`, github.com/fr34aky/fips2go.)
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -45,16 +52,55 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+/// Holds the next writer that takes a packet: it reports on the first
+/// channel, then waits on the second. A writer that cannot stop, on demand.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static WRITE_GATE: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
+    Mutex::new(None);
+
 /// How long a write that finds the TUN queue full waits for room before the
 /// packet is dropped, as a full TUN queue drops it anyway.
 const WRITE_WAIT_MS: i32 = 50;
+
+/// How long [`Pump::swap`] waits for the old reader and writer. They stop at
+/// once unless a write is blocked; past this the swap fails, and the platform
+/// falls back to stopping the pump and starting it on the new fd.
+const SWAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One generation's cancellation state. Closing the retained socket endpoint
 /// produces persistent POLLHUP at the reader, with no blocking write or lost wake.
 struct PumpStop {
     running: Arc<AtomicBool>,
     _wake: Option<UnixStream>,
+    /// One message from each thread as it exits, after it let go of the fd.
+    done: std::sync::mpsc::Receiver<()>,
 }
+
+/// Sends its thread's exit to [`PumpStop::done`] when dropped.
+struct Done(std::sync::mpsc::Sender<()>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Why [`Pump::swap`] did not move the pump.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwapError {
+    /// The old reader or writer did not stop within the swap's timeout. The
+    /// pump is stopped; start it on the new fd.
+    Stuck,
+}
+
+impl std::fmt::Display for SwapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the TUN pump's old reader or writer did not stop for the swap")
+    }
+}
+
+impl std::error::Error for SwapError {}
 
 impl Drop for PumpStop {
     fn drop(&mut self) {
@@ -85,6 +131,46 @@ impl Pump {
         // joins or packet waits here that could block a lifecycle caller.
         let mut active = self.running.lock().unwrap_or_else(|e| e.into_inner());
         drop(active.take());
+        *active = Some(self.spawn_generation(fd));
+        self.bridge.set_attached(true);
+        tracing::info!("native TUN pump started");
+    }
+
+    /// Move the pump onto `fd`, a new tunnel the platform established to
+    /// replace the one being pumped, without a gap in the bridge: its queue,
+    /// the firewall's flows and the node are untouched. Waits up to
+    /// [`SWAP_TIMEOUT`] for the old reader and writer to stop; once this
+    /// returns `Ok`, the old fd is no longer used and the caller may close
+    /// it. With no pump running, starts one.
+    ///
+    /// On [`SwapError::Stuck`] the pump is left stopped, `fd` is closed, and
+    /// the caller starts the pump afresh.
+    pub fn swap(&self, fd: OwnedFd) -> Result<(), SwapError> {
+        let mut active = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut old) = active.take() {
+            old.running.store(false, Ordering::Relaxed);
+            // Closing it wakes the reader.
+            drop(old._wake.take());
+            // An empty packet wakes a writer waiting on the queue; writers skip it.
+            self.bridge.push_local(Vec::new());
+            let deadline = std::time::Instant::now() + SWAP_TIMEOUT;
+            for _ in 0..2 {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if old.done.recv_timeout(left).is_err() {
+                    self.bridge.set_attached(false);
+                    tracing::warn!("TUN pump swap: the old reader or writer did not stop");
+                    return Err(SwapError::Stuck);
+                }
+            }
+        }
+        *active = Some(self.spawn_generation(fd));
+        self.bridge.set_attached(true);
+        tracing::info!("native TUN pump moved to a new tunnel");
+        Ok(())
+    }
+
+    /// Start a reader and a writer on `fd`.
+    fn spawn_generation(&self, fd: OwnedFd) -> PumpStop {
         let (wake, cancel) = match UnixStream::pair() {
             Ok((wake, cancel)) => (Some(wake), Some(cancel)),
             Err(e) => {
@@ -95,16 +181,33 @@ impl Pump {
             }
         };
         let running = Arc::new(AtomicBool::new(true));
+        let (done_tx, done) = std::sync::mpsc::channel();
         let fd = Arc::new(fd);
         spawn("fips-tun-read", {
-            let (fd, running, bridge) =
-                (Arc::clone(&fd), Arc::clone(&running), self.bridge.clone());
-            move || read_loop(&bridge, &fd, &running, cancel.as_ref())
+            let (fd, running, bridge, done) = (
+                Arc::clone(&fd),
+                Arc::clone(&running),
+                self.bridge.clone(),
+                Done(done_tx.clone()),
+            );
+            move || {
+                let _done = done;
+                let fd = fd; // released before `_done` reports
+                read_loop(&bridge, &fd, &running, cancel.as_ref());
+            }
         });
         spawn("fips-tun-write", {
-            let (fd, running, bridge) =
-                (Arc::clone(&fd), Arc::clone(&running), self.bridge.clone());
-            move || write_loop(&bridge, &fd, &running)
+            let (fd, running, bridge, done) = (
+                Arc::clone(&fd),
+                Arc::clone(&running),
+                self.bridge.clone(),
+                Done(done_tx),
+            );
+            move || {
+                let _done = done;
+                let fd = fd;
+                write_loop(&bridge, &fd, &running);
+            }
         });
         #[cfg(test)]
         BEFORE_PUBLISH.with(|hook| {
@@ -112,12 +215,11 @@ impl Pump {
                 hook();
             }
         });
-        *active = Some(PumpStop {
+        PumpStop {
             running,
             _wake: wake,
-        });
-        self.bridge.set_attached(true);
-        tracing::info!("native TUN pump started");
+            done,
+        }
     }
 
     /// Stop the running pump, if any. Returns at once and wakes the reader. The
@@ -236,14 +338,34 @@ fn read_loop(bridge: &Bridge, fd: &OwnedFd, running: &AtomicBool, cancel: Option
     }
 }
 
-/// Mesh → TUN: write each packet the node delivers.
+/// Mesh → TUN: write each packet the node delivers. A packet taken off the
+/// queue after this generation was retired is handed back to the bridge, for
+/// the next writer to write first.
 fn write_loop(bridge: &Bridge, fd: &OwnedFd, running: &AtomicBool) {
     let raw = fd.as_raw_fd();
+    if let Some(packet) = bridge.take_held() {
+        if !write_packet(raw, &packet) {
+            return;
+        }
+    }
     while running.load(Ordering::Relaxed) {
-        if let Some(packet) = bridge.next_packet(Duration::from_millis(POLL_MS as u64)) {
-            if !write_packet(raw, &packet) {
-                return;
-            }
+        let Some(packet) = bridge.next_packet(Duration::from_millis(POLL_MS as u64)) else {
+            continue;
+        };
+        if packet.is_empty() {
+            continue; // a swap's wake-up
+        }
+        #[cfg(test)]
+        if let Some((entered, release)) = WRITE_GATE.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        if !running.load(Ordering::Relaxed) {
+            bridge.hold(packet);
+            return;
+        }
+        if !write_packet(raw, &packet) {
+            return;
         }
     }
 }
@@ -619,6 +741,7 @@ mod tests {
         let stop = PumpStop {
             running: running.clone(),
             _wake: Some(wake),
+            done: std::sync::mpsc::channel().1,
         };
         let initial = READ_WAITS.load(Ordering::Relaxed);
         let bridge = bridge.clone();
@@ -768,6 +891,7 @@ mod tests {
         let stop = PumpStop {
             running: running.clone(),
             _wake: Some(wake),
+            done: std::sync::mpsc::channel().1,
         };
         let bridge = bridge.clone();
         let reader = std::thread::spawn(move || {
@@ -865,5 +989,130 @@ mod tests {
         pump.stop();
         // Observe retirement, not an assumed timeout, before releasing TEST_LOCK.
         join_threads();
+    }
+
+    /// Receive one datagram on `far`, the platform's end of a tunnel.
+    fn recv_on(far: &UnixDatagram) -> Vec<u8> {
+        far.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 128];
+        let n = far.recv(&mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    /// A swap moves both directions to the new tunnel, lets go of the old fd
+    /// before it returns, and keeps the flows the firewall knows: an answer to
+    /// a flow opened through the old tunnel arrives on the new one.
+    #[tokio::test]
+    async fn a_swap_moves_traffic_to_the_new_tunnel_and_keeps_flows() {
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let (bridge, pump) = (&scope.bridge, &*scope.pump);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        bridge.install(out_tx, in_rx, 1143);
+
+        let (old, old_far) = UnixDatagram::pair().unwrap();
+        old.set_nonblocking(true).unwrap();
+        pump.start(OwnedFd::from(old));
+        old_far.send(&mesh_packet(1)).unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent, mesh_packet(1));
+
+        let (new, new_far) = UnixDatagram::pair().unwrap();
+        new.set_nonblocking(true).unwrap();
+        assert_eq!(pump.swap(OwnedFd::from(new)), Ok(()));
+        // Both old threads are gone and the old fd with them, already.
+        assert!(
+            old_far.send(&mesh_packet(2)).is_err(),
+            "the old tunnel's fd outlived the swap"
+        );
+        assert!(bridge.inner.attached.load(Ordering::Relaxed));
+
+        let reply = reply_to(&mesh_packet(1));
+        in_tx.send(reply.clone()).unwrap();
+        assert_eq!(recv_on(&new_far), reply);
+        new_far.send(&mesh_packet(3)).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, mesh_packet(3));
+
+        pump.stop();
+        join_threads();
+    }
+
+    /// Swapping with nothing running is a start.
+    #[tokio::test]
+    async fn a_swap_with_no_pump_starts_one() {
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let (bridge, pump) = (&scope.bridge, &*scope.pump);
+        let (ours, far) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        assert_eq!(pump.swap(OwnedFd::from(ours)), Ok(()));
+        bridge.push_local(mesh_packet(4));
+        assert_eq!(recv_on(&far), mesh_packet(4));
+        pump.stop();
+        join_threads();
+    }
+
+    /// A packet a retired writer took off the queue is the next writer's
+    /// first; the empty wake-up a swap queues is never written.
+    #[tokio::test]
+    async fn a_held_packet_is_written_first_and_wake_ups_never() {
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let (bridge, pump) = (&scope.bridge, &*scope.pump);
+        bridge.hold(mesh_packet(5));
+        bridge.push_local(Vec::new());
+        bridge.push_local(mesh_packet(6));
+        let (ours, far) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        pump.start(OwnedFd::from(ours));
+        assert_eq!(recv_on(&far), mesh_packet(5));
+        assert_eq!(recv_on(&far), mesh_packet(6));
+        pump.stop();
+        join_threads();
+    }
+
+    /// A writer that cannot stop fails the swap within its timeout, leaving
+    /// the pump stopped for the platform to start afresh.
+    #[tokio::test]
+    async fn a_swap_whose_writer_is_stuck_fails_and_leaves_the_pump_stopped() {
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let (bridge, pump) = (&scope.bridge, &*scope.pump);
+        let (old, old_far) = UnixDatagram::pair().unwrap();
+        old.set_nonblocking(true).unwrap();
+        pump.start(OwnedFd::from(old));
+        // Hold the writer with a packet in hand.
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        *WRITE_GATE.lock().unwrap() = Some((entered_tx, release_rx));
+        bridge.push_local(mesh_packet(1));
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (new, new_far) = UnixDatagram::pair().unwrap();
+        new.set_nonblocking(true).unwrap();
+        let before = std::time::Instant::now();
+        assert_eq!(pump.swap(OwnedFd::from(new)), Err(SwapError::Stuck));
+        let took = before.elapsed();
+        drop(release);
+        assert!(
+            took >= SWAP_TIMEOUT && took < SWAP_TIMEOUT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(pump.running.lock().unwrap().is_none());
+        assert!(!bridge.inner.attached.load(Ordering::Relaxed));
+        assert!(new_far.send(&mesh_packet(1)).is_err(), "the new fd leaked");
+        // Released, the retired writer hands its packet back rather than
+        // writing it to the old tunnel.
+        join_threads();
+        assert_eq!(bridge.take_held(), Some(mesh_packet(1)));
+        old_far.set_nonblocking(true).unwrap();
+        assert!(old_far.recv(&mut [0u8; 128]).is_err());
     }
 }

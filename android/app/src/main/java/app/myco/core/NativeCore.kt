@@ -282,6 +282,13 @@ internal object NativeCore {
      *  mesh itself. Replaces any pump already running. */
     external fun tunStartPump(fd: Int): Boolean
 
+    /** Move the running pump onto a re-established tunnel's descriptor (same
+     *  ownership rule as [tunStartPump]), keeping the core's queue and the
+     *  firewall's flows. True once the old descriptor is no longer used, so the
+     *  old tunnel may be closed; false means the pump is stopped and must be
+     *  started afresh with [tunStartPump]. Blocks for at most two seconds. */
+    external fun tunSwapPump(fd: Int): Boolean
+
     /** Stop the native TUN pump; it closes its descriptor within a quarter second. */
     external fun tunStopPump()
 }

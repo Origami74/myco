@@ -35,7 +35,7 @@ mod pump;
 
 pub use dns::DNS_SENTINEL;
 pub use firewall::{Firewall, MAX_FLOWS, TCP_IDLE, UDP_IDLE};
-pub use pump::Pump;
+pub use pump::{Pump, SwapError};
 
 /// What the embedder decides about packets the bridge does not handle itself.
 pub trait Hooks: Send + Sync + 'static {
@@ -84,6 +84,8 @@ struct Inner {
     netstack: OnceLock<Netstack>,
     /// Filters what reaches the TUN; outlives the fd.
     firewall: Firewall,
+    /// A packet a retired writer took off the queue, for the next to write.
+    held: Mutex<Option<Vec<u8>>>,
     /// Real resolvers for non-`.fips` queries.
     upstream: Mutex<Vec<SocketAddr>>,
 }
@@ -103,6 +105,7 @@ impl Bridge {
                 max_mss: AtomicU16::new(1220),
                 netstack: OnceLock::new(),
                 firewall: Firewall::new(),
+                held: Mutex::new(None),
                 upstream: Mutex::new(Vec::new()),
             }),
         }
@@ -205,6 +208,18 @@ impl Bridge {
     /// The firewall in front of the TUN, to allowlist ports on.
     pub fn firewall(&self) -> &Firewall {
         &self.inner.firewall
+    }
+
+    pub(crate) fn hold(&self, packet: Vec<u8>) {
+        *self.inner.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(packet);
+    }
+
+    pub(crate) fn take_held(&self) -> Option<Vec<u8>> {
+        self.inner
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub(crate) fn set_attached(&self, attached: bool) {

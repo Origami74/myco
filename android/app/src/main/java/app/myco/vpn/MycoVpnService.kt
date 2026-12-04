@@ -102,15 +102,18 @@ class MycoVpnService : VpnService() {
 
         // Already up on this exact config — nothing to do. A changed one (the
         // user set or cleared the exit, or IPv6 appeared/vanished underneath)
-        // tears down and re-establishes.
-        if (running.get()) {
+        // re-establishes: Android fixes a tunnel's routes at establish(), so a
+        // new tunnel is built *first* and the native pump moved onto it, then
+        // the old one closed (see handOver). The node, the core's queue and
+        // the firewall's flows carry on; apps see no gap.
+        val reconfig = running.get()
+        if (reconfig) {
             if (ula == curUla && mtuHint == curMtu && exitProxy == curExit &&
                 claimIpv6 == curClaimIpv6
             ) {
                 return
             }
             Log.i(TAG, "reconfiguring TUN (exit='$exitProxy', claimIpv6=$claimIpv6)")
-            teardown()
         }
         startForegroundCompat()
 
@@ -121,20 +124,21 @@ class MycoVpnService : VpnService() {
         val mtu = if (mtuHint in 1280..1500) mtuHint else 1280
 
         // In exit mode, stand the loopback relay up first — we need its port to
-        // advertise the proxy below.
+        // advertise the proxy below. A reconfig with the same exit keeps the
+        // running relay; a new one replaces it once the new tunnel is up.
         val exit = parseExit(exitProxy, if (socks) 1080 else 8080)
-        val relayPort: Int = if (exit != null && !socks) {
-            val r = try {
+        val oldRelay = relay
+        val newRelay: ExitRelay? = when {
+            reconfig && exitProxy == curExit -> oldRelay
+            exit != null && !socks -> try {
                 ExitRelay(exit.first, exit.second).also { it.start() }
             } catch (t: Throwable) {
                 Log.e(TAG, "exit relay failed to start", t)
                 null
             }
-            relay = r
-            r?.localPort ?: -1
-        } else {
-            -1
+            else -> null
         }
+        val relayPort: Int = newRelay?.localPort ?: -1
 
         // The fd stays non-blocking (establish()'s default): the native pump waits
         // on it with poll() and a timeout. See myco-core's tun_pump for why neither a spin
@@ -186,15 +190,6 @@ class MycoVpnService : VpnService() {
         } catch (e: Exception) {
             Log.w(TAG, "addDnsServer($DNS_SENTINEL) failed", e)
         }
-        // The sentinel is the *only* resolver we advertise. Listing the real
-        // ones alongside it does not work: the OS is free to send a `.fips`
-        // query to any server in the list, and a real resolver denies it
-        // authoritatively — so mesh names resolve or not depending on which
-        // server was picked. Instead the core relays every non-`.fips` query to
-        // these itself (see dns_intercept), keeping one answer for one question.
-        NativeCore.setUpstreamDns(
-            underlyingDnsServers(claimIpv6).joinToString(",") { it.hostAddress ?: "" },
-        )
         if (relayPort > 0) {
             // Point every app's web traffic at the loopback relay, which carries
             // it to the exit's proxy over the mesh. Proxied requests go to
@@ -220,6 +215,12 @@ class MycoVpnService : VpnService() {
         if (pfd == null) {
             Log.e(TAG, "establish() returned null — VPN not consented or Builder rejected (ula=$ula)")
             establishFailedAt = android.os.SystemClock.elapsedRealtime()
+            if (newRelay !== oldRelay) newRelay?.close()
+            if (reconfig) {
+                // The live tunnel is untouched; keep it rather than lose the mesh.
+                Log.e(TAG, "keeping the current tunnel")
+                return
+            }
             relay?.close()
             relay = null
             android.widget.Toast.makeText(
@@ -231,6 +232,15 @@ class MycoVpnService : VpnService() {
             stopSelf()
             return
         }
+        // The sentinel is the *only* resolver we advertise. Listing the real
+        // ones alongside it does not work: the OS is free to send a `.fips`
+        // query to any server in the list, and a real resolver denies it
+        // authoritatively — so mesh names resolve or not depending on which
+        // server was picked. Instead the core relays every non-`.fips` query to
+        // these itself (see fips_host::tun), keeping one answer for one question.
+        NativeCore.setUpstreamDns(
+            underlyingDnsServers(claimIpv6).joinToString(",") { it.hostAddress ?: "" },
+        )
         NativeCore.setSocksExit(
             if (socks && exit != null) {
                 val (h, p) = exit
@@ -239,7 +249,10 @@ class MycoVpnService : VpnService() {
                 ""
             },
         )
+        val previous = tun
         tun = pfd
+        if (newRelay !== oldRelay) oldRelay?.close()
+        relay = newRelay
         curUla = ula
         curMtu = mtuHint
         curExit = exitProxy
@@ -249,9 +262,7 @@ class MycoVpnService : VpnService() {
         watchUnderlyingNetworks()
         // The core pumps a duplicate; `tun` stays ours, and closing it is what
         // takes the interface down.
-        val pumping = runCatching { NativeCore.tunStartPump(pfd.dup().detachFd()) }
-            .onFailure { Log.e(TAG, "could not start the native TUN pump", it) }
-            .getOrDefault(false)
+        val pumping = if (previous != null) handOver(pfd, previous) else startPump(pfd)
         if (!pumping) Log.e(TAG, "native TUN pump not running; mesh traffic will not flow")
         Log.i(
             TAG,
@@ -260,6 +271,35 @@ class MycoVpnService : VpnService() {
                 "${if (relayPort > 0) ", exit on" else ""}" +
                 "${if (socks) ", socks exit on" else ""})",
         )
+    }
+
+    /** Start the native pump on a duplicate of [pfd]. */
+    private fun startPump(pfd: ParcelFileDescriptor): Boolean =
+        runCatching { NativeCore.tunStartPump(pfd.dup().detachFd()) }
+            .onFailure { Log.e(TAG, "could not start the native TUN pump", it) }
+            .getOrDefault(false)
+
+    /**
+     * Move the native pump from [previous] onto [next], a tunnel just
+     * established to replace it, then close [previous] — in that order, so the
+     * core never reads a closed tunnel and the mesh never goes down. If the
+     * core cannot move it (its old threads did not stop in time), fall back to
+     * what a reconfig used to do: stop the pump, close the old tunnel, start
+     * the pump on the new one.
+     */
+    private fun handOver(next: ParcelFileDescriptor, previous: ParcelFileDescriptor): Boolean {
+        val swapped = runCatching { NativeCore.tunSwapPump(next.dup().detachFd()) }
+            .onFailure { Log.w(TAG, "could not move the native TUN pump", it) }
+            .getOrDefault(false)
+        if (!swapped) {
+            Log.w(TAG, "TUN swap failed; restarting the native pump")
+            NativeCore.tunStopPump()
+        }
+        try {
+            previous.close()
+        } catch (_: Exception) {
+        }
+        return swapped || startPump(next)
     }
 
     /**
@@ -273,10 +313,9 @@ class MycoVpnService : VpnService() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             private fun recheck() {
                 if (!running.get()) return
-                // A reconfig clears the live config while it re-establishes; a
-                // callback landing in that window must not drive startTun with
-                // an empty ULA, which would take the "nothing to serve" branch
-                // and stopSelf() the whole tunnel.
+                // A callback landing while the tunnel is being torn down must
+                // not drive startTun with an empty ULA, which would take the
+                // "nothing to serve" branch and stopSelf() the whole tunnel.
                 val ula = curUla
                 if (ula.isEmpty()) return
                 // Only the `::/0` decision depends on the networks underneath,
@@ -373,7 +412,7 @@ class MycoVpnService : VpnService() {
         }
     }
 
-    /** Tear the tun + relay down without stopping the service (used on reconfig). */
+    /** Tear the tun + relay down without stopping the service. */
     private fun teardown() {
         running.set(false)
         NativeCore.tunStopPump()
@@ -394,7 +433,7 @@ class MycoVpnService : VpnService() {
 
     private fun stopTun() {
         val wasRunning = running.get()
-        // Only here, not in teardown(): a reconfig tears down from inside the
+        // Only here, not in teardown(): a reconfig runs from inside the
         // network callback, which must not unregister itself mid-dispatch.
         unwatchUnderlyingNetworks()
         teardown()
