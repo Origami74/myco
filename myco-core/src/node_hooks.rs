@@ -14,7 +14,7 @@ impl Hooks for MycoHooks {
         // the IPv6+TCP headers — same as the system-TUN path's max_mss.
         let max_mss = node.effective_ipv6_mtu().saturating_sub(60);
         let (tun_outbound_tx, tun_inbound_rx) = node.enable_app_owned_tun();
-        crate::tun_bridge::install(tun_outbound_tx, tun_inbound_rx, max_mss);
+        crate::tun_bridge::bridge().install(tun_outbound_tx, tun_inbound_rx, max_mss);
         // Let Android learn each UDP transport's raw fd once it opens, so
         // every lane can pin its own socket to its own local-only network
         // (the Wi-Fi Aware NDP, the `!FIPS` AP) — otherwise handshake

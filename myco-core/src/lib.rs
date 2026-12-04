@@ -120,15 +120,12 @@ mod update_gate;
 // through a system TUN.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod mesh_net;
-// The bridge is pumped only by the Android VpnService (via tun_bridge_jni) and
-// installed only on Android, so its fns read as dead on the host build.
+// Myco's fips_host::tun bridge and pump. Pumped only by the Android
+// VpnService (via tun_bridge_jni) and installed only on Android, so its fns
+// read as dead on the host build.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod tun_bridge;
-// Reads and writes the VpnService's TUN fd natively, feeding `tun_bridge`.
-// Started by the Android VpnService (via tun_bridge_jni).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-mod tun_pump;
-// System-wide `.fips` DNS interception; driven by the TUN pump on Android.
+// `.fips` URLs for Myco's own dials, rewritten to mesh literals.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod dns_intercept;
 // Full-tunnel exit: non-mesh TCP from the TUN, carried to a SOCKS5 proxy on a

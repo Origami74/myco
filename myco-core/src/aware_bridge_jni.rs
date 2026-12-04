@@ -173,7 +173,7 @@ pub extern "system" fn Java_app_myco_core_NativeCore_setUpstreamDns(
                 .or_else(|| s.parse::<std::net::IpAddr>().ok().map(|ip| (ip, 53).into()))
         })
         .collect();
-    crate::dns_intercept::set_upstream(parsed);
+    crate::tun_bridge::bridge().set_upstream_dns(parsed);
 }
 
 /// Rust → Kotlin: the raw socket fd of the UDP transport carrying `lane`, once

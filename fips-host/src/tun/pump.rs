@@ -1,28 +1,29 @@
-//! Native TUN pump: moves IPv6 packets between the VpnService's TUN fd and the
-//! node without crossing into the JVM per packet.
+//! Native TUN pump: moves IPv6 packets between a TUN fd and the [`Bridge`]
+//! without crossing into the platform's runtime per packet.
 //!
-//! The VpnService used to pump the fd from two Kotlin threads, calling into
-//! Rust once per packet (`tunSendPacket` / `tunNextPacket`), each call copying
-//! the packet byte by byte between Java and Rust arrays. At ~10k packets/s
-//! over a USB link that cost ~55 µs per packet delivered and ~75 µs per packet
-//! sent — the writer thread alone was at 60% of a core, a ceiling for every
-//! lane, not just USB. Now Kotlin hands over a duplicate of the fd once
-//! ([`start`]) and two native threads read and write it directly, through the
-//! same [`crate::tun_bridge`] entry points.
+//! Myco's VpnService used to pump the fd from two Kotlin threads, calling into
+//! Rust once per packet, each call copying the packet byte by byte between
+//! Java and Rust arrays. At ~10k packets/s over a USB link that cost ~55 µs
+//! per packet delivered and ~75 µs per packet sent — the writer thread alone
+//! was at 60% of a core. Now the platform hands over a duplicate of the fd
+//! once ([`Pump::start`]) and two native threads read and write it directly,
+//! through [`Bridge::send_packet`] and [`Bridge::next_packet`].
 //!
-//! The fd is non-blocking (`establish()`'s default). Closing it does not wake a
-//! blocked reader, so each generation has a private cancellation socket. The
-//! reader polls both descriptors indefinitely; stop closes the socket's peer,
-//! waking the reader even if it has not entered poll yet. If socket allocation
-//! fails, the reader falls back to the old timed wait. The writer retains its
-//! old queue timeout; receiver-lock contention and writing can delay retirement
-//! beyond that timeout. Each thread releases its fd share on exit.
+//! The fd is non-blocking (Android `establish()`'s default). Closing it does
+//! not wake a blocked reader, so each generation has a private cancellation
+//! socket. The reader polls both descriptors indefinitely; stop closes the
+//! socket's peer, waking the reader even if it has not entered poll yet. If
+//! socket allocation fails, the reader falls back to a timed wait. The writer
+//! keeps its queue timeout; receiver-lock contention and writing can delay
+//! retirement beyond that timeout. Each thread releases its fd share on exit.
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use super::Bridge;
 
 /// Bridge receive timeout and fallback reader poll timeout, not a retirement
 /// bound: acquiring the bridge receiver mutex can take additional time.
@@ -62,57 +63,73 @@ impl Drop for PumpStop {
     }
 }
 
-static RUNNING: Mutex<Option<PumpStop>> = Mutex::new(None);
-
-/// Start pumping `fd`, replacing any pump already running. Takes ownership:
-/// the descriptor is closed when both threads have stopped.
-pub(crate) fn start(fd: OwnedFd) {
-    // Serialize publication with stop/replacement, not thread retirement: no
-    // joins or packet waits here that could block a lifecycle caller.
-    let mut active = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    drop(active.take());
-    let (wake, cancel) = match UnixStream::pair() {
-        Ok((wake, cancel)) => (Some(wake), Some(cancel)),
-        Err(e) => {
-            // Keep the existing start/JNI contract and forwarding available
-            // under fd pressure; only the idle optimization is unavailable.
-            tracing::warn!(error = %e, "TUN reader cancellation unavailable; using timed wait");
-            (None, None)
-        }
-    };
-    let running = Arc::new(AtomicBool::new(true));
-    let fd = Arc::new(fd);
-    spawn("myco-tun-read", {
-        let (fd, running) = (Arc::clone(&fd), Arc::clone(&running));
-        move || read_loop(&fd, &running, cancel.as_ref())
-    });
-    spawn("myco-tun-write", {
-        let (fd, running) = (Arc::clone(&fd), Arc::clone(&running));
-        move || write_loop(&fd, &running)
-    });
-    #[cfg(test)]
-    BEFORE_PUBLISH.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().take() {
-            hook();
-        }
-    });
-    *active = Some(PumpStop {
-        running,
-        _wake: wake,
-    });
-    crate::tun_bridge::set_tun_attached(true);
-    tracing::info!("native TUN pump started");
+/// Reads and writes one TUN fd at a time for a [`Bridge`]. See the
+/// [module docs](self).
+pub struct Pump {
+    bridge: Bridge,
+    running: Mutex<Option<PumpStop>>,
 }
 
-/// Stop the running pump, if any. Returns at once and wakes the reader. The
-/// writer retains its queue timeout and the fallback reader its poll timeout;
-/// neither this call nor [`POLL_MS`] guarantees full descriptor retirement.
-pub(crate) fn stop() {
-    let mut active = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pump) = active.take() {
-        drop(pump);
-        crate::tun_bridge::set_tun_attached(false);
-        tracing::info!("native TUN pump stopping");
+impl Pump {
+    pub fn new(bridge: Bridge) -> Self {
+        Self {
+            bridge,
+            running: Mutex::new(None),
+        }
+    }
+
+    /// Start pumping `fd`, replacing any pump already running. Takes
+    /// ownership: the descriptor is closed when both threads have stopped.
+    pub fn start(&self, fd: OwnedFd) {
+        // Serialize publication with stop/replacement, not thread retirement: no
+        // joins or packet waits here that could block a lifecycle caller.
+        let mut active = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        drop(active.take());
+        let (wake, cancel) = match UnixStream::pair() {
+            Ok((wake, cancel)) => (Some(wake), Some(cancel)),
+            Err(e) => {
+                // Keep start and forwarding available under fd pressure; only
+                // the idle optimization is unavailable.
+                tracing::warn!(error = %e, "TUN reader cancellation unavailable; using timed wait");
+                (None, None)
+            }
+        };
+        let running = Arc::new(AtomicBool::new(true));
+        let fd = Arc::new(fd);
+        spawn("fips-tun-read", {
+            let (fd, running, bridge) =
+                (Arc::clone(&fd), Arc::clone(&running), self.bridge.clone());
+            move || read_loop(&bridge, &fd, &running, cancel.as_ref())
+        });
+        spawn("fips-tun-write", {
+            let (fd, running, bridge) =
+                (Arc::clone(&fd), Arc::clone(&running), self.bridge.clone());
+            move || write_loop(&bridge, &fd, &running)
+        });
+        #[cfg(test)]
+        BEFORE_PUBLISH.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        *active = Some(PumpStop {
+            running,
+            _wake: wake,
+        });
+        self.bridge.set_attached(true);
+        tracing::info!("native TUN pump started");
+    }
+
+    /// Stop the running pump, if any. Returns at once and wakes the reader. The
+    /// writer keeps its queue timeout and the fallback reader its poll timeout;
+    /// neither this call nor [`POLL_MS`] guarantees full descriptor retirement.
+    pub fn stop(&self) {
+        let mut active = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pump) = active.take() {
+            drop(pump);
+            self.bridge.set_attached(false);
+            tracing::info!("native TUN pump stopping");
+        }
     }
 }
 
@@ -174,7 +191,7 @@ fn wait(fd: RawFd, events: libc::c_short, timeout_ms: i32, cancel: Option<RawFd>
 
 /// TUN → mesh: wait for packets, then read every one that is queued before
 /// waiting again.
-fn read_loop(fd: &OwnedFd, running: &AtomicBool, cancel: Option<&UnixStream>) {
+fn read_loop(bridge: &Bridge, fd: &OwnedFd, running: &AtomicBool, cancel: Option<&UnixStream>) {
     #[cfg(test)]
     let _exit = tests::ReadExit;
     let raw = fd.as_raw_fd();
@@ -198,7 +215,7 @@ fn read_loop(fd: &OwnedFd, running: &AtomicBool, cancel: Option<&UnixStream>) {
             // SAFETY: reads at most `buf.len()` bytes into `buf`.
             let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
-                crate::tun_bridge::send_packet(buf[..n as usize].to_vec());
+                bridge.send_packet(buf[..n as usize].to_vec());
                 #[cfg(test)]
                 AFTER_READ.with(|hook| {
                     if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -220,11 +237,10 @@ fn read_loop(fd: &OwnedFd, running: &AtomicBool, cancel: Option<&UnixStream>) {
 }
 
 /// Mesh → TUN: write each packet the node delivers.
-fn write_loop(fd: &OwnedFd, running: &AtomicBool) {
+fn write_loop(bridge: &Bridge, fd: &OwnedFd, running: &AtomicBool) {
     let raw = fd.as_raw_fd();
     while running.load(Ordering::Relaxed) {
-        if let Some(packet) = crate::tun_bridge::next_packet(Duration::from_millis(POLL_MS as u64))
-        {
+        if let Some(packet) = bridge.next_packet(Duration::from_millis(POLL_MS as u64)) {
             if !write_packet(raw, &packet) {
                 return;
             }
@@ -305,15 +321,24 @@ mod tests {
         }
     }
 
+    /// Serialises the tests that count reader waits and exits or collect
+    /// worker threads, which are process-wide.
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     // Declare after TEST_LOCK so even panic teardown retires every generation
-    // before the bridge can be replaced by another test. Watchdog drops last.
+    // before another test starts counting. Watchdog drops last.
     struct PumpScope {
+        bridge: Bridge,
+        pump: Arc<Pump>,
         _watchdog: Watchdog,
     }
 
     impl PumpScope {
         fn new() -> Self {
+            let bridge = Bridge::new(crate::tun::NoHooks);
             Self {
+                pump: Arc::new(Pump::new(bridge.clone())),
+                bridge,
                 _watchdog: Watchdog::new(),
             }
         }
@@ -321,7 +346,7 @@ mod tests {
 
     impl Drop for PumpScope {
         fn drop(&mut self) {
-            stop();
+            self.pump.stop();
             join_threads();
         }
     }
@@ -332,7 +357,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let _serial = runtime.block_on(crate::tun_bridge::TEST_LOCK.lock());
+        let _serial = runtime.block_on(TEST_LOCK.lock());
         let (release1, wait1) = std::sync::mpsc::channel();
         let (release2, wait2) = std::sync::mpsc::channel();
         THREADS.lock().unwrap().extend([
@@ -380,9 +405,10 @@ mod tests {
 
     #[tokio::test]
     async fn stop_overlapping_start_retires_the_unpublished_reader() {
-        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
-        let _pump = PumpScope::new();
-        stop();
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let pump = &*scope.pump;
+        pump.stop();
         join_threads();
         let exits = READ_EXITS.load(Ordering::Relaxed);
         let waits = READ_WAITS.load(Ordering::Relaxed);
@@ -390,6 +416,7 @@ mod tests {
         ours.set_nonblocking(true).unwrap();
         let (entered, paused) = std::sync::mpsc::channel();
         let (release, resume) = std::sync::mpsc::channel();
+        let starting = Arc::clone(&scope.pump);
         let starter = std::thread::spawn(move || {
             BEFORE_PUBLISH.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
@@ -397,7 +424,7 @@ mod tests {
                     resume.recv().unwrap();
                 }));
             });
-            start(ours.into());
+            starting.start(ours.into());
         });
         paused.recv_timeout(Duration::from_secs(2)).unwrap();
         // The real reader is waiting, but its cancellation owner is not yet
@@ -405,9 +432,10 @@ mod tests {
         await_count(&READ_WAITS, waits + 1);
         let (attempted, attempting) = std::sync::mpsc::channel();
         let (done, finished) = std::sync::mpsc::channel();
+        let stopping = Arc::clone(&scope.pump);
         let stopper = std::thread::spawn(move || {
             attempted.send(()).unwrap();
-            stop();
+            stopping.stop();
             done.send(()).unwrap();
         });
         attempting.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -415,10 +443,10 @@ mod tests {
         release.send(()).unwrap();
         starter.join().unwrap();
         stopper.join().unwrap();
-        let left_running = RUNNING.lock().unwrap().is_some();
+        let left_running = pump.running.lock().unwrap().is_some();
         // Clean up even the split-lock counterfactual before asserting. Do not
         // let a failing regression leave workers using another test's bridge.
-        stop();
+        pump.stop();
         join_threads();
         assert!(
             !returned_before_publication,
@@ -462,12 +490,13 @@ mod tests {
             }
             return;
         }
-        let _pump = PumpScope::new();
+        let scope = PumpScope::new();
+        let (bridge, pump) = (&scope.bridge, &*scope.pump);
         // RLIMIT_NOFILE is process-global: use a child so parallel tests and
         // their existing bridge threads cannot be affected.
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
         let (_in_tx, in_rx) = std::sync::mpsc::channel();
-        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        bridge.install(out_tx, in_rx, 1143);
         let (ours, peer) = UnixDatagram::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         let mut limit = libc::rlimit {
@@ -499,9 +528,16 @@ mod tests {
             unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &exhausted) },
             0
         );
-        start(ours.into());
+        pump.start(ours.into());
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-        assert!(RUNNING.lock().unwrap().as_ref().unwrap()._wake.is_none());
+        assert!(pump
+            .running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            ._wake
+            .is_none());
         peer.send(&mesh_packet(4)).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -515,14 +551,14 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        stop();
+        pump.stop();
         await_count(&READ_EXITS, 1);
         join_threads();
         assert!(
             peer.send(&mesh_packet(4)).is_err(),
             "fallback leaked the TUN fd"
         );
-        stop();
+        pump.stop();
     }
 
     #[test]
@@ -542,16 +578,17 @@ mod tests {
 
     #[tokio::test]
     async fn idle_reader_cancels_promptly_without_waiting_for_the_writer() {
-        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
-        let _pump = PumpScope::new();
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let pump = &*scope.pump;
         let (ours, _peer) = UnixDatagram::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         let waits = READ_WAITS.load(Ordering::Relaxed);
         let exits = READ_EXITS.load(Ordering::Relaxed);
-        start(ours.into());
+        pump.start(ours.into());
         await_count(&READ_WAITS, waits + 1);
         let before = std::time::Instant::now();
-        stop();
+        pump.stop();
         await_count(&READ_EXITS, exits + 1);
         let elapsed = before.elapsed();
         join_threads();
@@ -566,11 +603,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn queued_burst_is_drained_in_order_with_one_poll() {
-        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
-        let _pump = PumpScope::new();
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let (bridge, pump) = (&scope.bridge, &*scope.pump);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(256);
         let (_in_tx, in_rx) = std::sync::mpsc::channel();
-        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        bridge.install(out_tx, in_rx, 1143);
         let (ours, peer) = UnixDatagram::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         for tag in 0..128 {
@@ -583,6 +621,7 @@ mod tests {
             _wake: Some(wake),
         };
         let initial = READ_WAITS.load(Ordering::Relaxed);
+        let bridge = bridge.clone();
         let reader = std::thread::spawn(move || {
             let mut count = 0;
             let mut stop = Some(stop);
@@ -594,7 +633,7 @@ mod tests {
                     }
                 }))
             });
-            read_loop(&ours.into(), &running, Some(&cancel));
+            read_loop(&bridge, &ours.into(), &running, Some(&cancel));
         });
         THREADS.lock().unwrap().push(reader);
         join_threads();
@@ -612,18 +651,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn repeated_restarts_retire_the_reader_under_continuous_load() {
-        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
-        let _pump = PumpScope::new();
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let (bridge, pump) = (&scope.bridge, &*scope.pump);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(65536);
         let (_in_tx, in_rx) = std::sync::mpsc::channel();
-        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        bridge.install(out_tx, in_rx, 1143);
         let mut worst = Duration::ZERO;
         let mut received = 0;
         for _ in 0..12 {
             let (ours, peer) = UnixDatagram::pair().unwrap();
             ours.set_nonblocking(true).unwrap();
             peer.set_nonblocking(true).unwrap();
-            start(ours.into());
+            pump.start(ours.into());
             let feeding = Arc::new(AtomicBool::new(true));
             let sender = {
                 let feeding = feeding.clone();
@@ -654,7 +694,7 @@ mod tests {
             let (new, peer) = UnixDatagram::pair().unwrap();
             new.set_nonblocking(true).unwrap();
             let before = std::time::Instant::now();
-            start(new.into());
+            pump.start(new.into());
             await_count(&READ_EXITS, exits + 1);
             worst = worst.max(before.elapsed());
             feeding.store(false, Ordering::Relaxed);
@@ -668,7 +708,7 @@ mod tests {
                     .unwrap(),
                 mesh_packet(9)
             );
-            stop();
+            pump.stop();
             await_count(&READ_EXITS, exits + 2);
             join_threads();
         }
@@ -683,14 +723,15 @@ mod tests {
 
     #[tokio::test]
     async fn idle_reader_has_no_periodic_wakeups() {
-        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
-        let _pump = PumpScope::new();
-        stop();
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let pump = &*scope.pump;
+        pump.stop();
         join_threads();
         READ_WAITS.store(0, Ordering::Relaxed);
         let (ours, _peer) = UnixDatagram::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
-        start(ours.into());
+        pump.start(ours.into());
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while READ_WAITS.load(Ordering::Relaxed) == 0 {
             assert!(
@@ -701,7 +742,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(3 * POLL_MS as u64));
         let waits = READ_WAITS.load(Ordering::Relaxed);
-        stop();
+        pump.stop();
         join_threads();
         assert_eq!(
             waits, 1,
@@ -711,11 +752,12 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_stops_a_reader_before_draining_the_remaining_queue() {
-        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
-        let _pump = PumpScope::new();
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let bridge = &scope.bridge;
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
         let (_in_tx, in_rx) = std::sync::mpsc::channel();
-        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        bridge.install(out_tx, in_rx, 1143);
         let (ours, peer) = UnixDatagram::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         for tag in 1..=8 {
@@ -727,10 +769,11 @@ mod tests {
             running: running.clone(),
             _wake: Some(wake),
         };
+        let bridge = bridge.clone();
         let reader = std::thread::spawn(move || {
             let mut stop = Some(stop);
             AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(move || drop(stop.take()))));
-            read_loop(&ours.into(), &running, Some(&cancel));
+            read_loop(&bridge, &ours.into(), &running, Some(&cancel));
         });
         THREADS.lock().unwrap().push(reader);
         join_threads();
@@ -749,20 +792,20 @@ mod tests {
         p
     }
 
-    /// The pump is process-global and so is the bridge it feeds, so one test
-    /// drives both directions, a restart, and a stop.
+    /// One test drives both directions, a restart, and a stop.
     #[tokio::test]
     async fn packets_cross_both_ways_and_a_restart_releases_the_old_tunnel() {
-        let _serial = crate::tun_bridge::TEST_LOCK.lock().await;
-        let _pump = PumpScope::new();
+        let _serial = TEST_LOCK.lock().await;
+        let scope = PumpScope::new();
+        let (bridge, pump) = (&scope.bridge, &*scope.pump);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        crate::tun_bridge::install(out_tx, in_rx, 1143);
+        bridge.install(out_tx, in_rx, 1143);
 
         // A datagram socket pair keeps packet boundaries, like a TUN fd.
         let (ours, theirs) = UnixDatagram::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
-        start(OwnedFd::from(ours));
+        pump.start(OwnedFd::from(ours));
 
         // TUN → mesh, several queued at once.
         for tag in 1..=3 {
@@ -789,7 +832,7 @@ mod tests {
         // descriptor go (its far end sees the peer gone).
         let (ours2, theirs2) = UnixDatagram::pair().unwrap();
         ours2.set_nonblocking(true).unwrap();
-        start(OwnedFd::from(ours2));
+        pump.start(OwnedFd::from(ours2));
         theirs2.send(&mesh_packet(5)).unwrap();
         let got = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
             .await
@@ -806,7 +849,7 @@ mod tests {
             "the old pump should have closed its descriptor"
         );
 
-        stop();
+        pump.stop();
         // Observe retirement, not an assumed timeout, before releasing TEST_LOCK.
         join_threads();
     }

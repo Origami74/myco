@@ -48,6 +48,7 @@ static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
 /// Start the mesh stack on `me`, the node's identity, once per process.
 /// Its packets go to whichever node is installed in `tun_bridge` at the time,
+/// and the bridge hands it the inbound packets it claims,
 /// so it outlives a node rebuilt on a BLE off-and-on.
 ///
 /// The stack keeps its default MTU, the IPv6 minimum of 1280: the IPv6 MTU
@@ -63,18 +64,14 @@ pub(crate) fn init(handle: &tokio::runtime::Handle, me: LocalIdentity) {
     let stack = Netstack::start(
         Config::new(addr),
         Box::new(|packet| {
-            crate::tun_bridge::to_mesh(packet);
+            crate::tun_bridge::bridge().to_mesh(packet);
         }),
         handle,
     );
-    if STACK.set((stack, me)).is_ok() {
+    if STACK.set((stack.clone(), me)).is_ok() {
+        crate::tun_bridge::bridge().set_netstack(stack);
         tracing::info!(%addr, "mesh stack started");
     }
-}
-
-/// The mesh stack, when this process runs one.
-pub(crate) fn stack() -> Option<&'static Netstack> {
-    STACK.get().map(|(stack, _)| stack)
 }
 
 /// The mesh stack and the identity to open sockets on it as, when this

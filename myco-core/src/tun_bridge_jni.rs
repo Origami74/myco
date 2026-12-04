@@ -1,5 +1,5 @@
 //! JNI side of the Android `VpnService`'s TUN: the service hands the native
-//! pump ([`crate::tun_pump`]) a duplicate of the TUN fd once, and the pump
+//! pump ([`fips_host::tun::Pump`]) a duplicate of the TUN fd once, and the pump
 //! moves every packet without crossing into the JVM again.
 //!
 //! Android-only; verified by the cargo-ndk build, not host `cargo test`.
@@ -23,7 +23,7 @@ pub extern "system" fn Java_app_myco_core_NativeCore_tunStartPump(
         return JNI_FALSE;
     }
     // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
-    crate::tun_pump::start(unsafe { OwnedFd::from_raw_fd(fd) });
+    crate::tun_bridge::pump().start(unsafe { OwnedFd::from_raw_fd(fd) });
     JNI_TRUE
 }
 
@@ -31,7 +31,7 @@ pub extern "system" fn Java_app_myco_core_NativeCore_tunStartPump(
 /// descriptor within a quarter second.
 #[no_mangle]
 pub extern "system" fn Java_app_myco_core_NativeCore_tunStopPump(_env: JNIEnv, _class: JClass) {
-    crate::tun_pump::stop();
+    crate::tun_bridge::pump().stop();
 }
 
 /// Kotlin → Rust: turn the SOCKS exit on (`"host:port"` of a SOCKS5 proxy on a

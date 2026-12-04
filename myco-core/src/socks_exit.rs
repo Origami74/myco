@@ -3,11 +3,11 @@
 //! on a mesh exit node.
 //!
 //! In this mode the VpnService claims the default routes, so every app's
-//! packets reach [`crate::tun_bridge::send_packet`]. Mesh-bound (`fd00::/8`)
+//! packets reach the TUN bridge (`fips_host::tun::Bridge::send_packet`). Mesh-bound (`fd00::/8`)
 //! packets still go to FIPS; anything else is [`offer`]ed here, to a userspace
 //! TCP/IP stack ([`ipstack`]) that terminates each TCP flow and re-opens it as
 //! a SOCKS5 `CONNECT` to the exit. Packets the stack sends back go to the TUN
-//! through [`crate::tun_bridge::push_local`].
+//! through the bridge's `push_local`.
 //!
 //! The upstream connection to the proxy is an ordinary socket in this process,
 //! to a mesh address — so it rides the tunnel's `fd00::/8` route into FIPS, and
@@ -15,7 +15,7 @@
 //!
 //! Only TCP is carried. UDP (QUIC included) is dropped, and apps fall back to
 //! TCP. DNS is not lost with it: queries go to the sentinel resolver, and
-//! [`crate::dns_intercept`] relays non-`.fips` ones over TCP through
+//! the bridge relays non-`.fips` ones over TCP through
 //! [`dns_over_tcp`] while this mode is on.
 
 use std::io;
@@ -183,7 +183,7 @@ async fn connect(proxy: &str, dst: SocketAddr) -> io::Result<TcpStream> {
 }
 
 /// Resolve one DNS query (wire format) over TCP through the exit. Blocking;
-/// [`crate::dns_intercept`] calls it from its per-query thread.
+/// the TUN bridge calls it from its per-query thread (see [`crate::tun_bridge`]).
 pub fn dns_over_tcp(proxy: &str, query: &[u8]) -> Option<Vec<u8>> {
     let proxy = proxy.to_string();
     let query = query.to_vec();
@@ -238,7 +238,7 @@ impl AsyncWrite for ChanDevice {
         _: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        crate::tun_bridge::push_local(buf.to_vec());
+        crate::tun_bridge::bridge().push_local(buf.to_vec());
         Poll::Ready(Ok(buf.len()))
     }
 

@@ -16,12 +16,15 @@
 //! - [`control`] — a client for the node's control socket: peer state, and
 //!   peers the platform discovered; and [`control::StatusCache`], the node's
 //!   status in memory for readers that must not wait on it.
+//! - [`tun`] — the system TUN that lets other apps on the device use the
+//!   mesh: a bridge between the node, the netstack and the TUN, `.fips` DNS
+//!   for those apps, and a native pump over the TUN's fd. The node never
+//!   needs it.
 //!
 //! Where it is headed, so new FIPS plumbing lands here rather than in the app:
 //! the platform transports (BLE, Wi-Fi Aware, hotspot,
-//! USB), finding a FIPS node another app on the device already runs and using
-//! it instead of starting one, and the system-wide TUN that lets other apps
-//! use the mesh.
+//! USB), and finding a FIPS node another app on the device already runs and
+//! using it instead of starting one.
 
 #[cfg(unix)]
 pub mod control;
@@ -31,6 +34,8 @@ pub mod names;
 pub mod netstack;
 #[cfg(feature = "node")]
 pub mod node;
+#[cfg(all(unix, feature = "node"))]
+pub mod tun;
 
 pub use identity::LocalIdentity;
 
