@@ -27,8 +27,11 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * The **app-owned TUN**: a [VpnService] that owns the TUN fd and hands a duplicate
  * of it to the core's native pump ([NativeCore.tunStartPump]), which moves IPv6
- * packets between it and the FIPS node. It routes **only `fd00::/8`** (the mesh ULA), so
- * normal internet traffic is untouched — this is not a full-tunnel VPN.
+ * packets between it and the FIPS node. It routes **only `fd00::/8`** (the mesh
+ * ULA), plus two IPv6 probe /128s on networks without IPv6 internet, so normal
+ * internet traffic is untouched — this is not a full-tunnel VPN. Inbound, the
+ * core's firewall (`fips_host::tun`) lets through replies to connections apps
+ * made, not new connections to them.
  *
  * The node installs the bridge channels when it starts (BLE on); this service just
  * moves bytes. With it up, a native socket to a peer's link service
@@ -39,7 +42,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * server and leaves every app on the tunnel (no [Builder.addAllowedApplication]
  * restriction), so **any app** — not just Myco — can resolve `<npub>.fips` names
  * and reach mesh addresses directly. The native TUN pump answers those DNS
- * queries by pure computation (see `myco-core`'s `dns_intercept`); everything
+ * queries through the node's resolver (see `fips_host::tun`); everything
  * else stays off this route, so normal internet is untouched.
  *
  * ### Exit mode
@@ -67,11 +70,12 @@ class MycoVpnService : VpnService() {
     @Volatile private var curUla: String = ""
     @Volatile private var curMtu: Int = 0
     @Volatile private var curExit: String = ""
-    /** Whether the live tunnel claims `::/0` (see the route block in startTun). */
-    @Volatile private var curClaimIpv6: Boolean = false
+    /** Whether the live tunnel carries the IPv6 probe routes (see the route
+     *  block in startTun). */
+    @Volatile private var curProbeRoutes: Boolean = false
 
-    /** Watches for IPv6 appearing/vanishing underneath, which changes whether
-     *  the tunnel should claim `::/0`. Registered while the TUN is up. */
+    /** Watches for IPv6 internet appearing/vanishing underneath, which changes
+     *  whether the tunnel needs the probe routes. Registered while the TUN is up. */
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -98,7 +102,7 @@ class MycoVpnService : VpnService() {
         // A SOCKS exit only counts once it parses: a malformed one must not
         // claim the default routes with nothing behind them.
         val socks = isSocksExit(exitProxy) && parseExit(exitProxy, 1080) != null
-        val claimIpv6 = socks || !underlyingHasGlobalIpv6()
+        val probeRoutes = wantProbeRoutes(socks)
 
         // Already up on this exact config — nothing to do. A changed one (the
         // user set or cleared the exit, or IPv6 appeared/vanished underneath)
@@ -109,11 +113,11 @@ class MycoVpnService : VpnService() {
         val reconfig = running.get()
         if (reconfig) {
             if (ula == curUla && mtuHint == curMtu && exitProxy == curExit &&
-                claimIpv6 == curClaimIpv6
+                probeRoutes == curProbeRoutes
             ) {
                 return
             }
-            Log.i(TAG, "reconfiguring TUN (exit='$exitProxy', claimIpv6=$claimIpv6)")
+            Log.i(TAG, "reconfiguring TUN (exit='$exitProxy', probeRoutes=$probeRoutes)")
         }
         startForegroundCompat()
 
@@ -141,7 +145,7 @@ class MycoVpnService : VpnService() {
         val relayPort: Int = newRelay?.localPort ?: -1
 
         // The fd stays non-blocking (establish()'s default): the native pump waits
-        // on it with poll() and a timeout. See myco-core's tun_pump for why neither a spin
+        // on it with poll(). See fips_host::tun's pump for why neither a spin
         // nor a blocking read will do.
         val builder = Builder()
             .setSession("Myco mesh")
@@ -154,36 +158,45 @@ class MycoVpnService : VpnService() {
             .addRoute("fd00::", 8) // the mesh ULA range — the only traffic we carry
             .setConfigureIntent(configIntent())
 
-        // Claim an IPv6 default route *only* when the network underneath has no
-        // global IPv6 of its own.
+        // On a network with no IPv6 internet, two host routes keep `.fips`
+        // names resolving. `.fips` names are AAAA-only, and two probes decide
+        // whether an AAAA query is made at all: netd's (a UDP connect() to
+        // `2000::`, emulating AI_ADDRCONFIG) and Chromium's own, so WebView and
+        // most browsers (a UDP connect() to Google's DNS
+        // `2001:4860:4860::8888`, cached 60 s). A tunnel offering only
+        // `fd00::/8` fails both: no AAAA query, no `.fips` name — or, with
+        // netd's alone, one that dies a minute into a browser session. A /128
+        // to each probe address passes them while claiming no real destination
+        // — connect() sends nothing — so apps' real IPv6 connects still fail
+        // fast and fall back to IPv4. (From fips2go's FipsVpnService.)
         //
-        // Why claim it at all: browsers gate AAAA queries on an IPv6 reachability
-        // probe, and a tunnel offering only a unique-local address fails it — so
-        // `<npub>.fips` was never even *asked* for as AAAA and failed to resolve,
-        // while `ping6` (which forces AF_INET6) worked. Claiming `::/0` makes the
-        // tunnel read as IPv6-capable and the query gets made.
-        //
-        // Why only sometimes: packets arriving because of this route are dropped
-        // in the pump (myco-core's `tun_bridge`) rather than forwarded, so on a
-        // network that *does* have working IPv6 the route would blackhole it. The
-        // two cases are complementary — where real IPv6 exists the probe already
-        // succeeds via the underlying default route, so the claim isn't needed;
-        // where it doesn't, there is no IPv6 traffic to lose.
-        if (claimIpv6) builder.addRoute("::", 0)
-        // SOCKS exit: claim all public IPv4 too, so every app's traffic reaches
-        // the pump. Myco's own mesh lanes are pinned to their networks with
-        // bindSocket and stay off the tunnel; its own internet traffic rides
-        // the exit like everyone else's.
-        if (socks) PUBLIC_IPV4.forEach { cidr ->
-            val (a, len) = cidr.split("/")
-            builder.addRoute(a, len.toInt())
+        // On a network with IPv6 internet the probes pass on their own, and the
+        // routes stay off: they would capture real traffic to those addresses,
+        // which the tunnel drops. Outside a SOCKS exit, never `::/0`: it would
+        // capture every app's IPv6, Myco's own included, and drop it. When this
+        // decision flips, the tunnel is re-established and the pump moved onto
+        // it (handOver).
+        if (probeRoutes) IPV6_PROBE_ROUTES.forEach { builder.addRoute(it, 128) }
+        // SOCKS exit: a full tunnel. Claim the default routes, all public IPv4
+        // and `::/0`, so every app's traffic reaches the pump. Myco's own mesh
+        // lanes are pinned to their networks with bindSocket and stay off the
+        // tunnel; its own internet traffic rides the exit like everyone else's,
+        // and the exit's upstream socket needs the tunnel's `fd00::/8`.
+        if (socks) {
+            builder.addRoute("::", 0)
+            PUBLIC_IPV4.forEach { cidr ->
+                val (a, len) = cidr.split("/")
+                builder.addRoute(a, len.toInt())
+            }
         }
         // Advertise the in-mesh sentinel resolver so every app on the VPN can
         // resolve `<npub>.fips` names system-wide. The native TUN pump answers
-        // queries to this address (see dns_intercept); it never leaves the
-        // device. No addAllowedApplication restriction — leaving every app on
-        // the VPN is what lets e.g. a browser reach a resolved fd00:: address,
-        // not just Myco's own sync engine. Only the fd00::/8 route above is
+        // queries to this address (see fips_host::tun); it never leaves the
+        // device. Never the tunnel's own address: the kernel would deliver
+        // queries to it locally, where nothing answers. No addAllowedApplication
+        // restriction — leaving every app on the VPN is what lets e.g. a
+        // browser reach a resolved fd00:: address, not just Myco's own sync
+        // engine. Outside a SOCKS exit only fd00::/8 (and the probe /128s) is
         // captured, so normal internet is unaffected for all apps.
         try {
             builder.addDnsServer(DNS_SENTINEL)
@@ -239,7 +252,7 @@ class MycoVpnService : VpnService() {
         // server was picked. Instead the core relays every non-`.fips` query to
         // these itself (see fips_host::tun), keeping one answer for one question.
         NativeCore.setUpstreamDns(
-            underlyingDnsServers(claimIpv6).joinToString(",") { it.hostAddress ?: "" },
+            underlyingDnsServers(socks, probeRoutes).joinToString(",") { it.hostAddress ?: "" },
         )
         NativeCore.setSocksExit(
             if (socks && exit != null) {
@@ -256,7 +269,7 @@ class MycoVpnService : VpnService() {
         curUla = ula
         curMtu = mtuHint
         curExit = exitProxy
-        curClaimIpv6 = claimIpv6
+        curProbeRoutes = probeRoutes
         running.set(true)
         tunnelUp.value = true
         watchUnderlyingNetworks()
@@ -267,7 +280,7 @@ class MycoVpnService : VpnService() {
         Log.i(
             TAG,
             "mesh TUN up at $ula (route fd00::/8, dns $DNS_SENTINEL" +
-                "${if (claimIpv6) ", claiming ::/0" else ""}" +
+                "${if (probeRoutes) ", IPv6 probe routes" else ""}" +
                 "${if (relayPort > 0) ", exit on" else ""}" +
                 "${if (socks) ", socks exit on" else ""})",
         )
@@ -303,9 +316,10 @@ class MycoVpnService : VpnService() {
     }
 
     /**
-     * Re-run the `::/0` decision when the networks underneath change (Wi-Fi with
-     * real IPv6 comes or goes, cellular hands over). [startTun] is idempotent for
-     * an unchanged config, so this only re-establishes when the answer flips.
+     * Re-run the probe-route decision when the networks underneath change
+     * (Wi-Fi with real IPv6 comes or goes, cellular hands over). [startTun] is
+     * idempotent for an unchanged config, so this only re-establishes when the
+     * answer flips.
      */
     private fun watchUnderlyingNetworks() {
         if (netCallback != null) return
@@ -318,9 +332,10 @@ class MycoVpnService : VpnService() {
                 // "nothing to serve" branch and stopSelf() the whole tunnel.
                 val ula = curUla
                 if (ula.isEmpty()) return
-                // Only the `::/0` decision depends on the networks underneath,
-                // so leave the tunnel alone unless that answer changed.
-                if (!underlyingHasGlobalIpv6() == curClaimIpv6) return
+                // Only the probe-route decision depends on the networks
+                // underneath, so leave the tunnel alone unless it changed.
+                val socks = isSocksExit(curExit) && parseExit(curExit, 1080) != null
+                if (wantProbeRoutes(socks) == curProbeRoutes) return
                 startTun(ula, curMtu, curExit)
             }
             override fun onAvailable(network: android.net.Network) = recheck()
@@ -342,15 +357,22 @@ class MycoVpnService : VpnService() {
     }
 
     /**
+     * Whether the tunnel needs the IPv6 probe routes: no IPv6 internet
+     * underneath, and no SOCKS exit (whose `::/0` already covers them).
+     */
+    private fun wantProbeRoutes(socks: Boolean): Boolean = !socks && !underlyingHasIpv6Internet()
+
+    /**
      * The underlying networks' DNS servers, filtered to those our own routes do
      * **not** capture — a resolver we swallow and drop is worse than none, since
      * the OS would wait out a timeout on it.
      *
-     * IPv4 is always safe (the tunnel carries no IPv4 route). IPv6 is only safe
-     * when we are not claiming `::/0`, and never for `fc00::/7`, which our
-     * `fd00::/8` mesh route covers.
+     * IPv4 is kept: the tunnel carries no IPv4 route outside a SOCKS exit, and
+     * under one non-`.fips` DNS goes through the exit, not these. IPv6 is not
+     * safe under a SOCKS exit's `::/0`, nor at a probe route's address, and
+     * never in `fc00::/7`, which our `fd00::/8` mesh route covers.
      */
-    private fun underlyingDnsServers(claimIpv6: Boolean): List<InetAddress> {
+    private fun underlyingDnsServers(socks: Boolean, probeRoutes: Boolean): List<InetAddress> {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
         return try {
             // The network traffic actually leaves by first: another one's
@@ -367,7 +389,10 @@ class MycoVpnService : VpnService() {
                 .filter { a ->
                     when {
                         a !is Inet6Address -> true // IPv4: never captured
-                        claimIpv6 -> false // ::/0 would swallow it
+                        socks -> false // ::/0 would swallow it
+                        probeRoutes && IPV6_PROBE_ROUTES.any {
+                            InetAddress.getByName(it) == a
+                        } -> false
                         a.isLinkLocalAddress -> false
                         else -> (a.address[0].toInt() and 0xfe) != 0xfc // not fc00::/7
                     }
@@ -381,17 +406,18 @@ class MycoVpnService : VpnService() {
     }
 
     /**
-     * True if some non-VPN network the device is on carries a **global** IPv6
-     * address — i.e. real IPv6 connectivity we must not blackhole. Link-local
-     * (`fe80::/10`) and unique-local (`fc00::/7`, which includes the mesh's own
-     * `fd00::/8`) don't count: neither reaches the internet, and a tunnel that
-     * only offers a ULA is exactly the case a browser's probe rejects.
+     * True if some non-VPN network the device is on has **IPv6 internet**: an
+     * IPv6 default route and a global address. Addresses alone are not enough —
+     * Wi-Fi with SLAAC addresses but no default route (an expired router
+     * advertisement) is common, and fails the probes. Link-local (`fe80::/10`)
+     * and unique-local (`fc00::/7`, which includes the mesh's own `fd00::/8`)
+     * addresses don't count.
      *
-     * Fails safe to `false` (claim the route) — that keeps `.fips` resolving,
-     * and it is only wrong on a network we couldn't read, where the blackhole
-     * costs at most IPv6 that we had no evidence existed.
+     * Fails safe to `false` (add the probe routes) — that keeps `.fips`
+     * resolving, and it is only wrong on a network we couldn't read, where it
+     * costs at most traffic to two addresses.
      */
-    private fun underlyingHasGlobalIpv6(): Boolean {
+    private fun underlyingHasIpv6Internet(): Boolean {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return false
         return try {
             cm.allNetworks.any { network ->
@@ -399,7 +425,11 @@ class MycoVpnService : VpnService() {
                 // Skip VPNs (including our own) — we want what's underneath.
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@any false
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@any false
-                cm.getLinkProperties(network)?.linkAddresses.orEmpty().any { la ->
+                val lp = cm.getLinkProperties(network) ?: return@any false
+                val hasDefaultRoute = lp.routes.any { r ->
+                    r.destination.prefixLength == 0 && r.destination.address is Inet6Address
+                }
+                hasDefaultRoute && lp.linkAddresses.any { la ->
                     val a = la.address
                     a is Inet6Address && !a.isLinkLocalAddress && !a.isLoopbackAddress &&
                         !a.isAnyLocalAddress && !a.isMulticastAddress &&
@@ -428,7 +458,7 @@ class MycoVpnService : VpnService() {
         curUla = ""
         curMtu = 0
         curExit = ""
-        curClaimIpv6 = false
+        curProbeRoutes = false
     }
 
     private fun stopTun() {
@@ -569,10 +599,14 @@ class MycoVpnService : VpnService() {
         const val EXTRA_ULA = "app.myco.extra.ULA"
         const val EXTRA_MTU = "app.myco.extra.MTU"
         const val EXTRA_EXIT_PROXY = "app.myco.extra.EXIT_PROXY"
-        // In-mesh sentinel DNS resolver (matches myco-core's dns_intercept). Inside
+        // In-mesh sentinel DNS resolver (matches fips_host::tun::DNS_SENTINEL). Inside
         // the routed fd00::/8 range but never a node's own address, so query
         // packets reach the app-owned-TUN pump instead of being delivered locally.
         private const val DNS_SENTINEL = "fd00::53"
+
+        /** The addresses of the two IPv6 reachability probes (netd's, and
+         *  Chromium's), routed as /128s on networks with no IPv6 internet. */
+        private val IPV6_PROBE_ROUTES = listOf("2000::", "2001:4860:4860::8888")
         private const val ACTION_STOP = "app.myco.vpn.STOP"
         private const val CHANNEL = "myco_mesh"
         private const val NOTIF_ID = 42

@@ -20,11 +20,11 @@ use fips_host::tun::{Bridge, Hooks, Pump};
 struct MycoTunHooks;
 
 impl Hooks for MycoTunHooks {
-    /// Only mesh (`fd00::/8`) traffic belongs on the node. The VpnService may
-    /// route more so the OS reports the tunnel as IPv6-capable (see
-    /// MycoVpnService), which drags in unrelated packets; they are dropped,
-    /// unless the SOCKS exit is on, which claims the default routes precisely
-    /// to carry them.
+    /// Only mesh (`fd00::/8`) traffic belongs on the node. On networks with no
+    /// IPv6 internet the VpnService also routes the two IPv6 reachability probe
+    /// addresses (see MycoVpnService), which can drag in a stray packet; it is
+    /// dropped, unless the SOCKS exit is on, which claims the default routes
+    /// precisely to carry such packets.
     fn off_mesh(&self, packet: Vec<u8>) {
         crate::socks_exit::offer(packet);
     }
