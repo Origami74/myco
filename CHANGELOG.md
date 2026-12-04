@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Another phone on the mesh can no longer cut off this phone's connection
+  attempts with a forged "unreachable" message.
 - An app talking to a ContextVM server hears its answers again after the
   internet is switched off and back on; until the window closed, every
   request timed out.

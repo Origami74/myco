@@ -233,13 +233,18 @@ fn tcp_syn_from(packet: &[u8]) -> Option<Ipv6Addr> {
     }
 }
 
-/// For an ICMPv6 "destination unreachable" about one of `ours` TCP segments:
-/// the dial it refers to, as (local port, remote address).
+/// For an ICMPv6 "destination unreachable" about one of `ours` TCP segments,
+/// from the node itself (a peer's would end our dials on its word): the dial
+/// it refers to, as (local port, remote address).
 fn unreachable_dial(packet: &[u8], ours: &Ipv6Addr) -> Option<(u16, Ipv6Addr)> {
     // ICMPv6 header (8 bytes), then the offending packet: its IPv6 header
     // (40) and at least the TCP ports (4).
     const INNER: usize = 40 + 8;
-    if packet.len() < INNER + 44 || packet[6] != 58 || packet[40] != 1 {
+    if packet.len() < INNER + 44
+        || packet[6] != 58
+        || packet[8..24] != ours.octets()
+        || packet[40] != 1
+    {
         return None;
     }
     let inner = &packet[INNER..];
