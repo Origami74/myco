@@ -218,13 +218,17 @@ Design: [wifi-aware-interop.md](../design/fips/wifi-aware-interop.md),
 ### The TUN
 
 ```kotlin
-external fun tunSendPacket(packet, len): Boolean   // device → mesh
-external fun tunNextPacket(out, timeoutMs): Int    // mesh → device; BLOCKS
-external fun setUpstreamDns(servers)               // where non-.fips queries go
+external fun tunStartPump(fd): Boolean   // the core pumps this TUN fd natively
+external fun tunSwapPump(fd): Boolean    // move the pump to a new tunnel; BLOCKS ≤ 2 s
+external fun tunStopPump()
+external fun setUpstreamDns(servers)     // where non-.fips queries go
+external fun setSocksExit(proxy)
 ```
 
-The `VpnService` (scoped to Myco's uid, routing `fd00::/8`) pumps packets both
-ways on its own threads. Design: [ports.md](./ports.md) §4.
+The `VpnService` hands the core a duplicate of its TUN fd; two native threads
+move the packets (`fips_host::tun::Pump`). On a route change it establishes the
+new tunnel, swaps, then closes the old one. Design:
+[../design/fips/mesh-stack.md](../design/fips/mesh-stack.md#the-system-tun).
 
 ---
 
@@ -232,7 +236,7 @@ ways on its own threads. Design: [ports.md](./ports.md) §4.
 
 - Kotlin never waits on the mesh inside a reducer call.
 - Anything that **blocks** says so in its Kotlin doc and is called off the main
-  thread: `nappletNextFrames`, `nappletNewerVersion`, `bleChannelNextSend`, `tunNextPacket`,
+  thread: `nappletNextFrames`, `nappletNewerVersion`, `bleChannelNextSend`, `tunSwapPump`,
   `nextUdpTransportFd`, `gatewayGet`.
 - Grants cross the boundary in exactly one direction: from the user, through
   `install_napplet` / `set_napplet_grant`, into the library. Nothing Kotlin

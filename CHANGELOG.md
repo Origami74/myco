@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Other apps on the mesh are no longer open to it.** With "Allow other
+  apps to use mesh" on, apps on your phone reach the mesh as before, but
+  other mesh devices can no longer start connections to them: only replies
+  to connections your apps made come back, and pings. A server you run in
+  another app is no longer reachable from the mesh.
+- **Changing the network no longer drops the mesh for other apps.** When
+  the phone moves between networks with and without IPv6, or you set or
+  clear an exit, the tunnel is rebuilt without a gap and open connections
+  carry on.
+- **Other apps keep their IPv6 on networks without it.** On a network with
+  no IPv6 internet, Myco's tunnel no longer takes all IPv6 traffic to make
+  `.fips` names resolve; it routes just two probe addresses. `.fips` names
+  now also keep working in browsers more than a minute after joining such a
+  network.
+
 ## [0.14.0] - 2026-12-03
 
 ### Added

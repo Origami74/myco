@@ -188,6 +188,12 @@ mitigation is to expose *only* its own ports over the mesh — the VpnService/TU
 routes only `fd00::/8` and answers `*.fips` DNS; it does **not**
 capture `0.0.0.0/0`, and the WebView never resolves `.fips`.
 
+Other apps on the phone, when the user lets them on the mesh, sit behind a
+stateful firewall (`fips_host::tun::Firewall`): the mesh gets replies to
+connections they made, and no new connection to any of their ports unless the
+port is allowlisted (none is). See
+[../fips/mesh-stack.md](../fips/mesh-stack.md#the-firewall).
+
 One port is exposed:
 
 | Port | Service | Who may reach it |
@@ -197,9 +203,8 @@ One port is exposed:
 The relay on `4870` listens on loopback only, for the in-app WebView. The
 Blossom store has no port.
 
-**Open question:** confirm that no other localhost service on the phone is
-inadvertently reachable via FSP port-multiplexing, and whether the app should
-enforce an explicit port allowlist on the inbound mesh side.
+**Open question:** whether Myco should offer a setting for the firewall's
+allowlist, for a user who runs a server in another app.
 
 ### 3.2 Relay and Blossom are not on the mesh
 

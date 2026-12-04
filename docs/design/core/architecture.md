@@ -47,7 +47,7 @@ Each layer talks only to the one below it. Layer 1 never names a radio; layer
 | `myco-relay` | 3 | embedded NIP-01 relay store: what this phone **keeps**, in LMDB via `nostr-lmdb`; expired events swept | implements `RelayBackend` |
 | `myco-blossom` | 3 | embedded Blossom store: sha256-named files, hash verified on write | implements `BlobStore` |
 | `myco-cache` | 3 | the shell cache: a second LMDB and blob directory for what passed through, held to a byte budget by segmented LRU | implements `RelayBackend`, `BlobStore` |
-| `fips-host` | 4 | hosting a FIPS node in an app, with no Myco types: the userspace mesh TCP/IP stack (`netstack`) that lets Myco reach the mesh with no VPN | the node's app-owned TUN channels |
+| `fips-host` | 4 | hosting a FIPS node in an app, with no Myco types: the userspace mesh TCP/IP stack (`netstack`) that lets Myco reach the mesh with no VPN, and the system TUN for other apps (`tun`) | the node's app-owned TUN channels; `tun::Hooks` |
 
 The two layer-1 crates are **Android-free and transport-agnostic**. Every
 concrete thing — the relay in use, the radio, the WebView — arrives through a
@@ -203,8 +203,10 @@ needs no `VpnService`. See [../fips/mesh-stack.md](../fips/mesh-stack.md).
 
 A `VpnService` TUN routing `fd00::/8` runs only when the user lets other apps on
 the mesh ("Allow other apps to use mesh") or sets an exit proxy. Packets the
-stack doesn't claim go to it. `.fips` DNS is answered by the node's own
-resolver. Rust reads peer state through the node's control socket
+stack doesn't claim go to it, through a stateful firewall: replies to
+connections apps made, new connections only to allowlisted ports (none by
+default). `.fips` DNS is answered by the node's own resolver. All of it is
+`fips_host::tun`. Rust reads peer state through the node's control socket
 (`fips_host::control`). Design: [../fips/](../fips/).
 
 ---

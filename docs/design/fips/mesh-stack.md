@@ -44,7 +44,7 @@ and a phone on the old VPN path talk to each other as before.
 
 ## Who gets which packet
 
-Inbound packets from the node pass through `tun_bridge`:
+Inbound packets from the node pass through `fips_host::tun::Bridge`:
 
 1. **The stack** takes TCP to its own address on a port it listens on
    (`4873`), or from the peer one of its dials went to, on that dial's port
@@ -53,7 +53,8 @@ Inbound packets from the node pass through `tun_bridge`:
    its own pings. It also takes ICMPv6 "destination unreachable" about one of
    its own dials or pings. A ping ends at once; a dial ends at the third,
    since the node can learn the route a moment after the first SYN.
-2. **The VPN's TUN** gets everything else, if it is attached.
+2. **The VPN's TUN** gets everything else, if it is attached and the
+   [firewall](#the-firewall) lets it through.
 3. **Nothing** gets it otherwise. It is dropped, not queued.
 
 The ephemeral range sits above the kernel's `ip_local_port_range`
@@ -61,26 +62,102 @@ The ephemeral range sits above the kernel's `ip_local_port_range`
 connections, made by other apps through the VPN, rarely land in it. When one
 does, it still gets its packets: a dial claims only its own flow.
 
-## Native VPN reader lifecycle
+## The system TUN
 
-The optional `tun_pump` reader waits for both the non-blocking TUN fd and a
-private Unix-stream cancellation endpoint with no timeout. Stop or replacement
-sets that generation's stop flag and closes the peer endpoint. Its hangup is
-persistent, so cancellation is not lost if it precedes the next poll. Cancellation
-wins over simultaneous TUN readiness, and the drain loop checks the flag between
+Everything between the node and the VPN's TUN is `fips_host::tun`, with no
+Myco types in it:
+
+- **`Bridge`** — the node's channels, the stack and the TUN. Outbound, it
+  answers DNS to the sentinel `fd00::53`, sends mesh packets to the node and
+  hands anything else to the embedder (`Hooks::off_mesh`).
+- **`Pump`** — two native threads on the TUN's fd.
+- **`Firewall`** — what may reach the TUN.
+
+Myco adds its policy through `tun::Hooks` (`myco-core/src/tun_bridge.rs`):
+the SOCKS exit takes the non-mesh packets and, while it is on, non-`.fips`
+DNS.
+
+### The firewall
+
+With "Allow other apps to use mesh" on, any mesh node could reach any port
+an app on the phone listens on, as on a shared LAN. The firewall sits between
+the bridge and the TUN, after the stack has taken its own flows, so it never
+sees those.
+
+| Inbound | Verdict |
+| --- | --- |
+| TCP/UDP of a flow an app opened | pass |
+| TCP/UDP to an allowlisted port | pass (none allowlisted by default) |
+| any other TCP/UDP | drop; the first per port is logged |
+| ICMPv6 echo request | pass; the kernel answers |
+| ICMPv6 echo reply | pass for a ping an app sent |
+| ICMPv6 error (unreachable, too big, time exceeded, parameter problem) | pass when it quotes a packet of a tracked flow |
+| other ICMPv6, extension headers, fragments, non-IPv6 | drop |
+
+- Flows are tracked on the way out, keyed by protocol, local address and
+  port, remote address and port. The local address is in the key so per-app
+  identities can later keep their flows apart.
+- A flow idles out after 600 s (TCP) or 180 s (UDP, pings). Traffic either
+  way refreshes it; an ICMPv6 reply or error does not.
+- At most 4096 flows. A full table drops its expired flows first, then the
+  stalest live one.
+- The allowlist is `Firewall::set_allowed_ports`. Myco sets none and has no
+  setting for it yet.
+
+The rules follow fips2go's `filter.rs`.
+
+### Swapping the fd
+
+Android fixes a VPN's routes when the tunnel is established. Changing them
+(an exit set or cleared, IPv6 internet coming or going) means a new tunnel.
+
+1. `MycoVpnService` establishes the new tunnel next to the live one.
+2. It hands a duplicate of the new fd to `tunSwapPump` → `Pump::swap`. That
+   stops the old reader and writer, waits for them (2 s at most), and starts a
+   new pair on the new fd.
+3. Only then does it close the old tunnel.
+
+The node, the bridge, its queue and the firewall's flows are untouched, so
+apps' connections survive. A packet the old writer took off the queue after it
+was retired goes back to the bridge, and the new writer writes it first.
+
+If the old threads don't stop in time, the swap fails with the pump stopped,
+and Kotlin falls back: stop, close the old tunnel, start the pump on the new
+one. If the new tunnel cannot be established, the live one is kept.
+
+### Routes on Android
+
+- **Always** `fd00::/8`, at MTU 1280 (or the node's MTU hint if larger).
+- **On a network with no IPv6 internet**, `2000::/128` and
+  `2001:4860:4860::8888/128` too. `.fips` names are AAAA-only, and an AAAA
+  query is only made when two probes pass: netd's UDP connect() to `2000::`,
+  and Chromium's to Google's DNS (WebView and most browsers; cached 60 s).
+  connect() sends nothing, so the /128s pass the probes and capture nothing
+  real. "IPv6 internet" means an IPv6 default route and a global address on a
+  non-VPN network. When the answer flips, the tunnel is swapped.
+- **With the SOCKS exit on**, all public IPv4 and `::/0`: a full tunnel.
+- **Never `::/0` otherwise.** Myco used to claim it on IPv6-less networks,
+  which captured every app's IPv6, Myco's own included, and dropped it.
+
+DNS goes to the sentinel `fd00::53`, never to the tunnel's own address,
+which the kernel would answer locally.
+
+### Reader lifecycle
+
+The reader waits for both the non-blocking TUN fd and a private Unix-stream
+cancellation endpoint with no timeout. Stop, replacement or a swap sets that
+generation's stop flag and closes the peer endpoint. Its hangup is persistent,
+so cancellation is not lost if it precedes the next poll. Cancellation wins
+over simultaneous TUN readiness, and the drain loop checks the flag between
 packets: a continuously readable old tunnel cannot keep its reader alive.
 Packets already queued are still drained without a poll per packet.
 
-If creating the socket pair fails, startup logs a warning and retains the old
-250 ms timed reader wait rather than changing the JNI startup contract or losing
-forwarding. The writer and bridge are unchanged: the receive timeout is 250 ms,
-but receiver-mutex contention, scheduling and writes can extend retirement beyond
-that interval. A writer checks its stop flag before queue acquisition, not again
-before delivering a received packet, so an obsolete writer can still consume a
-packet after stop. There is no fixed full-descriptor-retirement bound.
-Start/stop serialize generation publication but never join threads or
-wait for packets on the calling thread. This does not alter the in-app mesh
-stack, WebView path, routing, or wire format.
+If creating the socket pair fails, startup logs a warning and keeps a 250 ms
+timed reader wait rather than losing forwarding. The writer waits on the queue
+with a 250 ms timeout; a swap wakes it at once with an empty packet, which
+writers skip. Receiver-mutex contention, scheduling and writes can extend
+retirement. `start` and `stop` never join threads or wait for packets on the
+calling thread; only `swap` waits, bounded.
 
 ## Servers
 
@@ -116,7 +193,8 @@ The stack hands axum the peer's `fd00::` address.
 
 "**Allow other apps to use mesh**" (`share_mesh`, off by default), and the exit
 proxy. With it on, the `VpnService` TUN routes `fd00::/8` for every app and
-answers `.fips` names system-wide, as before.
+answers `.fips` names system-wide. Apps reach the mesh; the mesh reaches them
+only with replies (see [the firewall](#the-firewall)).
 
 Refusing the VPN, or another app holding the slot, now costs only that. Myco's
 own mesh keeps working.
@@ -146,7 +224,9 @@ forever or take everyone's. The defaults (`fips_host::netstack::Config`):
   advertises an MSS of 1220: the IPv6 MTU FIPS carries on its default
   transports. A SYN arriving from a peer is still clamped to the node's ceiling
   (`effective_ipv6_mtu - 60`), so the stack never sends more than the node
-  carries whole. The stack doesn't reassemble IPv6 fragments, so a node set
+  carries whole. Both this clamp and the one on the TUN path go through
+  `fips_host::tun::Bridge::mss_ceiling(peer)`, one value for every peer
+  today. The stack doesn't reassemble IPv6 fragments, so a node set
   below the FIPS default transport MTU, or a narrower path, still stalls
   large transfers from a peer. No path-MTU discovery.
   - The likely narrow path is BLE. Each L2CAP channel reports the size Android
@@ -181,6 +261,8 @@ once. Myco plugs its platform bridges in through `Hooks`. It also holds:
   peer, built on `names`.
 - `fips_host::control`: the control-socket client (peer state, and peers the
   platform found).
+- `fips_host::tun`: the system TUN for other apps (above): the bridge,
+  the fd pump and its swap, the `.fips` DNS sentinel, and the firewall.
 - `fips_host::control::StatusCache`: the node's status in memory, for
   readers that must not wait on the node (a UI or FFI thread). A background
   task polls `show_peers` and publishes an immutable snapshot: the peers,
@@ -195,7 +277,8 @@ Still to come:
 
 - the transports;
 - finding a FIPS node another app already runs, and using it;
-- the system TUN.
+- a per-destination MSS clamp, behind `mss_ceiling`, once fips exposes the
+  path MTU it learns.
 
 Everything Myco does on the mesh goes through `mesh_net`, so a shared node
 would change that one file.

@@ -89,6 +89,8 @@ Myco lets them hand it to you in person.**
    Myco doesn't use a VPN, so a VPN you already run keeps working. To let
    *other* apps on your phone reach the mesh too, turn on **Settings › Mesh ›
    Allow other apps to use mesh**. That one does use Android's VPN slot.
+   Those apps can reach others on the mesh; the mesh cannot start new
+   connections to them.
 
    Myco gives you a generated name, like "teal juno". It is what the people
    you invite see; change it in **Settings** if you like. It is never
