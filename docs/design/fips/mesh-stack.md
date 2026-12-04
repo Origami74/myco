@@ -170,8 +170,15 @@ once. Myco plugs its platform bridges in through `Hooks`. It also holds:
 - `fips_host::names`: `<npub>.fips` resolved the way a dial needs. The
   node's responder is asked first, which teaches the node the peer's key, so
   the first packet finds a route. `NodeHost` publishes the responder.
-- `fips_host::connect(stack, npub, port)`: a TCP connection to a peer, built
-  on `names`.
+- `fips_host::LocalIdentity`: who an app is on the mesh, an npub and its
+  mesh address. Every dial and listen takes one: `connect`, and the
+  netstack's `bind`, `connect`, `bind_udp` and `ping`. Today it is always the
+  node's own (`LocalIdentity::of_node`), and a stack refuses any other. Later
+  a node can carry one identity per app; an app then passes its own, and the
+  calls stay as they are. Name lookups take none: they teach the node a
+  remote key, whoever asks.
+- `fips_host::connect(stack, local, npub, port)`: a TCP connection to a
+  peer, built on `names`.
 - `fips_host::control`: the control-socket client (peer state, and peers the
   platform found).
 

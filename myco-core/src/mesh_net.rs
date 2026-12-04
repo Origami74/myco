@@ -11,7 +11,8 @@
 //!
 //! This module is the one seam between that stack and Myco:
 //!
-//! - [`init`] starts it, once per process, on the node's address.
+//! - [`init`] starts it, once per process, on the node's identity, which
+//!   every socket below acts for.
 //! - [`listen`] gives a server a [`MeshListener`] beside its kernel one.
 //! - [`dial`] opens a TCP connection to a mesh address — on the stack when
 //!   there is one, through the kernel otherwise (the host, where tests and
@@ -33,17 +34,19 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use fips_host::netstack::{Config, Netstack, TcpListener, TcpStream};
+use fips_host::LocalIdentity;
 use subtle::ConstantTimeEq;
 
 use crate::http::is_mesh_address;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-static STACK: OnceLock<Netstack> = OnceLock::new();
+/// The stack, and the identity Myco's sockets on it act for: the node's own.
+static STACK: OnceLock<(Netstack, LocalIdentity)> = OnceLock::new();
 
 /// The runtime the stack runs on, which the SOCKS bridge shares.
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
-/// Start the mesh stack on `addr`, the node's mesh address, once per process.
+/// Start the mesh stack on `me`, the node's identity, once per process.
 /// Its packets go to whichever node is installed in `tun_bridge` at the time,
 /// so it outlives a node rebuilt on a BLE off-and-on.
 ///
@@ -51,11 +54,12 @@ static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 /// FIPS carries on its default transports, whose MTU it sets to 1280 plus its
 /// own overhead for exactly this. smoltcp then advertises an MSS (1220) whose
 /// segments the node carries whole, with no clamp on the way out.
-pub(crate) fn init(handle: &tokio::runtime::Handle, addr: Ipv6Addr) {
+pub(crate) fn init(handle: &tokio::runtime::Handle, me: LocalIdentity) {
     let _ = RUNTIME.set(handle.clone());
     if STACK.get().is_some() {
         return;
     }
+    let addr = me.addr();
     let stack = Netstack::start(
         Config::new(addr),
         Box::new(|packet| {
@@ -63,19 +67,27 @@ pub(crate) fn init(handle: &tokio::runtime::Handle, addr: Ipv6Addr) {
         }),
         handle,
     );
-    if STACK.set(stack).is_ok() {
+    if STACK.set((stack, me)).is_ok() {
         tracing::info!(%addr, "mesh stack started");
     }
 }
 
 /// The mesh stack, when this process runs one.
 pub(crate) fn stack() -> Option<&'static Netstack> {
-    STACK.get()
+    STACK.get().map(|(stack, _)| stack)
+}
+
+/// The mesh stack and the identity to open sockets on it as, when this
+/// process runs one.
+pub(crate) fn mesh() -> Option<(Netstack, LocalIdentity)> {
+    STACK.get().cloned()
 }
 
 /// A listener on the mesh stack's `port`, or `None` with no stack.
 pub(crate) fn listen(port: u16) -> Option<io::Result<MeshListener>> {
-    STACK.get().map(|stack| stack.bind(port).map(MeshListener))
+    STACK
+        .get()
+        .map(|(stack, me)| stack.bind(me, port).map(MeshListener))
 }
 
 /// A server's listener on the mesh stack. Hands axum each peer's mesh
@@ -182,8 +194,8 @@ pub(crate) fn peer_listeners(port: u16) -> (Vec<PeerListener>, Option<String>) {
 /// there is one, through the kernel for anything else.
 pub(crate) async fn dial(addr: SocketAddr) -> io::Result<MeshStream> {
     match (addr, STACK.get()) {
-        (SocketAddr::V6(v6), Some(stack)) if is_mesh_address(addr.ip()) => {
-            Ok(MeshStream::Stack(stack.connect(v6).await?))
+        (SocketAddr::V6(v6), Some((stack, me))) if is_mesh_address(addr.ip()) => {
+            Ok(MeshStream::Stack(stack.connect(me, v6).await?))
         }
         _ => {
             let stream = tokio::net::TcpStream::connect(addr).await?;
@@ -688,6 +700,11 @@ mod tests {
         link_pair(usize::MAX)
     }
 
+    /// A test stack's identity: its own address, as [`init`] pairs them.
+    fn me(stack: &Netstack) -> LocalIdentity {
+        LocalIdentity::from_parts("npub1test", stack.addr())
+    }
+
     /// Two stacks on a link that carries packets of at most `mtu` bytes and
     /// loses the rest, as FIPS does a packet it can only send as fragments.
     /// Each is configured as [`init`] configures it.
@@ -731,7 +748,7 @@ mod tests {
             record.lock().unwrap().push(ip);
             false
         });
-        let listener = MeshListener(b.bind(24243).unwrap());
+        let listener = MeshListener(b.bind(&me(&b), 24243).unwrap());
         tokio::spawn(myco_blossom::server::serve_on_guarded(
             std::sync::Arc::new(nsite_deck::testing::MemBlobs::new()),
             listener,
@@ -739,7 +756,7 @@ mod tests {
             None,
         ));
         let remote = std::net::SocketAddrV6::new(b.addr(), 24243, 0, 0);
-        let mut stream = a.connect(remote).await.unwrap();
+        let mut stream = a.connect(&me(&a), remote).await.unwrap();
         let sha = "0".repeat(64);
         stream
             .write_all(format!("HEAD /{sha} HTTP/1.1\r\nHost: peer\r\n\r\n").as_bytes())
@@ -763,12 +780,12 @@ mod tests {
     async fn a_peer_sends_segments_that_fit_the_node() {
         // FIPS's IPv6 MTU on its default transports.
         let (a, b) = link_pair(fips_host::netstack::IPV6_MIN_MTU);
-        let listener = b.bind(4870).unwrap();
+        let listener = b.bind(&me(&b), 4870).unwrap();
         let remote = std::net::SocketAddrV6::new(b.addr(), 4870, 0, 0);
         let sent = vec![7u8; 16 * 1024];
         let body = sent.clone();
         tokio::spawn(async move {
-            let mut stream = a.connect(remote).await.unwrap();
+            let mut stream = a.connect(&me(&a), remote).await.unwrap();
             stream.write_all(&body).await.unwrap();
             stream.flush().await.unwrap();
             // Held open until the reader has it all.

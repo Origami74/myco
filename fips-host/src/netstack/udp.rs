@@ -236,10 +236,12 @@ impl std::fmt::Debug for UdpSocket {
 }
 
 impl super::Netstack {
-    /// Bind a UDP socket on `port`, or for `0` on a free one picked at random
-    /// from the ephemeral range, so a peer cannot guess the next socket's
-    /// port and fill its inbox before it is used.
-    pub fn bind_udp(&self, port: u16) -> io::Result<UdpSocket> {
+    /// Bind a UDP socket as `local`, which must be the stack's identity
+    /// ([`io::ErrorKind::AddrNotAvailable`] if not), on `port`, or for `0` on
+    /// a free one picked at random from the ephemeral range, so a peer cannot
+    /// guess the next socket's port and fill its inbox before it is used.
+    pub fn bind_udp(&self, local: &crate::LocalIdentity, port: u16) -> io::Result<UdpSocket> {
+        self.check_local(local)?;
         if self.shared.stopped() {
             return Err(super::stopped());
         }

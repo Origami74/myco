@@ -14,6 +14,13 @@
 //! publishes where it bound when the node starts and retracts it when the
 //! node is down. Like the node itself, there is one per process.
 //!
+//! Unlike a dial or a listen, nothing here takes a [`crate::LocalIdentity`].
+//! Registering teaches the node a *remote* key, in the node's one identity
+//! cache, which every local identity on it routes through alike; and the
+//! address that comes back is the remote's, whoever asks. The local identity
+//! matters where a packet leaves from, so it goes to the dial
+//! ([`crate::connect`], [`crate::netstack::Netstack::connect`]).
+//!
 //! Never resolve `.fips` through the system resolver: some Android firmware
 //! adds its own DNS servers to every network, a VPN's included, and sends
 //! queries there (over DoH with Private DNS on), so the name never reaches the

@@ -14,6 +14,20 @@
 //! a [`TcpListener`] and [`TcpStream`]s with tokio's `AsyncRead`/`AsyncWrite`,
 //! which is all an HTTP server, an HTTP client or a WebSocket needs.
 //!
+//! ## One identity per stack
+//!
+//! A stack runs on one address, its [`Config::addr`]. Every call that listens
+//! or dials takes the [`LocalIdentity`] it acts for, and refuses one whose
+//! address is not the stack's ([`io::ErrorKind::AddrNotAvailable`]). Today
+//! that is always the node's identity. When a node can carry one identity per
+//! app, each app's identity gets a stack of its own, with no change to these
+//! calls.
+//!
+//! So the stack's tables (listeners, dials, UDP ports) are keyed by local
+//! port alone, but only after [`Netstack::claims`] has checked that a packet
+//! is addressed to the stack's one address: in effect every flow is keyed by
+//! (local address, local port), and a dial's by the remote address too.
+//!
 //! ## Sharing the node with a VPN
 //!
 //! The stack does not have to own every packet. [`Netstack::claims`] says which
@@ -76,6 +90,8 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpEndpoint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
+
+use crate::LocalIdentity;
 
 /// Where the stack's outbound packets go: in an embedded node, its app-owned
 /// TUN's outbound channel. Called with the stack's lock released; must not
@@ -462,6 +478,21 @@ impl Netstack {
         self.shared.addr
     }
 
+    /// Whether the stack runs on `local`'s address: `Ok` if so, and an
+    /// [`io::ErrorKind::AddrNotAvailable`] error naming both if not.
+    pub(crate) fn check_local(&self, local: &LocalIdentity) -> io::Result<()> {
+        if local.addr() == self.shared.addr {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!(
+                "identity {local} is not this stack's: it runs on {}",
+                self.shared.addr
+            ),
+        ))
+    }
+
     /// Inbound packets dropped so far because the stack was not keeping up.
     pub fn dropped(&self) -> usize {
         self.shared.dropped.load(Ordering::Relaxed)
@@ -557,9 +588,11 @@ impl Netstack {
         Ok(())
     }
 
-    /// Listen on `port`. One listener per port; the ephemeral range is not
-    /// for listening.
-    pub fn bind(&self, port: u16) -> io::Result<TcpListener> {
+    /// Listen on `port` as `local`, which must be the stack's identity
+    /// ([`io::ErrorKind::AddrNotAvailable`] if not). One listener per port;
+    /// the ephemeral range is not for listening.
+    pub fn bind(&self, local: &LocalIdentity, port: u16) -> io::Result<TcpListener> {
+        self.check_local(local)?;
         if port == 0 || self.shared.ephemeral.contains(&port) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -592,11 +625,18 @@ impl Netstack {
         })
     }
 
-    /// Open a connection to `remote`. Fails when the peer refuses
-    /// ([`io::ErrorKind::ConnectionRefused`]), when the mesh has no route to it
-    /// ([`io::ErrorKind::HostUnreachable`]), or when it does not answer within
-    /// [`Config::connect_timeout`] ([`io::ErrorKind::TimedOut`]).
-    pub async fn connect(&self, remote: SocketAddrV6) -> io::Result<TcpStream> {
+    /// Open a connection from `local` to `remote`. Fails when `local` is not
+    /// the stack's identity ([`io::ErrorKind::AddrNotAvailable`]), when the
+    /// peer refuses ([`io::ErrorKind::ConnectionRefused`]), when the mesh has
+    /// no route to it ([`io::ErrorKind::HostUnreachable`]), or when it does
+    /// not answer within [`Config::connect_timeout`]
+    /// ([`io::ErrorKind::TimedOut`]).
+    pub async fn connect(
+        &self,
+        local: &LocalIdentity,
+        remote: SocketAddrV6,
+    ) -> io::Result<TcpStream> {
+        self.check_local(local)?;
         let handle = {
             let mut state = self.shared.lock();
             if state.shut {
@@ -682,12 +722,19 @@ impl Netstack {
         }
     }
 
-    /// Send `remote` an ICMPv6 echo request and wait up to `timeout` for the
-    /// reply: the round trip. Fails when the mesh has no route to it
-    /// ([`io::ErrorKind::HostUnreachable`]) or nothing answers in time
-    /// ([`io::ErrorKind::TimedOut`]) — which includes a peer that does not
-    /// answer pings.
-    pub async fn ping(&self, remote: Ipv6Addr, timeout: Duration) -> io::Result<Duration> {
+    /// Send `remote` an ICMPv6 echo request from `local` and wait up to
+    /// `timeout` for the reply: the round trip. Fails when `local` is not the
+    /// stack's identity ([`io::ErrorKind::AddrNotAvailable`]), when the mesh
+    /// has no route to it ([`io::ErrorKind::HostUnreachable`]) or nothing
+    /// answers in time ([`io::ErrorKind::TimedOut`]) — which includes a peer
+    /// that does not answer pings.
+    pub async fn ping(
+        &self,
+        local: &LocalIdentity,
+        remote: Ipv6Addr,
+        timeout: Duration,
+    ) -> io::Result<Duration> {
+        self.check_local(local)?;
         let ours = self.shared.addr;
         let ping = {
             let mut state = self.shared.lock();

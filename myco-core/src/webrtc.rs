@@ -267,8 +267,11 @@ pub(crate) const DEFAULT_STUN: &[&str] = &["stun:stun.cloudflare.com:3478"];
 mod fips_socket;
 mod soy;
 
-/// The mesh stack to put a FIPS socket on, when there is one.
-pub(crate) type MeshStack = Arc<dyn Fn() -> Option<fips_host::netstack::Netstack> + Send + Sync>;
+/// The mesh stack to put a FIPS socket on, and the identity to bind it as,
+/// when there is one.
+pub(crate) type MeshStack = Arc<
+    dyn Fn() -> Option<(fips_host::netstack::Netstack, fips_host::LocalIdentity)> + Send + Sync,
+>;
 
 /// The device's WebRTC: shared by every window.
 pub(crate) struct CoreWebrtc {
@@ -1740,10 +1743,10 @@ impl Session {
         if !self.mesh_path {
             return (Vec::new(), None);
         }
-        let Some(stack) = (self.mesh)() else {
+        let Some((stack, me)) = (self.mesh)() else {
             return (Vec::new(), None);
         };
-        match stack.bind_udp(0) {
+        match stack.bind_udp(&me, 0) {
             Ok(socket) => {
                 let addr = std::net::SocketAddr::V6(socket.local_addr());
                 (vec![Arc::new(fips_socket::FipsUdp(socket))], Some(addr))

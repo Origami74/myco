@@ -372,10 +372,7 @@ impl AppRuntime {
         // node's address, so they need no VpnService (see `mesh_net`). Started
         // before the servers below, which listen on it.
         #[cfg(target_os = "android")]
-        crate::mesh_net::init(
-            rt.handle(),
-            fips::fips_core::identity::Ipv6Address::from_node_addr(node.node_addr()).to_ipv6(),
-        );
+        crate::mesh_net::init(rt.handle(), fips_host::LocalIdentity::of_node(&node));
 
         // The content layer (relay + Blossom + gateway + Library) lives for the
         // whole process; it is independent of the node's start/stop lifecycle.
@@ -2675,7 +2672,7 @@ impl AppRuntime {
                         )
                         // ICE over the mesh too: a candidate on the node's
                         // fd address, through the userspace stack.
-                        .with_mesh(Arc::new(|| crate::mesh_net::stack().cloned()))
+                        .with_mesh(Arc::new(crate::mesh_net::mesh))
                         // And inside a neighborhood, when a napplet names
                         // one: no relay at all.
                         .with_neighbors(neighbors.clone()),

@@ -67,6 +67,15 @@ fn at(addr: Ipv6Addr, port: u16) -> SocketAddrV6 {
     SocketAddrV6::new(addr, port, 0, 0)
 }
 
+/// The identity a test stack runs on: its own address, under a made-up npub.
+/// Leaked, so a dial inside `join!` can borrow it for as long as it runs.
+fn me(stack: &Netstack) -> &'static LocalIdentity {
+    Box::leak(Box::new(LocalIdentity::from_parts(
+        "npub1test",
+        stack.addr(),
+    )))
+}
+
 const WAIT: Duration = Duration::from_secs(10);
 
 /// Poll the actual driver, not a model of its scheduling policy. `start` uses
@@ -121,8 +130,8 @@ fn established_idle_drivers_wait_for_work_not_one_second_ticks() {
         *b_to_a.lock().unwrap() = Some(a.clone());
         let (a_polls, a_driver) = observed_driver(&a);
         let (b_polls, b_driver) = observed_driver(&b);
-        let listener = b.bind(4870).unwrap();
-        let (client, accepted) = tokio::join!(a.connect(at(B, 4870)), listener.accept());
+        let listener = b.bind(me(&b), 4870).unwrap();
+        let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4870)), listener.accept());
         let mut client = client.unwrap();
         let (mut server, _) = accepted.unwrap();
         for _ in 0..16 {
@@ -203,8 +212,8 @@ async fn close_linger_backstop_sends_reset_before_freeing_socket() {
             }
         }
     });
-    let listener = b.bind(4870).unwrap();
-    let (client, accepted) = tokio::join!(a.connect(at(B, 4870)), listener.accept());
+    let listener = b.bind(me(&b), 4870).unwrap();
+    let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4870)), listener.accept());
     let client = client.unwrap();
     let (_server, _) = accepted.unwrap();
     let handle = client.handle;
@@ -261,9 +270,9 @@ async fn listener_backlog_refills_after_last_close_without_ingress() {
             }
         }
     });
-    let listener = b.bind(4870).unwrap();
+    let listener = b.bind(me(&b), 4870).unwrap();
     let (client, accepted) = tokio::time::timeout(WAIT, async {
-        tokio::join!(a.connect(at(B, 4870)), listener.accept())
+        tokio::join!(a.connect(me(&a), at(B, 4870)), listener.accept())
     })
     .await
     .unwrap();
@@ -323,9 +332,9 @@ async fn listener_backlog_refills_after_last_close_without_ingress() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_accept_and_talk_both_ways() {
     let (a, b) = pair(lossless);
-    let listener = b.bind(4870).unwrap();
+    let listener = b.bind(me(&b), 4870).unwrap();
     let (client, accepted) = tokio::join!(
-        tokio::time::timeout(WAIT, a.connect(at(B, 4870))),
+        tokio::time::timeout(WAIT, a.connect(me(&a), at(B, 4870))),
         tokio::time::timeout(WAIT, listener.accept()),
     );
     let mut client = client.unwrap().unwrap();
@@ -352,7 +361,7 @@ async fn connect_accept_and_talk_both_ways() {
 /// (against ~60 ms with none).
 async fn transfer(lose: fn(u64) -> bool) {
     let (a, b) = pair(lose);
-    let listener = b.bind(24243).unwrap();
+    let listener = b.bind(me(&b), 24243).unwrap();
     let data: Vec<u8> = (0..1_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
     let expected = data.clone();
     let reader = tokio::spawn(async move {
@@ -361,7 +370,7 @@ async fn transfer(lose: fn(u64) -> bool) {
         server.read_to_end(&mut got).await.unwrap();
         got
     });
-    let mut client = tokio::time::timeout(WAIT, a.connect(at(B, 24243)))
+    let mut client = tokio::time::timeout(WAIT, a.connect(me(&a), at(B, 24243)))
         .await
         .unwrap()
         .unwrap();
@@ -388,9 +397,9 @@ async fn bulk_transfer_survives_loss() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_reads_as_end_of_stream_and_frees_the_sockets() {
     let (a, b) = pair(lossless);
-    let listener = b.bind(4873).unwrap();
+    let listener = b.bind(me(&b), 4873).unwrap();
     let (a_base, b_base) = (a.socket_count(), b.socket_count());
-    let (client, accepted) = tokio::join!(a.connect(at(B, 4873)), listener.accept());
+    let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4873)), listener.accept());
     let mut client = client.unwrap();
     let (mut server, _) = accepted.unwrap();
 
@@ -418,7 +427,7 @@ async fn closing_reads_as_end_of_stream_and_frees_the_sockets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn many_connections_at_once() {
     let (a, b) = pair(lossless);
-    let listener = b.bind(4870).unwrap();
+    let listener = b.bind(me(&b), 4870).unwrap();
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -432,7 +441,7 @@ async fn many_connections_at_once() {
     let clients = (0..32u64).map(|i| {
         let a = a.clone();
         tokio::spawn(async move {
-            let mut stream = a.connect(at(B, 4870)).await.unwrap();
+            let mut stream = a.connect(me(&a), at(B, 4870)).await.unwrap();
             stream.write_all(&i.to_be_bytes()).await.unwrap();
             let mut buf = [0u8; 8];
             stream.read_exact(&mut buf).await.unwrap();
@@ -449,7 +458,8 @@ async fn a_port_nobody_listens_on_is_not_claimed() {
     let (a, b) = pair(lossless);
     // B claims nothing on 9999, so A's SYN is handed back to the embedder
     // (and here, dropped): the dial is left to its timeout.
-    let dial = tokio::time::timeout(Duration::from_millis(300), a.connect(at(B, 9999))).await;
+    let dial =
+        tokio::time::timeout(Duration::from_millis(300), a.connect(me(&a), at(B, 9999))).await;
     assert!(dial.is_err(), "dial should not have finished");
     let _ = b;
 }
@@ -457,14 +467,17 @@ async fn a_port_nobody_listens_on_is_not_claimed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_listener_per_port_until_dropped() {
     let (a, _b) = pair(lossless);
-    let first = a.bind(4870).unwrap();
-    assert_eq!(a.bind(4870).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    let first = a.bind(me(&a), 4870).unwrap();
+    assert_eq!(
+        a.bind(me(&a), 4870).unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
     assert_eq!(first.local_addr(), at(A, 4870));
     drop(first);
-    a.bind(4870).unwrap();
+    a.bind(me(&a), 4870).unwrap();
     // The ephemeral range is the dialler's.
     assert_eq!(
-        a.bind(61001).unwrap_err().kind(),
+        a.bind(me(&a), 61001).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
 }
@@ -472,7 +485,7 @@ async fn one_listener_per_port_until_dropped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claims_only_its_own_tcp() {
     let (a, _b) = pair(lossless);
-    let _listener = a.bind(4870).unwrap();
+    let _listener = a.bind(me(&a), 4870).unwrap();
     let packet = |dst: Ipv6Addr, next_header: u8, port: u16| {
         let mut p = vec![0u8; 60];
         p[0] = 0x60;
@@ -496,8 +509,8 @@ async fn claims_only_its_own_tcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_stack_ends_its_streams() {
     let (a, b) = pair(lossless);
-    let listener = b.bind(4870).unwrap();
-    let (client, accepted) = tokio::join!(a.connect(at(B, 4870)), listener.accept());
+    let listener = b.bind(me(&b), 4870).unwrap();
+    let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4870)), listener.accept());
     let mut client = client.unwrap();
     let _server = accepted.unwrap();
     // The forwarders hold clones of both stacks, so dropping ours would not
@@ -564,21 +577,21 @@ async fn stalled_handshakes_time_out() {
         ..config(B)
     };
     let (a, b, x) = with_a_vanishing_peer(b, 8);
-    let listener = b.bind(4873).unwrap();
+    let listener = b.bind(me(&b), 4873).unwrap();
     tokio::spawn(async move { while listener.accept().await.is_ok() {} });
     for _ in 0..8 {
         let x = x.clone();
         tokio::spawn(async move {
-            let _ = x.connect(at(B, 4873)).await;
+            let _ = x.connect(me(&x), at(B, 4873)).await;
         });
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     // Full of X's half-open handshakes: A is turned away for now…
-    let early = a.connect(at(B, 4873)).await;
+    let early = a.connect(me(&a), at(B, 4873)).await;
     assert_eq!(early.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
     // …but not for good.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    tokio::time::timeout(WAIT, a.connect(at(B, 4873)))
+    tokio::time::timeout(WAIT, a.connect(me(&a), at(B, 4873)))
         .await
         .unwrap()
         .expect("the listener should accept again");
@@ -593,16 +606,16 @@ async fn one_peer_cannot_fill_a_backlog() {
         ..config(B)
     };
     let (a, b, x) = with_a_vanishing_peer(b, 8);
-    let listener = b.bind(4873).unwrap();
+    let listener = b.bind(me(&b), 4873).unwrap();
     tokio::spawn(async move { while listener.accept().await.is_ok() {} });
     for _ in 0..8 {
         let x = x.clone();
         tokio::spawn(async move {
-            let _ = x.connect(at(B, 4873)).await;
+            let _ = x.connect(me(&x), at(B, 4873)).await;
         });
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    tokio::time::timeout(WAIT, a.connect(at(B, 4873)))
+    tokio::time::timeout(WAIT, a.connect(me(&a), at(B, 4873)))
         .await
         .unwrap()
         .expect("A should still get in");
@@ -618,7 +631,7 @@ async fn one_peer_cannot_take_every_socket() {
         ..config(B)
     };
     let (a, b) = pair_with(config(A), b, lossless);
-    let listener = b.bind(4870).unwrap();
+    let listener = b.bind(me(&b), 4870).unwrap();
     let held = Arc::new(Mutex::new(Vec::new()));
     let keep = held.clone();
     tokio::spawn(async move {
@@ -628,14 +641,14 @@ async fn one_peer_cannot_take_every_socket() {
     });
     let mut mine = Vec::new();
     for _ in 0..64 {
-        match a.connect(at(B, 4870)).await {
+        match a.connect(me(&a), at(B, 4870)).await {
             Ok(s) => mine.push(s),
             Err(_) => break,
         }
     }
     assert_eq!(mine.len(), 16, "A's share");
-    let _back = a.bind(9).unwrap();
-    tokio::time::timeout(WAIT, b.connect(at(A, 9)))
+    let _back = a.bind(me(&a), 9).unwrap();
+    tokio::time::timeout(WAIT, b.connect(me(&b), at(A, 9)))
         .await
         .unwrap()
         .expect("B can still dial out");
@@ -652,7 +665,7 @@ async fn listeners_leave_the_dial_reserve() {
         ..config(B)
     };
     let (a, b) = pair_with(config(A), b, lossless);
-    let listener = b.bind(4870).unwrap();
+    let listener = b.bind(me(&b), 4870).unwrap();
     let held = Arc::new(Mutex::new(Vec::new()));
     let keep = held.clone();
     tokio::spawn(async move {
@@ -662,7 +675,7 @@ async fn listeners_leave_the_dial_reserve() {
     });
     let mut mine = Vec::new();
     while let Ok(Ok(s)) =
-        tokio::time::timeout(Duration::from_millis(500), a.connect(at(B, 4870))).await
+        tokio::time::timeout(Duration::from_millis(500), a.connect(me(&a), at(B, 4870))).await
     {
         mine.push(s);
     }
@@ -671,8 +684,8 @@ async fn listeners_leave_the_dial_reserve() {
         "listeners held {}",
         b.socket_count()
     );
-    let _back = a.bind(9).unwrap();
-    tokio::time::timeout(WAIT, b.connect(at(A, 9)))
+    let _back = a.bind(me(&a), 9).unwrap();
+    tokio::time::timeout(WAIT, b.connect(me(&b), at(A, 9)))
         .await
         .unwrap()
         .expect("the reserve is there for B's own dial");
@@ -685,7 +698,7 @@ async fn a_dial_nobody_answers_times_out() {
         connect_timeout: Duration::from_millis(300),
         ..config(A)
     });
-    let err = tokio::time::timeout(WAIT, a.connect(at(B, 80)))
+    let err = tokio::time::timeout(WAIT, a.connect(me(&a), at(B, 80)))
         .await
         .unwrap()
         .unwrap_err();
@@ -725,7 +738,7 @@ async fn no_route_ends_a_dial_at_once() {
     });
     let dial = tokio::spawn({
         let a = a.clone();
-        async move { a.connect(at(B, 4870)).await }
+        async move { a.connect(me(&a), at(B, 4870)).await }
     });
     let syn = out.recv().await.unwrap();
     let icmp = no_route_for(&syn);
@@ -749,7 +762,7 @@ async fn a_dial_rides_out_its_first_no_routes() {
     assert!(limit > 1);
     let mut dial = tokio::spawn({
         let a = a.clone();
-        async move { a.connect(at(B, 4870)).await }
+        async move { a.connect(me(&a), at(B, 4870)).await }
     });
     let syn = out.recv().await.unwrap();
     for _ in 1..limit {
@@ -777,7 +790,7 @@ async fn a_dial_claims_only_its_own_flow() {
     let (a, mut out) = stack(A);
     let _dial = tokio::spawn({
         let a = a.clone();
-        async move { a.connect(at(B, 4870)).await }
+        async move { a.connect(me(&a), at(B, 4870)).await }
     });
     let syn = out.recv().await.unwrap();
     let port = u16::from_be_bytes([syn[40], syn[41]]);
@@ -805,7 +818,7 @@ async fn a_dial_claims_only_its_own_flow() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ping_comes_back() {
     let (a, _b) = pair(lossless);
-    let rtt = a.ping(B, WAIT).await.unwrap();
+    let rtt = a.ping(me(&a), B, WAIT).await.unwrap();
     assert!(rtt < WAIT);
     assert_eq!(a.socket_count(), 0);
 }
@@ -821,7 +834,10 @@ async fn a_stack_can_keep_quiet() {
         },
         lossless,
     );
-    let err = a.ping(B, Duration::from_millis(300)).await.unwrap_err();
+    let err = a
+        .ping(me(&a), B, Duration::from_millis(300))
+        .await
+        .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     assert_eq!(a.socket_count(), 0);
 }
@@ -832,7 +848,7 @@ async fn no_route_ends_a_ping() {
     let (a, mut out) = stack(A);
     let ping = tokio::spawn({
         let a = a.clone();
-        async move { a.ping(B, WAIT).await }
+        async move { a.ping(me(&a), B, WAIT).await }
     });
     let request = out.recv().await.unwrap();
     let icmp = no_route_for(&request);
@@ -861,8 +877,8 @@ async fn a_silent_peer_is_let_go() {
     let (a, b) = pair_with(short(config(A)), short(config(B)), |_| {
         CUT.load(Ordering::Relaxed)
     });
-    let listener = b.bind(4870).unwrap();
-    let (client, accepted) = tokio::join!(a.connect(at(B, 4870)), listener.accept());
+    let listener = b.bind(me(&b), 4870).unwrap();
+    let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4870)), listener.accept());
     let mut client = client.unwrap();
     let (_server, _) = accepted.unwrap();
     let before = a.socket_count();
@@ -885,8 +901,8 @@ async fn a_silent_peer_is_let_go() {
 #[tokio::test]
 async fn udp_datagrams_cross_between_two_stacks() {
     let (a, b) = pair(lossless);
-    let sa = a.bind_udp(0).unwrap();
-    let sb = b.bind_udp(4000).unwrap();
+    let sa = a.bind_udp(me(&a), 0).unwrap();
+    let sb = b.bind_udp(me(&b), 4000).unwrap();
     assert_eq!(sb.local_addr(), at(B, 4000));
     assert!(a.shared.ephemeral.contains(&sa.local_addr().port()));
 
@@ -917,22 +933,22 @@ async fn udp_datagrams_cross_between_two_stacks() {
 #[tokio::test]
 async fn udp_to_an_unbound_port_is_not_claimed_and_ports_free_on_drop() {
     let (a, b) = stack_pair_raw();
-    let sa = a.bind_udp(5000).unwrap();
-    assert!(a.bind_udp(5000).is_err(), "one socket per port");
+    let sa = a.bind_udp(me(&a), 5000).unwrap();
+    assert!(a.bind_udp(me(&a), 5000).is_err(), "one socket per port");
     let packet = udp::tests_packet(at(B, 9), at(A, 5001), b"x");
     assert!(!a.claims(&packet), "nothing on 5001");
     let packet = udp::tests_packet(at(B, 9), at(A, 5000), b"x");
     assert!(a.claims(&packet));
     drop(sa);
     assert!(!a.claims(&packet), "freed with the socket");
-    assert!(a.bind_udp(5000).is_ok());
+    assert!(a.bind_udp(me(&a), 5000).is_ok());
     drop(b);
 }
 
 #[tokio::test]
 async fn udp_reaches_mesh_addresses_only() {
     let (a, _b) = stack_pair_raw();
-    let s = a.bind_udp(0).unwrap();
+    let s = a.bind_udp(me(&a), 0).unwrap();
     let err = s
         .send_to(b"x", "[2001:db8::1]:3478".parse().unwrap())
         .unwrap_err();
@@ -942,7 +958,7 @@ async fn udp_reaches_mesh_addresses_only() {
 #[tokio::test]
 async fn a_full_udp_inbox_drops_rather_than_grows() {
     let (a, _rx) = stack(A);
-    let s = a.bind_udp(6000).unwrap();
+    let s = a.bind_udp(me(&a), 6000).unwrap();
     for i in 0..UDP_QUEUE + 10 {
         let p = udp::tests_packet(at(B, 1), at(A, 6000), &[i as u8]);
         assert!(a.offer(p).is_ok());
@@ -957,7 +973,7 @@ async fn a_full_udp_inbox_drops_rather_than_grows() {
 #[tokio::test]
 async fn a_udp_inbox_is_capped_in_bytes_too() {
     let (a, _rx) = stack(A);
-    let s = a.bind_udp(6050).unwrap();
+    let s = a.bind_udp(me(&a), 6050).unwrap();
     let fits = UDP_QUEUE_BYTES / UDP_MAX_PAYLOAD;
     assert!(fits < UDP_QUEUE, "the byte cap binds first");
     for i in 0..fits + 3 {
@@ -979,7 +995,7 @@ async fn a_udp_inbox_is_capped_in_bytes_too() {
 #[tokio::test]
 async fn ephemeral_udp_ports_are_not_handed_out_in_order() {
     let (a, _rx) = stack(A);
-    let sockets: Vec<_> = (0..16).map(|_| a.bind_udp(0).unwrap()).collect();
+    let sockets: Vec<_> = (0..16).map(|_| a.bind_udp(me(&a), 0).unwrap()).collect();
     let ports: Vec<u16> = sockets.iter().map(|s| s.local_addr().port()).collect();
     assert!(ports.iter().all(|p| a.shared.ephemeral.contains(p)));
     let distinct: HashSet<u16> = ports.iter().copied().collect();
@@ -994,9 +1010,9 @@ async fn a_random_udp_port_skips_bound_ones_and_runs_out_cleanly() {
         ephemeral: 62000..=62003,
         ..config(A)
     });
-    let held = a.bind_udp(62001).unwrap();
+    let held = a.bind_udp(me(&a), 62001).unwrap();
     let picked: HashSet<u16> = (0..3)
-        .map(|_| a.bind_udp(0).unwrap())
+        .map(|_| a.bind_udp(me(&a), 0).unwrap())
         .map(|s| {
             let port = s.local_addr().port();
             std::mem::forget(s);
@@ -1004,7 +1020,7 @@ async fn a_random_udp_port_skips_bound_ones_and_runs_out_cleanly() {
         })
         .collect();
     assert_eq!(picked, HashSet::from([62000, 62002, 62003]));
-    let err = a.bind_udp(0).unwrap_err();
+    let err = a.bind_udp(me(&a), 0).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
     drop(held);
 }
@@ -1012,7 +1028,7 @@ async fn a_random_udp_port_skips_bound_ones_and_runs_out_cleanly() {
 #[tokio::test]
 async fn a_udp_reader_learns_the_stack_stopped() {
     let (a, _rx) = stack(A);
-    let s = a.bind_udp(6100).unwrap();
+    let s = a.bind_udp(me(&a), 6100).unwrap();
     let reader = tokio::spawn(async move {
         let got = s.recv_from().await;
         (got.map(|_| ()).map_err(|e| e.kind()), s)
@@ -1031,4 +1047,28 @@ fn stack_pair_raw() -> (Netstack, Netstack) {
     let (a, _) = stack(A);
     let (b, _) = stack(B);
     (a, b)
+}
+
+/// The stack's own identity opens sockets; any other is refused, by every
+/// call that listens or dials, with an error naming the address it runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_stacks_own_identity_opens_sockets() {
+    let (a, b) = pair(lossless);
+    let listener = b.bind(me(&b), 4870).unwrap();
+    let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4870)), listener.accept());
+    client.unwrap();
+    accepted.unwrap();
+    a.bind_udp(me(&a), 0).unwrap();
+
+    // B's identity on A's stack: the npub does not matter, the address does.
+    let stranger = me(&b);
+    let refused = |e: io::Error| {
+        assert_eq!(e.kind(), io::ErrorKind::AddrNotAvailable);
+        assert!(e.to_string().contains(&A.to_string()), "{e}");
+    };
+    refused(a.bind(stranger, 4871).unwrap_err());
+    refused(a.connect(stranger, at(B, 4870)).await.unwrap_err());
+    refused(a.bind_udp(stranger, 0).unwrap_err());
+    refused(a.ping(stranger, B, WAIT).await.unwrap_err());
+    assert_eq!(a.socket_count(), 1, "a refused call takes no socket");
 }

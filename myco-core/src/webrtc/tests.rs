@@ -684,6 +684,11 @@ async fn two_devices_connect_over_the_mesh_alone() {
     );
 }
 
+/// A test stack's identity: its own address, under a made-up npub.
+fn me(stack: &fips_host::netstack::Netstack) -> fips_host::LocalIdentity {
+    fips_host::LocalIdentity::from_parts("npub1test", stack.addr())
+}
+
 /// A device that has only the mesh: no interface at all.
 fn mesh_only(relay: &Arc<Relay>, keys: &Keys, stack: fips_host::netstack::Netstack) -> Device {
     let d = device(relay, keys);
@@ -691,7 +696,7 @@ fn mesh_only(relay: &Arc<Relay>, keys: &Keys, stack: fips_host::netstack::Netsta
         core: d
             .core
             .bound_to(&[])
-            .with_mesh(Arc::new(move || Some(stack.clone()))),
+            .with_mesh(Arc::new(move || Some((stack.clone(), me(&stack))))),
         signer: d.signer,
     }
 }
@@ -736,7 +741,9 @@ async fn an_ephemeral_session_offers_no_mesh_address() {
     let da = {
         let d = device(&relay, &ka);
         Device {
-            core: d.core.with_mesh(Arc::new(move || Some(ma.clone()))),
+            core: d
+                .core
+                .with_mesh(Arc::new(move || Some((ma.clone(), me(&ma))))),
             signer: d.signer,
         }
     };
