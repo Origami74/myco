@@ -835,6 +835,19 @@ impl Netstack {
         result
     }
 
+    /// Whether something on the stack holds `port`: a TCP listener or a
+    /// bound UDP socket. A dial's local port does not count; dials take
+    /// theirs from [`Config::ephemeral`].
+    pub fn holds_port(&self, port: u16) -> bool {
+        self.shared.udp_bound(port)
+            || self
+                .shared
+                .listening
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&port)
+    }
+
     /// Sockets the stack holds right now, of every kind.
     #[doc(hidden)]
     pub fn socket_count(&self) -> usize {

@@ -20,11 +20,14 @@
 //!   mesh: a bridge between the node, the netstack and the TUN, `.fips` DNS
 //!   for those apps, and a native pump over the TUN's fd. The node never
 //!   needs it.
+//! - [`share`] — one node for several apps, with no VPN: the owner hands
+//!   each client app a packet pipe and its ports, and the client runs its own
+//!   netstack on it.
 //!
 //! Where it is headed, so new FIPS plumbing lands here rather than in the app:
 //! the platform transports (BLE, Wi-Fi Aware, hotspot,
 //! USB), and finding a FIPS node another app on the device already runs and
-//! using it instead of starting one. The open design questions, and what has
+//! using it instead of starting one ([`share`] is the data plane for that). The open design questions, and what has
 //! been settled, are in `docs/open-questions.md` beside this crate.
 
 #[cfg(unix)]
@@ -35,6 +38,8 @@ pub mod names;
 pub mod netstack;
 #[cfg(feature = "node")]
 pub mod node;
+#[cfg(all(unix, feature = "node"))]
+pub mod share;
 #[cfg(all(unix, feature = "node"))]
 pub mod tun;
 

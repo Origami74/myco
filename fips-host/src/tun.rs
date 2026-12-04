@@ -8,8 +8,9 @@
 //! that TUN; it only exposes the mesh to other apps.
 //!
 //! - [`Bridge`] — sits between the node's channels, the netstack and the TUN.
-//!   Inbound, the netstack takes what it [claims](Netstack::claims) and the
-//!   TUN gets the rest, or nothing gets it when no TUN is attached. Outbound,
+//!   Inbound, the netstack takes what it [claims](Netstack::claims), then
+//!   the apps sharing the node ([`set_share`](Bridge::set_share)) take their
+//!   own, and the TUN gets the rest, or nothing gets it when no TUN is attached. Outbound,
 //!   it takes what an app sends into the TUN: DNS to [`DNS_SENTINEL`] is
 //!   answered here, mesh packets go to the node, anything else to
 //!   [`Hooks::off_mesh`].
@@ -82,6 +83,8 @@ struct Inner {
     /// See [`Bridge::mss_ceiling`].
     max_mss: AtomicU16,
     netstack: OnceLock<Netstack>,
+    /// Other apps sharing the node: offered what the netstack does not claim.
+    share: OnceLock<crate::share::Hub>,
     /// Filters what reaches the TUN; outlives the fd.
     firewall: Firewall,
     /// A packet a retired writer took off the queue, for the next to write.
@@ -104,6 +107,7 @@ impl Bridge {
                 // minimum, less the IPv6 and TCP headers.
                 max_mss: AtomicU16::new(1220),
                 netstack: OnceLock::new(),
+                share: OnceLock::new(),
                 firewall: Firewall::new(),
                 held: Mutex::new(None),
                 upstream: Mutex::new(Vec::new()),
@@ -115,6 +119,13 @@ impl Bridge {
     /// [claims](Netstack::claims). Once per bridge; false if one is set.
     pub fn set_netstack(&self, stack: Netstack) -> bool {
         self.inner.netstack.set(stack).is_ok()
+    }
+
+    /// Hand inbound packets the netstack does not claim to `hub` next, for
+    /// the apps sharing the node ([`crate::share`]); the TUN gets what it
+    /// hands back. Once per bridge; false if one is set.
+    pub fn set_share(&self, hub: crate::share::Hub) -> bool {
+        self.inner.share.set(hub).is_ok()
     }
 
     /// Install a node's app-owned-TUN channel ends (from
@@ -137,14 +148,21 @@ impl Bridge {
         self.inner.max_mss.store(max_mss, Ordering::Relaxed);
     }
 
-    /// One packet from the node: the netstack's, the TUN's if the firewall
-    /// lets it through, or nobody's.
+    /// One packet from the node: the netstack's, a sharing app's, the TUN's
+    /// if the firewall lets it through, or nobody's.
     fn inbound(&self, mut packet: Vec<u8>) {
         // Whichever end terminates the flow, so a peer that does not clamp
         // its own SYN is still sent segments that fit.
         self.clamp_mss(&mut packet, Direction::Inbound);
         let packet = match self.inner.netstack.get() {
             Some(stack) => match stack.offer(packet) {
+                Ok(()) => return,
+                Err(packet) => packet,
+            },
+            None => packet,
+        };
+        let packet = match self.inner.share.get() {
+            Some(hub) => match hub.offer(packet) {
                 Ok(()) => return,
                 Err(packet) => packet,
             },
