@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Other FIPS apps can use Myco's node.** Turn on "Let other FIPS apps use
+  this node" in Settings, and apps you allow can reach the mesh through Myco
+  without starting a node of their own, and without the VPN. They act as
+  this device on the mesh, so Android asks you for each app. Off by default.
+
 ### Changed
 
 - **Other apps on the mesh are no longer open to it.** With "Allow other

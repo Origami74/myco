@@ -206,6 +206,47 @@ Blossom store has no port.
 **Open question:** whether Myco should offer a setting for the firewall's
 allowlist, for a user who runs a server in another app.
 
+### 3.1.1 Other FIPS apps on this node
+
+With "Let other FIPS apps use this node" on, an app the user has granted
+`org.fips.permission.USE_NODE` can bind Myco's `org.fips.NODE` service and
+use the node directly, with no VPN
+([../fips/mesh-stack.md](../fips/mesh-stack.md#other-fips-apps-on-this-node)).
+
+What such an app **can** do:
+
+- **Act as this device on the mesh.** Today every app shares the node's npub
+  and mesh address. A peer cannot tell its connections from Myco's. That is
+  why the permission is `dangerous` (Android asks the user per app, and the
+  grant can be revoked), not `normal` (any app would get it silently).
+  `signature` would shut out FIPS apps from other developers.
+- **Dial any mesh address**, and resolve `<npub>.fips` names through Myco,
+  which teaches the node the peer's key.
+- **Listen on the ports Myco grants it** (1024–16383, at most 8), and take
+  replies on its own block of ports. Peers can then reach those servers.
+- **Read the node's status:** its peers, their npubs and transports.
+
+What it **cannot** do:
+
+- **Send from another address or another app's port.** Myco checks each
+  packet's source and drops the rest.
+- **Take Myco's ports** (4870–4879 and whatever Myco's own stack holds), or
+  another app's.
+- **See another app's traffic**, or traffic for Myco: it gets only packets
+  for its own ports, through its own stateful firewall.
+- **Starve anyone.** Its queue is bounded; packets it does not read are
+  dropped for it alone.
+- **Reach Myco's content, keys or link service** except over the mesh, like
+  any peer.
+
+Myco sees every packet such an app sends and receives. Two gates: the switch
+(the service component is disabled while it is off), and the per-app
+permission. Each call rechecks both.
+
+**Squatting:** an app that declares `org.fips.permission.USE_NODE` before
+Myco is installed blocks Myco's install (Android refuses a duplicate
+permission from another signer). That is a denial of service, not a way in.
+
 ### 3.2 Relay and Blossom are not on the mesh
 
 Myco's own relay and Blossom are not reachable from other phones, so there

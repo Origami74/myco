@@ -53,9 +53,13 @@ Inbound packets from the node pass through `fips_host::tun::Bridge`:
    its own pings. It also takes ICMPv6 "destination unreachable" about one of
    its own dials or pings. A ping ends at once; a dial ends at the third,
    since the node can learn the route a moment after the first SYN.
-2. **The VPN's TUN** gets everything else, if it is attached and the
+2. **Another FIPS app sharing the node** (see
+   [other FIPS apps on this node](#other-fips-apps-on-this-node)) takes TCP
+   and UDP to a port the owner gave it, through its own firewall, and ICMPv6
+   replies and errors about its own flows.
+3. **The VPN's TUN** gets everything else, if it is attached and the
    [firewall](#the-firewall) lets it through.
-3. **Nothing** gets it otherwise. It is dropped, not queued.
+4. **Nothing** gets it otherwise. It is dropped, not queued.
 
 The ephemeral range sits above the kernel's `ip_local_port_range`
 (32768–60999, or 32768–61000 on older kernels), so the kernel's own mesh
@@ -198,6 +202,46 @@ only with replies (see [the firewall](#the-firewall)).
 
 Refusing the VPN, or another app holding the slot, now costs only that. Myco's
 own mesh keeps working.
+
+## Other FIPS apps on this node
+
+A FIPS app that knows it (fips2go, say) can use Myco's node instead of
+starting its own, with no VPN in either app. "**Let other FIPS apps use this
+node**" (`share_node`, off by default) enables a bound service:
+
+- **Action** `org.fips.NODE`, AIDL `org.fips.IFipsNode`
+  (`android/app/src/main/aidl/`), in `fipsnode/FipsNodeService.kt`.
+- **Permission** `org.fips.permission.USE_NODE`, protection level
+  `dangerous`: Android asks the user per app.
+- **`attach()`** returns the app's end of a packet pipe (a
+  `ParcelFileDescriptor`; `SOCK_SEQPACKET`, one IPv6 packet per message) and
+  its grant: the npub and mesh address its sockets act for, and its block of
+  ports. **`request`, `resolve`, `listen`, `status`** carry
+  `fips_host::share`'s requests as JSON.
+
+The app runs `fips_host::share::Client`: its own netstack on the pipe. The
+core (`myco-core/src/node_share.rs`) runs `fips_host::share::Hub`, which sits
+in the bridge after Myco's own stack.
+
+Ports, while every app shares the node's one address:
+
+| Range | Whose |
+| --- | --- |
+| `4870–4879` | Myco's, never handed out |
+| `1024–16383` | listen ports, by request, at most 8 per app |
+| `16384–32767` | dial blocks, 256 ports per app, at most 16 apps |
+| `32768–60999` | the kernel's: apps on the VPN |
+| `61001–65535` | Myco's own dials |
+
+A packet from an app must come from the shared address and one of its own
+ports, or it is dropped. An app's ports are freed when its pipe closes, it
+detaches, or the switch goes off. Its queue is bounded: an app that stops
+reading loses its own packets, nobody else's. Names it looks up go through
+Myco (resolve-then-register), never a system resolver.
+
+Later each app gets its own identity (own npub and address); the grant then
+names it, and nothing else changes. Open questions:
+[`fips-host/docs/open-questions.md`](../../../fips-host/docs/open-questions.md) §4.
 
 ## Holding up against peers
 

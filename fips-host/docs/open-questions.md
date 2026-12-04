@@ -12,7 +12,7 @@ and kept up to date as the questions are settled.
 | §1 MSS on narrow paths | Open. Measure on devices first. |
 | §2 Status from memory | Built: `fips_host::control::StatusCache` (polling). Upstream `subscribe` on fips branch `feat/control-subscribe`; the cache moves onto it once merged. |
 | §3 System TUN | Built: `fips_host::tun` with the stateful firewall, the fd swap and the IPv6 route rules. The per-destination clamp waits on §1. |
-| §4 Sharing one node | Decided in outline; not built. `fips_host::LocalIdentity` is in place for per-app identities. |
+| §4 Sharing one node | First version built: `fips_host::share` (hub, client, control messages) and Myco's `org.fips.NODE` service. One identity for all apps. Untested on devices; no client app yet. |
 | §5 UDP lanes and mDNS | Not a Myco problem; an upstream fix for fips2go. |
 
 ## 1. MSS on narrow paths
@@ -164,8 +164,60 @@ What `fips_host::tun` does now:
 ## 4. Sharing one node between apps
 
 Two FIPS apps on a phone should share one node, not run two identities on the
-same radios. Decided in outline below; not built. fips2go would want to speak
-it.
+same radios. Decided in outline below; the VPN-free path is built (see
+[What is built](#what-is-built-2026-12-04)). fips2go would want to speak it.
+
+### What is built (2026-12-04)
+
+- **`fips_host::share::Hub`** (owner). `attach()` gives a client a
+  `SOCK_SEQPACKET` socketpair (`SOCK_DGRAM` on macOS, which lacks it), a
+  `Grant` (identity, port block) and a `ClientHandle` for its requests.
+  `tun::Bridge::set_share` puts it after the owner's netstack and before the
+  system TUN.
+- **`fips_host::share::Client`** (client). A netstack on the pipe, dialling
+  from its block; `connect(npub, port)`, `listen`, `bind_udp`, `resolve`,
+  `status`, over a `Control` trait. `JsonControl` carries it over anything
+  that moves strings.
+- **Control messages:** `Request` (`Resolve`, `Listen`, `Unlisten`,
+  `Status`) and `Response` (`Resolved`, `Listening`, `Unlistened`,
+  `Status(control::Status)`, `Error`), each with a JSON form.
+- **Ports:** dial blocks of 256 from 16384–32767; listen ports by request
+  from 1024–16383, 8 per client; at most 16 clients. Never a reserved port or
+  one the owner's stack holds. Freed when the pipe closes or the owner
+  disconnects the client.
+- **Checks:** outbound, source address and port must be the client's (else
+  dropped and counted); TCP, UDP and echo requests only, to `fd00::/8`.
+  Inbound, a `tun::Firewall` per client, its listen ports allowlisted.
+  Per-client queues are bounded (512).
+- **Myco** (`myco-core/src/node_share.rs`, `fipsnode/FipsNodeService.kt`):
+  action `org.fips.NODE`, AIDL `org.fips.IFipsNode`, permission
+  `org.fips.permission.USE_NODE` (`dangerous`), off behind "Let other FIPS
+  apps use this node". Clients keyed by uid.
+- **Proved in host tests** (`fips-host/src/share/tests.rs`): two clients and
+  the owner dialling one remote; inbound to a listen port reaching its client
+  only; spoofed sources dropped; a client that stops reading not blocking
+  another; ports freed on leaving; names resolved through the owner; the
+  bridge's order.
+
+### Still open
+
+- **Device test.** Nothing has run on a phone. Needs a client app (fips2go,
+  or a small test app) binding `org.fips.NODE`.
+- **A client SDK on Android.** The Rust `Client` is there; the Kotlin side
+  that binds the service, adopts the fd and carries `Control` over Binder
+  (as `JsonControl`) is not.
+- **Who owns the node** when two FIPS apps are installed: still open. Myco
+  only offers; it never looks for another app's node.
+- **Per-app identity.** Waits on fips giving a node extra identities. Then
+  the grant names the app's own identity and the hub matches its address.
+- **The system TUN's apps share the address too.** A kernel socket can bind
+  any port, including a client's block; the firewall keeps the TUN closed to
+  new inbound flows, but an outbound flow from such a port would be
+  misrouted to the client. Rare (the kernel dials from 32768 up).
+- **Path MTU** (§1) applies to clients as to the owner.
+- **Binder death.** Ports free when the pipe closes, which a client's death
+  does. A client that dies holding a dup of its pipe elsewhere would hold
+  them; `linkToDeath` on a client token would close that gap.
 
 ### What is shared, and what is not
 
