@@ -14,4 +14,6 @@
     <string name="invite_code">Code %1$s</string>
     <string name="invite_expired">This invitation has expired. Ask for a new one.</string>
     <string name="invite_check_code">They\'ll see code %1$s</string>
+    <string name="perm_use_node_label">use this device\'s mesh identity</string>
+    <string name="perm_use_node_description">Lets the app reach the FIPS mesh through Myco\'s node, as this device: dial and accept connections on the mesh and look up .fips names.</string>
 </resources>

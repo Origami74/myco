@@ -70,6 +70,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.myco.LocalSystemAsker
 import app.myco.core.AppCoreClient
+import app.myco.fipsnode.NodeSharing
 import app.myco.core.AppState
 import app.myco.core.NativeActions
 import app.myco.onboarding.SystemAsk
@@ -316,6 +317,21 @@ private fun RootSettings(
                 subtitle = "Other apps can reach mesh devices and .fips names. Uses Android’s VPN slot",
                 checked = shareMesh,
                 onToggle = onShareMeshToggle,
+                enabled = meshEnabled,
+            )
+            RowDivider()
+            // Other FIPS apps on this node, no VPN: they bind Myco's service
+            // and get a packet pipe. Off unless asked for.
+            var shareNode by remember { mutableStateOf(NodeSharing.enabled(context)) }
+            ToggleRow(
+                icon = Icons.Filled.Share,
+                title = "Let other FIPS apps use this node",
+                subtitle = "Apps you allow reach the mesh as this device. No VPN",
+                checked = shareNode,
+                onToggle = {
+                    NodeSharing.setEnabled(context, it)
+                    shareNode = it
+                },
                 enabled = meshEnabled,
             )
             RowDivider()

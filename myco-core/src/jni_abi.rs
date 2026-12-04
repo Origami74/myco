@@ -1147,3 +1147,62 @@ pub extern "system" fn Java_app_myco_core_NativeCore_nearbySave(
     };
     jstr(&mut env, answer.to_string())
 }
+
+// ---- Other FIPS apps on this node (`org.fips.NODE`, see `node_share`) ----
+
+/// Kotlin → Rust: the user's "Let other FIPS apps use this node" switch. Off
+/// lets every attached app go.
+#[no_mangle]
+pub extern "system" fn Java_app_myco_core_NativeCore_nodeShareSetEnabled(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) {
+    crate::node_share::set_enabled(enabled != 0);
+}
+
+/// Kotlin → Rust: attach the app with `uid` (Binder's calling uid). Returns
+/// `{"fd": <pipe>, "grant": {npub, addr, block, listen}}`, the fd now
+/// Kotlin's to wrap (`ParcelFileDescriptor.adoptFd`) and hand over, or
+/// `{"error": "…"}`.
+#[no_mangle]
+pub extern "system" fn Java_app_myco_core_NativeCore_nodeShareAttach(
+    mut env: JNIEnv,
+    _class: JClass,
+    uid: jni::sys::jint,
+) -> jstring {
+    use std::os::fd::IntoRawFd as _;
+    let answer = match crate::node_share::attach(uid as u32) {
+        Ok((grant, fd)) => {
+            let grant: serde_json::Value = serde_json::from_str(&grant).unwrap_or_default();
+            serde_json::json!({ "fd": fd.into_raw_fd(), "grant": grant })
+        }
+        Err(e) => serde_json::json!({ "error": e }),
+    };
+    jstr(&mut env, answer.to_string())
+}
+
+/// Kotlin → Rust: one request from the app with `uid`, a
+/// `fips_host::share::Request` as JSON; the `Response` as JSON. Blocks the
+/// Binder thread it is called on, never the main thread.
+#[no_mangle]
+pub extern "system" fn Java_app_myco_core_NativeCore_nodeShareRequest(
+    mut env: JNIEnv,
+    _class: JClass,
+    uid: jni::sys::jint,
+    request: JString,
+) -> jstring {
+    let request = get_string(&mut env, &request);
+    let answer = crate::node_share::request(uid as u32, &request);
+    jstr(&mut env, answer)
+}
+
+/// Kotlin → Rust: let the app with `uid` go (it unbound, or died).
+#[no_mangle]
+pub extern "system" fn Java_app_myco_core_NativeCore_nodeShareDetach(
+    _env: JNIEnv,
+    _class: JClass,
+    uid: jni::sys::jint,
+) {
+    crate::node_share::detach(uid as u32);
+}

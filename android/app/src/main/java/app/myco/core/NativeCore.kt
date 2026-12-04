@@ -291,4 +291,19 @@ internal object NativeCore {
 
     /** Stop the native TUN pump; it closes its descriptor within a quarter second. */
     external fun tunStopPump()
+
+    /** "Let other FIPS apps use this node" (`fipsnode.NodeSharing`). Off lets
+     *  every attached app go. */
+    external fun nodeShareSetEnabled(enabled: Boolean)
+
+    /** Attach the app with [uid]: `{"fd": n, "grant": {…}}`, the fd ours to
+     *  adopt and hand over, or `{"error": "…"}`. */
+    external fun nodeShareAttach(uid: Int): String
+
+    /** One `fips_host::share::Request` from the app with [uid], as JSON; the
+     *  `Response` as JSON. Blocks: call it on a Binder thread. */
+    external fun nodeShareRequest(uid: Int, requestJson: String): String
+
+    /** Let the app with [uid] go and free its ports. */
+    external fun nodeShareDetach(uid: Int)
 }

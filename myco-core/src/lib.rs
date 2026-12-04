@@ -120,6 +120,10 @@ mod update_gate;
 // through a system TUN.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod mesh_net;
+// Other FIPS apps on Myco's node over packet pipes (fips_host::share), served
+// by the Android `org.fips.NODE` service through jni_abi; Android-only consumer.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod node_share;
 // Myco's fips_host::tun bridge and pump. Pumped only by the Android
 // VpnService (via tun_bridge_jni) and installed only on Android, so its fns
 // read as dead on the host build.

@@ -1,6 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Another app using this node (FipsNodeService, org.fips.NODE): it acts
+         on the mesh as this device, under this device's npub. "dangerous",
+         so Android asks the user per app and the grant shows (and can be
+         revoked) in the app's permissions. Not "normal": any app could take
+         it silently. Not "signature": FIPS apps from other developers (fips2go)
+         could never get it. -->
+    <permission
+        android:name="org.fips.permission.USE_NODE"
+        android:label="@string/perm_use_node_label"
+        android:description="@string/perm_use_node_description"
+        android:protectionLevel="dangerous" />
+
     <!-- BLE: legacy permissions for API <= 30 -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
@@ -315,6 +327,21 @@
                 android:value="false" />
             <intent-filter>
                 <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
+        <!-- This node, for other FIPS apps on the device, with no VPN: each
+             gets a packet pipe and its own ports (fips_host::share). Disabled
+             until the user turns on "Let other FIPS apps use this node"
+             (fipsnode.NodeSharing enables the component), and bound only by
+             apps holding USE_NODE, which the user grants per app. -->
+        <service
+            android:name=".fipsnode.FipsNodeService"
+            android:enabled="false"
+            android:exported="true"
+            android:permission="org.fips.permission.USE_NODE">
+            <intent-filter>
+                <action android:name="org.fips.NODE" />
             </intent-filter>
         </service>
 

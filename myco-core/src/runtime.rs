@@ -474,6 +474,10 @@ impl AppRuntime {
         // which also records whether the feed works at all. `state()` reads it
         // synchronously.
         let peer_status = StatusCache::new();
+        // Other FIPS apps may share the node through Myco (off until the
+        // user allows it); the hub sits on the mesh stack started above.
+        #[cfg(target_os = "android")]
+        crate::node_share::init(rt.handle(), peer_status.clone());
         // Nearby reads who is in reach off the same snapshot, with the
         // radios' lane record to tell Wi-Fi Aware from plain UDP.
         link_service
