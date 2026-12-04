@@ -7,10 +7,17 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.ProxyInfo
 import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import app.myco.MainActivity
 import app.myco.R
@@ -20,6 +27,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,21 +83,53 @@ class MycoVpnService : VpnService() {
      *  block in startTun). */
     @Volatile private var curProbeRoutes: Boolean = false
 
-    /** Watches for IPv6 internet appearing/vanishing underneath, which changes
-     *  whether the tunnel needs the probe routes. Registered while the TUN is up. */
-    private var netCallback: ConnectivityManager.NetworkCallback? = null
+    /** Watch the networks underneath while the TUN is up: their changes move
+     *  the upstream resolvers and can flip the probe-route decision. */
+    private val netCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
+
+    /** The network the system would give a non-VPN app (Android 12+'s
+     *  best-matching callback); null below 12, or with none. */
+    private var systemDefault: Network? = null
+
+    /**
+     * The one thread every tunnel change runs on: start intents, the network
+     * callbacks, the debounced recheck and teardown. Callbacks used to run on
+     * ConnectivityThread while start intents ran on main, with `tun`, `relay`
+     * and the `cur*` fields shared unlocked — two overlapping reconfigs could
+     * both establish(), or close the tunnel the pump was just handed.
+     */
+    private lateinit var netThread: HandlerThread
+    private lateinit var net: Handler
+
+    /** Coalesces a burst of network callbacks into one [recheck]. */
+    private val debounce = Debounce(RECHECK_QUIET_MS, RECHECK_MAX_WAIT_MS)
+    private val recheckRun = Runnable {
+        debounce.fired()
+        recheck()
+    }
+
+    /** The upstream list last handed to the core, to log only changes. */
+    private var lastUpstreamDns: String? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        netThread = HandlerThread("myco-vpn-net").also { it.start() }
+        net = Handler(netThread.looper)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopTun()
-            stopSelf()
+            net.post {
+                stopTun()
+                // Only if no start arrived after this stop.
+                stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
-        startTun(
-            intent?.getStringExtra(EXTRA_ULA).orEmpty(),
-            intent?.getIntExtra(EXTRA_MTU, 0) ?: 0,
-            intent?.getStringExtra(EXTRA_EXIT_PROXY).orEmpty(),
-        )
+        val ula = intent?.getStringExtra(EXTRA_ULA).orEmpty()
+        val mtu = intent?.getIntExtra(EXTRA_MTU, 0) ?: 0
+        val exit = intent?.getStringExtra(EXTRA_EXIT_PROXY).orEmpty()
+        net.post { startTun(ula, mtu, exit) }
         return START_STICKY
     }
 
@@ -102,7 +143,9 @@ class MycoVpnService : VpnService() {
         // A SOCKS exit only counts once it parses: a malformed one must not
         // claim the default routes with nothing behind them.
         val socks = isSocksExit(exitProxy) && parseExit(exitProxy, 1080) != null
-        val probeRoutes = wantProbeRoutes(socks)
+        val nets = readNetworks()
+        val picked = UnderlyingNetwork.pick(nets, defaultNetwork())
+        val probeRoutes = UnderlyingNetwork.wantProbeRoutes(socks, picked)
 
         // Already up on this exact config — nothing to do. A changed one (the
         // user set or cleared the exit, or IPv6 appeared/vanished underneath)
@@ -115,6 +158,7 @@ class MycoVpnService : VpnService() {
             if (ula == curUla && mtuHint == curMtu && exitProxy == curExit &&
                 probeRoutes == curProbeRoutes
             ) {
+                pushUpstreamDns(nets, picked, socks, probeRoutes)
                 return
             }
             Log.i(TAG, "reconfiguring TUN (exit='$exitProxy', probeRoutes=$probeRoutes)")
@@ -236,12 +280,14 @@ class MycoVpnService : VpnService() {
             }
             relay?.close()
             relay = null
-            android.widget.Toast.makeText(
-                this,
-                "Couldn't start the mesh adapter — another VPN may be active. " +
-                    "Turn off any always-on VPN, then try again.",
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
+            Handler(Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(
+                    this,
+                    "Couldn't start the mesh adapter — another VPN may be active. " +
+                        "Turn off any always-on VPN, then try again.",
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
             stopSelf()
             return
         }
@@ -251,9 +297,8 @@ class MycoVpnService : VpnService() {
         // authoritatively — so mesh names resolve or not depending on which
         // server was picked. Instead the core relays every non-`.fips` query to
         // these itself (see fips_host::tun), keeping one answer for one question.
-        NativeCore.setUpstreamDns(
-            underlyingDnsServers(socks, probeRoutes).joinToString(",") { it.hostAddress ?: "" },
-        )
+        // They follow the network underneath: see recheck.
+        pushUpstreamDns(nets, picked, socks, probeRoutes)
         NativeCore.setSocksExit(
             if (socks && exit != null) {
                 val (h, p) = exit
@@ -316,130 +361,152 @@ class MycoVpnService : VpnService() {
     }
 
     /**
-     * Re-run the probe-route decision when the networks underneath change
-     * (Wi-Fi with real IPv6 comes or goes, cellular hands over). [startTun] is
-     * idempotent for an unchanged config, so this only re-establishes when the
-     * answer flips.
+     * Follow the networks underneath (Wi-Fi comes or goes, cellular hands
+     * over, a network validates): every non-VPN network with internet, and on
+     * Android 12+ the one the system would pick. Each change schedules a
+     * debounced [recheck] on [net]. Idempotent.
      */
     private fun watchUnderlyingNetworks() {
-        if (netCallback != null) return
+        if (netCallbacks.isNotEmpty()) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            private fun recheck() {
-                if (!running.get()) return
-                // A callback landing while the tunnel is being torn down must
-                // not drive startTun with an empty ULA, which would take the
-                // "nothing to serve" branch and stopSelf() the whole tunnel.
-                val ula = curUla
-                if (ula.isEmpty()) return
-                // Only the probe-route decision depends on the networks
-                // underneath, so leave the tunnel alone unless it changed.
-                val socks = isSocksExit(curExit) && parseExit(curExit, 1080) != null
-                if (wantProbeRoutes(socks) == curProbeRoutes) return
-                startTun(ula, curMtu, curExit)
+        // NetworkRequest.Builder() asks for NOT_VPN by default, so our own
+        // tunnel is never reported.
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val any = ChangeCallback()
+        runCatching { cm.registerNetworkCallback(request, any, net) }
+            .onSuccess { netCallbacks += any }
+            .onFailure { Log.w(TAG, "registerNetworkCallback failed", it) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val best = object : ChangeCallback() {
+                override fun onAvailable(network: Network) {
+                    systemDefault = network
+                    super.onAvailable(network)
+                }
+
+                override fun onLost(network: Network) {
+                    if (systemDefault == network) systemDefault = null
+                    super.onLost(network)
+                }
             }
-            override fun onAvailable(network: android.net.Network) = recheck()
-            override fun onLost(network: android.net.Network) = recheck()
-            override fun onLinkPropertiesChanged(
-                network: android.net.Network,
-                lp: android.net.LinkProperties,
-            ) = recheck()
+            runCatching { cm.registerBestMatchingNetworkCallback(request, best, net) }
+                .onSuccess { netCallbacks += best }
+                .onFailure { Log.w(TAG, "registerBestMatchingNetworkCallback failed", it) }
         }
-        netCallback = cb
-        runCatching { cm.registerDefaultNetworkCallback(cb) }
-            .onFailure { Log.w(TAG, "registerDefaultNetworkCallback failed", it); netCallback = null }
+    }
+
+    /** Any change to a network underneath schedules a [recheck]. */
+    private open inner class ChangeCallback : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = networksChanged()
+        override fun onLost(network: Network) = networksChanged()
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+            networksChanged()
+        override fun onLinkPropertiesChanged(network: Network, lp: android.net.LinkProperties) =
+            networksChanged()
+    }
+
+    /** On [net]: (re)schedule the one pending [recheck], so a burst of
+     *  callbacks is judged once, on the state it settles in. */
+    private fun networksChanged() {
+        net.removeCallbacks(recheckRun)
+        net.postDelayed(recheckRun, debounce.delayFor(SystemClock.uptimeMillis()))
     }
 
     private fun unwatchUnderlyingNetworks() {
-        val cb = netCallback ?: return
-        netCallback = null
-        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        net.removeCallbacks(recheckRun)
+        debounce.fired()
+        systemDefault = null
+        val cm = getSystemService(ConnectivityManager::class.java)
+        netCallbacks.forEach { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
+        netCallbacks.clear()
     }
 
     /**
-     * Whether the tunnel needs the IPv6 probe routes: no IPv6 internet
-     * underneath, and no SOCKS exit (whose `::/0` already covers them).
+     * On [net], once the networks underneath have settled: hand the core the
+     * resolvers of the network traffic now leaves by, and re-establish the
+     * tunnel if the probe-route decision flipped. The resolvers move on every
+     * change — cheap, no rebuild — or the core keeps relaying every app's DNS
+     * to the previous network's (home Wi-Fi's router, from LTE) and nothing
+     * but `.fips` resolves until the VPN restarts.
      */
-    private fun wantProbeRoutes(socks: Boolean): Boolean = !socks && !underlyingHasIpv6Internet()
+    private fun recheck() {
+        if (!running.get()) return
+        // A callback landing while the tunnel is being torn down must
+        // not drive startTun with an empty ULA, which would take the
+        // "nothing to serve" branch and stopSelf() the whole tunnel.
+        val ula = curUla
+        if (ula.isEmpty()) return
+        val socks = isSocksExit(curExit) && parseExit(curExit, 1080) != null
+        val nets = readNetworks()
+        val picked = UnderlyingNetwork.pick(nets, defaultNetwork())
+        // For the live tunnel first, so DNS follows even if a rebuild fails.
+        pushUpstreamDns(nets, picked, socks, curProbeRoutes)
+        if (UnderlyingNetwork.wantProbeRoutes(socks, picked) != curProbeRoutes) {
+            startTun(ula, curMtu, curExit)
+        }
+    }
 
-    /**
-     * The underlying networks' DNS servers, filtered to those our own routes do
-     * **not** capture — a resolver we swallow and drop is worse than none, since
-     * the OS would wait out a timeout on it.
-     *
-     * IPv4 is kept: the tunnel carries no IPv4 route outside a SOCKS exit, and
-     * under one non-`.fips` DNS goes through the exit, not these. IPv6 is not
-     * safe under a SOCKS exit's `::/0`, nor at a probe route's address, and
-     * never in `fc00::/7`, which our `fd00::/8` mesh route covers.
-     */
-    private fun underlyingDnsServers(socks: Boolean, probeRoutes: Boolean): List<InetAddress> {
+    /** The system's default network underneath us, if known. Myco is on its
+     *  own VPN, so `activeNetwork` counts only when it is not a VPN. */
+    private fun defaultNetwork(): Network? = systemDefault ?: runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        cm?.activeNetwork?.takeIf {
+            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false
+        }
+    }.getOrNull()
+
+    /** Every network the device is on, as [UnderlyingNetwork] judges them. */
+    private fun readNetworks(): List<NetSnapshot> {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
         return try {
-            // The network traffic actually leaves by first: another one's
-            // resolvers (a roaming SIM's, with Wi-Fi up) may not answer from here.
-            val active = cm.activeNetwork
-            cm.allNetworks.sortedByDescending { it == active }.asSequence()
-                .filter { n ->
-                    val caps = cm.getNetworkCapabilities(n)
-                    caps != null &&
-                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                }
-                .flatMap { n -> cm.getLinkProperties(n)?.dnsServers.orEmpty().asSequence() }
-                .filter { a ->
-                    when {
-                        a !is Inet6Address -> true // IPv4: never captured
-                        socks -> false // ::/0 would swallow it
-                        probeRoutes && IPV6_PROBE_ROUTES.any {
-                            InetAddress.getByName(it) == a
-                        } -> false
-                        a.isLinkLocalAddress -> false
-                        else -> (a.address[0].toInt() and 0xfe) != 0xfc // not fc00::/7
-                    }
-                }
-                .distinct()
-                .toList()
+            cm.allNetworks.mapNotNull { n ->
+                val caps = cm.getNetworkCapabilities(n) ?: return@mapNotNull null
+                val lp = cm.getLinkProperties(n)
+                NetSnapshot(
+                    id = n,
+                    vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                    internet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                    validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    foreground = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_FOREGROUND),
+                    transportRank = when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+                        else -> 3
+                    },
+                    ipv6Internet = lp != null && UnderlyingNetwork.hasIpv6Internet(
+                        lp.routes.any { r ->
+                            r.destination.prefixLength == 0 && r.destination.address is Inet6Address
+                        },
+                        lp.linkAddresses.map { it.address },
+                    ),
+                    dns = lp?.dnsServers.orEmpty(),
+                )
+            }
         } catch (t: Throwable) {
-            Log.w(TAG, "could not read underlying DNS servers", t)
+            // Fails safe: no networks means probe routes on (`.fips` keeps
+            // resolving) and no upstream resolvers until the next change.
+            Log.w(TAG, "could not inspect underlying networks", t)
             emptyList()
         }
     }
 
-    /**
-     * True if some non-VPN network the device is on has **IPv6 internet**: an
-     * IPv6 default route and a global address. Addresses alone are not enough —
-     * Wi-Fi with SLAAC addresses but no default route (an expired router
-     * advertisement) is common, and fails the probes. Link-local (`fe80::/10`)
-     * and unique-local (`fc00::/7`, which includes the mesh's own `fd00::/8`)
-     * addresses don't count.
-     *
-     * Fails safe to `false` (add the probe routes) — that keeps `.fips`
-     * resolving, and it is only wrong on a network we couldn't read, where it
-     * costs at most traffic to two addresses.
-     */
-    private fun underlyingHasIpv6Internet(): Boolean {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
-        return try {
-            cm.allNetworks.any { network ->
-                val caps = cm.getNetworkCapabilities(network) ?: return@any false
-                // Skip VPNs (including our own) — we want what's underneath.
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@any false
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@any false
-                val lp = cm.getLinkProperties(network) ?: return@any false
-                val hasDefaultRoute = lp.routes.any { r ->
-                    r.destination.prefixLength == 0 && r.destination.address is Inet6Address
-                }
-                hasDefaultRoute && lp.linkAddresses.any { la ->
-                    val a = la.address
-                    a is Inet6Address && !a.isLinkLocalAddress && !a.isLoopbackAddress &&
-                        !a.isAnyLocalAddress && !a.isMulticastAddress &&
-                        (a.address[0].toInt() and 0xfe) != 0xfc // not fc00::/7
-                }
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "could not inspect underlying networks for IPv6", t)
-            false
+    /** Hand the core the resolvers to relay non-`.fips` queries to (see the
+     *  comment where [startTun] first does). Cheap: it replaces a list. */
+    private fun pushUpstreamDns(
+        nets: List<NetSnapshot>,
+        picked: NetSnapshot?,
+        socks: Boolean,
+        probeRoutes: Boolean,
+    ) {
+        val servers = UnderlyingNetwork.upstreamDns(nets, picked, socks, probeRoutes, PROBE_ADDRESSES)
+            .joinToString(",") { it.hostAddress ?: "" }
+        if (servers != lastUpstreamDns) {
+            Log.i(TAG, "upstream DNS: [$servers] (via ${picked?.id ?: "no network"})")
+            lastUpstreamDns = servers
         }
+        NativeCore.setUpstreamDns(servers)
     }
 
     /** Tear the tun + relay down without stopping the service. */
@@ -459,12 +526,13 @@ class MycoVpnService : VpnService() {
         curMtu = 0
         curExit = ""
         curProbeRoutes = false
+        lastUpstreamDns = null
     }
 
     private fun stopTun() {
         val wasRunning = running.get()
-        // Only here, not in teardown(): a reconfig runs from inside the
-        // network callback, which must not unregister itself mid-dispatch.
+        // Only here, not in teardown(): a reconfig runs from recheck, and
+        // the tunnel it builds must stay watched.
         unwatchUnderlyingNetworks()
         teardown()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -482,7 +550,19 @@ class MycoVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        stopTun()
+        // Tear down on [net] like every other change, and wait for it: a new
+        // instance could otherwise start its pump before this one stops the
+        // (process-wide) native pump. Pending start intents are moot now.
+        net.removeCallbacksAndMessages(null)
+        val done = CountDownLatch(1)
+        net.post {
+            stopTun()
+            done.countDown()
+        }
+        if (!done.await(TEARDOWN_WAIT_S, TimeUnit.SECONDS)) {
+            Log.w(TAG, "teardown did not finish in ${TEARDOWN_WAIT_S}s")
+        }
+        netThread.quitSafely()
         super.onDestroy()
     }
 
@@ -607,6 +687,15 @@ class MycoVpnService : VpnService() {
         /** The addresses of the two IPv6 reachability probes (netd's, and
          *  Chromium's), routed as /128s on networks with no IPv6 internet. */
         private val IPV6_PROBE_ROUTES = listOf("2000::", "2001:4860:4860::8888")
+        private val PROBE_ADDRESSES: List<InetAddress> by lazy {
+            IPV6_PROBE_ROUTES.map { InetAddress.getByName(it) }
+        }
+
+        /** Network-change debounce: judge a burst once it has been quiet this
+         *  long, and never later than the ceiling after its first change. */
+        private const val RECHECK_QUIET_MS = 1_500L
+        private const val RECHECK_MAX_WAIT_MS = 5_000L
+        private const val TEARDOWN_WAIT_S = 3L
         private const val ACTION_STOP = "app.myco.vpn.STOP"
         private const val CHANNEL = "myco_mesh"
         private const val NOTIF_ID = 42

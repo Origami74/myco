@@ -117,10 +117,13 @@ internal class UdpSocketPin(
     }
 
     /** Forget the pin target without unbinding — there is no "unbind", and the
-     *  mark is harmless once the network is gone. Must run on [handler]'s
-     *  thread. */
-    fun clearTarget(network: Network) {
-        if (target == network) target = null
+     *  mark is harmless once the network is gone. Returns whether [network]
+     *  was the target, so the caller can re-pin to one still up. Must run on
+     *  [handler]'s thread. */
+    fun clearTarget(network: Network): Boolean {
+        if (target != network) return false
+        target = null
+        return true
     }
 
     private fun onFd(raw: Int) {

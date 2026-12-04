@@ -185,8 +185,12 @@ class ApRadio private constructor(private val context: Context) {
         }
 
         override fun onLost(network: Network) {
-            udpPin.clearTarget(network)
-            if (wifiNets.remove(network) && wifiNets.isEmpty()) {
+            val wasPinned = udpPin.clearTarget(network)
+            val removed = wifiNets.remove(network)
+            // Two Wi-Fi networks (dual-STA): losing the pinned one would leave
+            // the socket marked to a dead network; move it to one still up.
+            if (wasPinned) wifiNets.firstOrNull()?.let { udpPin.bindTo(it) }
+            if (removed && wifiNets.isEmpty()) {
                 ssid = null
                 stopBrowse()
                 stopAdvert()

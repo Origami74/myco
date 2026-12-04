@@ -31,6 +31,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now also keep working in browsers more than a minute after joining such a
   network.
 
+### Fixed
+
+- **Other apps' DNS keeps working when the phone changes network.** With
+  "Allow other apps to use mesh" on, moving from Wi-Fi to mobile data (or
+  back) left every app asking the old network's DNS server, so nothing
+  loaded until the mesh was turned off and on. Myco now follows the network
+  the phone actually uses, also when deciding whether `.fips` names need
+  its help on a network without IPv6, and handles a quick run of network
+  changes as one.
+- **The local network lane survives losing one of two Wi-Fi networks.** On
+  phones connected to two Wi-Fi networks at once, losing the one Myco used
+  now moves it to the other instead of leaving it on the dead one.
+
 ## [0.14.0] - 2026-12-03
 
 ### Added
