@@ -152,8 +152,10 @@ What `fips_host::tun` does now:
   two host routes (`2000::/128` for netd, `2001:4860:4860::8888/128` for
   Chromium). `::/0` only for the SOCKS exit. DNS stays at the `fd00::53`
   sentinel.
-- **Open:** whether Myco offers an allowlist setting (apps that run servers
-  lose mesh reachability without one).
+- **Decided (2026-12-04): no allowlist setting in Myco yet.** The allowlist
+  stays empty, so apps on the VPN that run servers are not reachable from the
+  mesh. Add a setting when someone needs it; `Firewall::set_allowed_ports` is
+  there for it.
 
 ### Keep from Myco
 
