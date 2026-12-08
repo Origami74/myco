@@ -152,26 +152,25 @@ impl CvmRelays for PoolCvmRelays {
         if !self.available() {
             return CvmListen::none();
         }
-        let content = self.content.clone();
         listen_on(
             dialable(relays).await,
             &filters,
             deliver,
-            Arc::new(move || content.is_offline_only()),
+            self.content.offline_only_changes(),
         )
         .await
     }
 }
 
 /// The listen itself, on relays already cleared for dialling: one task per
-/// relay, each resubscribing after a drop until the listen is dropped or
-/// `offline` says the internet went off. Returns once one relay said EOSE,
-/// or after [`LISTEN_READY`].
+/// relay, each resubscribing after a drop until the listen is dropped, and
+/// waiting for the internet to come back while `offline` says it is off.
+/// Returns once one relay said EOSE, or after [`LISTEN_READY`].
 async fn listen_on(
     urls: Vec<String>,
     filters: &[Filter],
     deliver: Arc<dyn Fn(Event) + Send + Sync>,
-    offline: Arc<dyn Fn() -> bool + Send + Sync>,
+    offline: tokio::sync::watch::Receiver<bool>,
 ) -> CvmListen {
     let json = filters_json(filters);
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(urls.len().max(1));
@@ -182,7 +181,7 @@ async fn listen_on(
         let json = json.clone();
         let deliver = deliver.clone();
         let ready = ready_tx.clone();
-        let offline = offline.clone();
+        let mut offline = offline.clone();
         tasks.0.push(tokio::spawn(async move {
             // Kept open until the listen is dropped (the task aborted),
             // reconnecting after a relay drops it.
@@ -220,7 +219,7 @@ async fn listen_on(
                     _ = forward => {}
                     _ = watch_ready => {}
                 }
-                if offline() {
+                if offline.wait_for(|off| !*off).await.is_err() {
                     return;
                 }
                 tokio::time::sleep(RELISTEN_AFTER).await;
@@ -327,7 +326,7 @@ mod tests {
                 vec![url],
                 &[Filter::new().kind(Kind::TextNote)],
                 Arc::new(|_| {}),
-                Arc::new(|| false),
+                tokio::sync::watch::channel(false).1,
             )
             .await
         });
@@ -340,6 +339,55 @@ mod tests {
             next_frame(&mut frames).await,
             serde_json::json!(["CLOSE", req[1]])
         );
+    }
+
+    /// A relay that drops the first connection after its `REQ`, and records
+    /// the `REQ`s of the ones after it.
+    async fn dropping_relay() -> (String, mpsc::UnboundedReceiver<serde_json::Value>) {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                if std::mem::take(&mut first) {
+                    ws.next().await;
+                    continue;
+                }
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    while let Some(Ok(frame)) = ws.next().await {
+                        if let Ok(value) = serde_json::from_str(frame.to_text().unwrap_or("")) {
+                            let _ = tx.send(value);
+                        }
+                    }
+                });
+            }
+        });
+        (url, rx)
+    }
+
+    /// A relay dropping the listen while the internet is off doesn't end it:
+    /// it listens again once the internet is back.
+    #[tokio::test]
+    async fn a_listen_dropped_while_offline_returns_with_the_internet() {
+        let (url, mut frames) = dropping_relay().await;
+        let (offline, offline_rx) = tokio::sync::watch::channel(true);
+        let _listen = listen_on(
+            vec![url],
+            &[Filter::new().kind(Kind::TextNote)],
+            Arc::new(|_| {}),
+            offline_rx,
+        )
+        .await;
+        offline.send_replace(false);
+        let req = tokio::time::timeout(RELISTEN_AFTER * 2, frames.recv())
+            .await
+            .expect("never listened again")
+            .unwrap();
+        assert_eq!(req[0], "REQ");
     }
 
     fn addressed(to: &Keys, n: u32) -> Event {
@@ -429,7 +477,7 @@ mod tests {
             vec![url.clone()],
             &[Filter::new().pubkey(me.public_key())],
             Arc::new(move |e| sink.lock().unwrap().push(e)),
-            Arc::new(|| false),
+            tokio::sync::watch::channel(false).1,
         )
         .await;
         assert!(

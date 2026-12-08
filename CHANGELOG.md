@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An app talking to a ContextVM server hears its answers again after the
+  internet is switched off and back on; until the window closed, every
+  request timed out.
+
 ## [0.14.0] - 2026-12-03
 
 ### Added
