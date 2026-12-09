@@ -217,19 +217,22 @@ impl EventCache {
             // low for what this cache holds. Learn from it — hold the budget
             // to 80% of what is held now, so eviction runs early enough that
             // LMDB has pages left to delete with — and try once more.
-            let victims = {
+            //
+            // `bytes` only counts what the store still holds (see
+            // `evict_over_limit`), so a failed delete does not ratchet the
+            // budget down on every later save.
+            {
                 let mut index = self.index.lock().unwrap();
                 let learned = index.bytes() / 10 * 8;
                 if learned < index.limit() {
                     index.set_limit(learned);
                 }
-                index.evict_over_limit()
-            };
+            }
+            let evicted = self.evict_over_limit().await;
             tracing::info!(
-                evicted = victims.len(),
+                evicted,
                 "event cache: store full before the budget; evicting further"
             );
-            self.delete(&victims).await;
             let retry: Vec<&Event> = batch
                 .iter()
                 .copied()
@@ -237,8 +240,7 @@ impl EventCache {
                 .collect();
             fresh.extend(self.save_batch(&retry).await.ids);
         }
-        let victims = self.index.lock().unwrap().evict_over_limit();
-        self.delete(&victims).await;
+        self.evict_over_limit().await;
         drop(writing);
         fresh.len()
     }
@@ -406,13 +408,13 @@ impl EventCache {
     pub async fn remove(&self, ids: &[[u8; 32]]) {
         let _writing = self.writes.lock().await;
         let held: Vec<[u8; 32]> = {
-            let mut index = self.index.lock().unwrap();
+            let index = self.index.lock().unwrap();
             ids.iter()
-                .filter(|id| index.remove(id).is_some())
+                .filter(|id| index.contains(id))
                 .copied()
                 .collect()
         };
-        self.delete(&held).await;
+        self.delete_indexed(&held).await;
     }
 
     /// Delete everything past its NIP-40 expiry. Returns how many went.
@@ -427,18 +429,61 @@ impl EventCache {
     /// Evict down to the budget.
     pub async fn evict(&self) {
         let _writing = self.writes.lock().await;
-        let victims = self.index.lock().unwrap().evict_over_limit();
-        if !victims.is_empty() {
-            tracing::debug!(evicted = victims.len(), "event cache: evicted");
-            self.delete(&victims).await;
+        let evicted = self.evict_over_limit().await;
+        if evicted > 0 {
+            tracing::debug!(evicted, "event cache: evicted");
         }
     }
 
-    async fn delete(&self, ids: &[[u8; 32]]) {
+    /// Delete what is over the budget, oldest probation first. The caller
+    /// holds the write lock. Returns how many went.
+    async fn evict_over_limit(&self) -> usize {
+        let victims = self.index.lock().unwrap().over_limit();
+        self.delete_indexed(&victims).await
+    }
+
+    /// Delete `ids` from the store, and forget in the index those it no
+    /// longer holds. The caller holds the write lock. Returns how many went.
+    ///
+    /// The index forgets an id only once the store has deleted it. LMDB
+    /// copies pages even to delete, so a full map can refuse; an id forgotten
+    /// anyway would still fill the store while the index counted it gone —
+    /// eviction would then empty the index, never the store, and every later
+    /// save would fail. Kept, it stays first in line for the next eviction.
+    async fn delete_indexed(&self, ids: &[[u8; 32]]) -> usize {
+        let mut gone = 0;
         for chunk in ids.chunks(CHUNK) {
-            let filter = Filter::new().ids(chunk.iter().map(|id| EventId::from_byte_array(*id)));
-            if let Err(e) = self.db.delete(filter).await {
+            let deleted: Vec<[u8; 32]> = if self.delete(chunk).await {
+                chunk.to_vec()
+            } else if chunk.len() > 1 {
+                // One event at a time needs fewer free pages than the chunk.
+                let mut deleted = Vec::new();
+                for id in chunk {
+                    if self.delete(std::slice::from_ref(id)).await {
+                        deleted.push(*id);
+                    }
+                }
+                deleted
+            } else {
+                Vec::new()
+            };
+            let mut index = self.index.lock().unwrap();
+            for id in &deleted {
+                index.remove(id);
+            }
+            gone += deleted.len();
+        }
+        gone
+    }
+
+    /// Delete `ids` from the store in one transaction. Whether it committed.
+    async fn delete(&self, ids: &[[u8; 32]]) -> bool {
+        let filter = Filter::new().ids(ids.iter().map(|id| EventId::from_byte_array(*id)));
+        match self.db.delete(filter).await {
+            Ok(()) => true,
+            Err(e) => {
                 tracing::warn!(error = %e, "event cache: delete failed");
+                false
             }
         }
     }
@@ -549,8 +594,7 @@ impl EventCache {
                 indexed = added,
                 "event cache: index reconciled with the store"
             );
-            let victims = self.index.lock().unwrap().evict_over_limit();
-            self.delete(&victims).await;
+            self.evict_over_limit().await;
         }
         self.save_snapshot().await;
     }
@@ -1080,29 +1124,62 @@ mod tests {
     /// A budget far beyond the map is held to half of it, so the store never
     /// fills and the cache keeps accepting — evicting — rather than failing
     /// every save from then on.
+    ///
+    /// The map is 4 MiB: at 1 MiB, LMDB's fixed overhead (meta pages, a root
+    /// per sub-database, copy-on-write) leaves 16 KiB-page hosts like Apple
+    /// Silicon less room than the estimate assumes, so half the map fills it;
+    /// that case is `a_full_map_keeps_the_index_on_the_store` (#203).
     #[tokio::test]
     async fn a_budget_beyond_the_map_is_held_to_it() {
-        let dir = crate::scratch_dir("map-full");
-        // A budget far above what a 1 MiB map can hold.
-        let cache = EventCache::open_with_map(&dir, 1_000_000_000, 1024 * 1024).unwrap();
-        assert_eq!(cache.stats().limit, 512 * 1024);
+        let dir = crate::scratch_dir("map-budget");
+        // A budget far above what a 4 MiB map can hold.
+        let cache = EventCache::open_with_map(&dir, 1_000_000_000, 4 * 1024 * 1024).unwrap();
+        assert_eq!(cache.stats().limit, 2 * 1024 * 1024);
         let keys = Keys::generate();
         let body = "x".repeat(4 * 1024);
         let mut accepted = 0;
+        // About twice the budget, so eviction runs for half of them.
         for i in 0..400 {
             accepted += cache
                 .insert(&[note(&keys, &format!("{i}:{body}"), i)])
                 .await;
         }
-        assert!(
-            accepted > 350,
-            "the cache stopped accepting after the map filled: {accepted}"
-        );
-        let last = note(&keys, &format!("last:{body}"), 1_000);
-        assert_eq!(cache.insert(std::slice::from_ref(&last)).await, 1);
+        assert_eq!(accepted, 400, "the cache stopped accepting");
+        let stats = cache.stats();
+        assert!(stats.bytes <= stats.limit, "{stats:?}");
+        assert_eq!(stats.limit, 2 * 1024 * 1024, "the map filled: {stats:?}");
         // Raising it at runtime is held the same way until the next launch.
         cache.set_limit(10_000_000_000).await;
+        assert_eq!(cache.stats().limit, 2 * 1024 * 1024);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When the map fills anyway, LMDB can refuse even a delete (it copies
+    /// pages to delete). The index must forget only what the store really
+    /// deleted: forgetting the rest emptied the index, never the store, and
+    /// ratcheted the learned budget down to nothing while every save failed
+    /// (#203). How soon LMDB has pages to delete with again depends on where
+    /// the random event ids land in its B-trees, so this checks what the
+    /// cache controls: the index stays on the store and the budget holds.
+    #[tokio::test]
+    async fn a_full_map_keeps_the_index_on_the_store() {
+        let dir = crate::scratch_dir("map-full");
+        // Half of 1 MiB is more than a 1 MiB map holds on 16 KiB pages.
+        let cache = EventCache::open_with_map(&dir, 1_000_000_000, 1024 * 1024).unwrap();
         assert_eq!(cache.stats().limit, 512 * 1024);
+        let keys = Keys::generate();
+        let body = "x".repeat(4 * 1024);
+        for i in 0..400 {
+            cache
+                .insert(&[note(&keys, &format!("{i}:{body}"), i)])
+                .await;
+        }
+        let held = cache.peek(&[Filter::new()]).await.unwrap();
+        let stats = cache.stats();
+        assert_eq!(stats.count, held.len() as u64, "index and store disagree");
+        assert_eq!(stats.bytes, held.iter().map(disk_cost).sum::<u64>());
+        assert!(stats.limit >= 256 * 1024, "budget collapsed: {stats:?}");
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
     }

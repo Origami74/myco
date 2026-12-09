@@ -227,6 +227,22 @@ impl Slru {
         self.evict_to(self.limit)
     }
 
+    /// The keys [`Slru::evict_over_limit`] would remove, in the same order,
+    /// but left in place: for a store that may fail to delete them, so the
+    /// index forgets only what is really gone.
+    pub fn over_limit(&self) -> Vec<[u8; 32]> {
+        let mut bytes = self.bytes();
+        let mut out = Vec::new();
+        for key in self.probation.values().chain(self.protected.values()) {
+            if bytes <= self.limit {
+                break;
+            }
+            bytes -= self.entries[key].size;
+            out.push(*key);
+        }
+        out
+    }
+
     /// As [`Slru::evict_over_limit`], down to `target` bytes — below the
     /// limit when the store behind has run out of room early.
     pub fn evict_to(&mut self, target: u64) -> Vec<[u8; 32]> {
@@ -569,6 +585,8 @@ mod tests {
         assert!(!s.take_dirty());
         // Lowering the cap still demotes the oldest protected entries.
         s.set_limit(30);
+        assert_eq!(s.over_limit(), vec![k(4)]);
+        assert!(s.contains(&k(4)), "over_limit only names the victims");
         assert_eq!(s.evict_over_limit(), vec![k(4)]);
         assert_eq!(s.evict_to(10), vec![k(2), k(3)]);
         assert!(s.contains(&k(1)));
