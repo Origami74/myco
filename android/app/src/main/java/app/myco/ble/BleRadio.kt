@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothServerSocket
@@ -31,6 +32,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The Android BLE radio. Kotlin owns the radio; the Rust core (fips `AndroidIo`)
@@ -119,6 +121,12 @@ class BleRadio(context: Context) {
     // advertising slot is taken (TOO_MANY_ADVERTISERS, typically Play Services'
     // Nearby Share/Fast Pair), we keep retrying on a backoff until a slot frees.
     private val retryExec = Executors.newSingleThreadScheduledExecutor()
+
+    /** PSMs read over GATT from peers whose advert carried none (Apple). */
+    private val gattPsm = GattPsm { SystemClock.elapsedRealtime() }
+
+    /** GATT reads in flight, by MAC, so [shutdown] can close them. */
+    private val psmReads = ConcurrentHashMap<String, BluetoothGatt>()
     @Volatile private var advertisePsm = 0
 
 
@@ -435,6 +443,7 @@ class BleRadio(context: Context) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "connect $addr psm $psm failed: ${e.message}")
+            gattPsm.dialFailed(mac, psm)
             if (!adopted) failDial(connectId, addr)
         } finally {
             // Nothing left to watch: dropping it keeps a resolved dial's socket
@@ -659,9 +668,16 @@ class BleRadio(context: Context) {
         // still on the old scan-response layout.
         val sd = result.scanRecord?.getServiceData(PSM_SD_PARCEL_UUID)
             ?: result.scanRecord?.getServiceData(FIPS_PARCEL_UUID)
-        val psm = if (sd != null && sd.size >= 2) {
+        var psm = if (sd != null && sd.size >= 2) {
             (sd[0].toInt() and 0xFF) or ((sd[1].toInt() and 0xFF) shl 8) // 16-bit LE
         } else 0
+        // No PSM in the advert: an Apple listener (CoreBluetooth cannot
+        // advertise service data) serves it over GATT instead. Use a recent
+        // read, or start one; the peer's next sighting then carries it.
+        if (psm == 0) {
+            psm = gattPsm.keptPsm(result.device.address)
+            if (psm == 0) readPsmOverGatt(result.device)
+        }
         // The peer's nearby secret, right after the PSM. Reported when it
         // changes for that advertiser, and again every 20 s while it is still
         // heard (the core forgets heard secrets after a minute, and counts a
@@ -837,6 +853,100 @@ class BleRadio(context: Context) {
         }
     }
 
+    /**
+     * Read [device]'s listener PSM from the GATT PSM characteristic (see
+     * [GattPsm]) and keep it for the peer's next sighting. Bounded:
+     * [GattPsm.claim] limits who is asked and how often, and the GATT is
+     * closed on every exit, including [GattPsm.READ_TIMEOUT_MS].
+     */
+    private fun readPsmOverGatt(device: BluetoothDevice) {
+        val mac = device.address
+        if (stopped || !gattPsm.claim(mac)) return
+        val done = AtomicBoolean(false)
+        val gattRef = AtomicReference<BluetoothGatt?>(null)
+        val timeout = AtomicReference<ScheduledFuture<*>?>(null)
+        // served: the peer had the FIPS service, so a failure is transient.
+        fun finish(psm: Int, served: Boolean, why: String) {
+            if (!done.compareAndSet(false, true)) return
+            timeout.get()?.cancel(false)
+            gattRef.get()?.let { g ->
+                psmReads.remove(mac, g)
+                runCatching { g.disconnect(); g.close() }
+            }
+            if (psm > 0) {
+                gattPsm.succeeded(mac, psm)
+                Log.i(TAG, "GATT PSM: $mac serves PSM $psm")
+            } else {
+                gattPsm.failed(mac, served)
+                Log.i(TAG, "GATT PSM: no PSM from $mac ($why)")
+            }
+        }
+        val cb = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                when {
+                    newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS ->
+                        if (!g.discoverServices()) finish(0, true, "discoverServices refused")
+                    newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS ->
+                        finish(0, true, "connection state $newState status $status")
+                }
+            }
+
+            override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) return finish(0, true, "discovery status $status")
+                val service = g.getService(FIPS_UUID) ?: return finish(0, false, "no FIPS service")
+                val ch = service.getCharacteristic(GattPsm.CHARACTERISTIC_UUID)
+                    ?: return finish(0, false, "no PSM characteristic")
+                if (!g.readCharacteristic(ch)) finish(0, true, "read refused")
+            }
+
+            // API 33+ delivers the value here; older releases only call the
+            // deprecated overload below. [finish] answers once either way.
+            override fun onCharacteristicRead(
+                g: BluetoothGatt,
+                ch: BluetoothGattCharacteristic,
+                value: ByteArray,
+                status: Int,
+            ) = onRead(ch, value, status)
+
+            @Deprecated("pre-API 33 delivery")
+            override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+                @Suppress("DEPRECATION")
+                onRead(ch, ch.value, status)
+            }
+
+            private fun onRead(ch: BluetoothGattCharacteristic, value: ByteArray?, status: Int) {
+                if (ch.uuid != GattPsm.CHARACTERISTIC_UUID) return
+                if (status != BluetoothGatt.GATT_SUCCESS) return finish(0, true, "read status $status")
+                val psm = GattPsm.parse(value)
+                if (psm > 0) finish(psm, true, "") else finish(0, false, "zero or short value")
+            }
+        }
+        try {
+            timeout.set(
+                runCatching {
+                    retryExec.schedule({ finish(0, true, "timed out") }, GattPsm.READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                }.getOrNull(),
+            )
+            // TRANSPORT_LE, as in [boostPriority]: AUTO can bring up classic
+            // BR/EDR to a dual-mode peer.
+            val g = device.connectGatt(appContext, false, cb, BluetoothDevice.TRANSPORT_LE)
+            if (g == null) {
+                finish(0, true, "connectGatt returned null")
+            } else {
+                gattRef.set(g)
+                psmReads[mac] = g
+                // A callback or [shutdown] may have finished before gattRef
+                // was set; then nothing else will close this GATT.
+                if (done.get() || stopped) {
+                    psmReads.remove(mac, g)
+                    runCatching { g.disconnect(); g.close() }
+                }
+            }
+        } catch (e: Exception) {
+            finish(0, true, "connectGatt failed: ${e.message}")
+        }
+    }
+
     fun stopScanning() {
         scanCallback?.let { runCatching { scanner?.stopScan(it) } }
         scanCallback = null
@@ -882,6 +992,9 @@ class BleRadio(context: Context) {
         dialing.clear()
         channels.keys.toList().forEach { closeChannel(it) }
         gatts.keys.toList().forEach { dropGatt(it) }
+        psmReads.values.toList().forEach { g -> runCatching { g.disconnect(); g.close() } }
+        psmReads.clear()
+        gattPsm.clear()
         io.shutdownNow()
         retryExec.shutdownNow()
     }
