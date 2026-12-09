@@ -468,11 +468,24 @@ impl Table {
             .insert(n, held);
     }
 
-    fn upgrade(&mut self, key: &str, n: NeighborhoodId, provenance: Provenance) {
-        if let Some(held) = self.keys.get_mut(key).and_then(|ns| ns.get_mut(&n)) {
-            held.mine = provenance.mine;
-            held.hops = provenance.hops;
+    /// Widen how `key` is kept in `n` by `provenance`: mine if either says
+    /// so, the larger hop count. A merge, never an assignment, so two
+    /// upgrades of the same event keep both, whatever order they come in.
+    /// Returns the widened provenance if it changed anything.
+    fn widen(
+        &mut self,
+        key: &str,
+        n: NeighborhoodId,
+        provenance: Provenance,
+    ) -> Option<Provenance> {
+        let held = self.keys.get_mut(key)?.get_mut(&n)?;
+        let merged = held.provenance().merge(provenance);
+        if merged == held.provenance() {
+            return None;
         }
+        held.mine = merged.mine;
+        held.hops = merged.hops;
+        Some(merged)
     }
 
     /// Take `key` out of `n`. Returns whether no neighborhood keeps it now.
@@ -606,6 +619,36 @@ mod eviction_tests {
         assert_eq!(table.usage[&n].events, 0);
         assert_eq!(table.usage[&n].bytes, 42);
         assert_eq!(table.usage[&other].events, 1);
+    }
+
+    /// Two upgrades of the same event keep both, in either order: widening
+    /// merges rather than assigns.
+    #[test]
+    fn widening_keeps_both_upgrades_in_either_order() {
+        let n = eviction_test_id(1);
+        for order in [
+            [Provenance::mine(0), Provenance::pushed(5, true)],
+            [Provenance::pushed(5, true), Provenance::mine(0)],
+        ] {
+            let mut table = Table::default();
+            table.insert("e", n, Provenance::pulled(), 0);
+            assert!(table.widen("e", n, order[0]).is_some());
+            assert!(table.widen("e", n, order[1]).is_some());
+            assert_eq!(
+                table.get("e", n).unwrap().provenance(),
+                Provenance {
+                    mine: true,
+                    hops: 5
+                }
+            );
+            assert!(
+                table.widen("e", n, Provenance::pushed(3, true)).is_none(),
+                "nothing wider: no change"
+            );
+        }
+        assert!(Table::default()
+            .widen("absent", n, Provenance::mine(1))
+            .is_none());
     }
 
     #[test]
@@ -1069,8 +1112,8 @@ impl Scoped {
         let key = event.id.to_hex();
         {
             let table = self.table.lock().unwrap();
-            if let Some(before) = table.get(&key, n) {
-                return Ok(self.again(table, n, before, event, provenance, from));
+            if table.get(&key, n).is_some() {
+                return Ok(self.again(table, n, &key, event, provenance, from));
             }
         }
         let store = self.stores.store(n)?;
@@ -1090,8 +1133,8 @@ impl Scoped {
         let (orphans, evicted) = {
             let mut table = self.table.lock().unwrap();
             // Another link's copy may have been kept while this one was stored.
-            if let Some(before) = table.get(&key, n) {
-                return Ok(self.again(table, n, before, event, provenance, from));
+            if table.get(&key, n).is_some() {
+                return Ok(self.again(table, n, &key, event, provenance, from));
             }
             table.insert(&key, n, provenance, 0);
             let before = table.usage.get(&n).map_or(0, |u| u.events);
@@ -1143,22 +1186,22 @@ impl Scoped {
         Ok(Added::New)
     }
 
-    /// `event` is already kept in `n`, as `before` under the `table` lock
-    /// still held: upgraded if `provenance` takes it further than before.
+    /// `event` is already kept in `n`, under the `table` lock still held:
+    /// upgraded if `provenance` takes it further than before. The check and
+    /// the write happen under that one lock, so the announcement carries
+    /// what was written.
     fn again(
         &self,
         mut table: MutexGuard<'_, Table>,
         n: NeighborhoodId,
-        before: Held,
+        key: &str,
         event: Event,
         provenance: Provenance,
         from: Option<&str>,
     ) -> Added {
-        let merged = before.provenance().merge(provenance);
-        if merged == before.provenance() {
+        let Some(merged) = table.widen(key, n, provenance) else {
             return Added::Already;
-        }
-        table.upgrade(&event.id.to_hex(), n, merged);
+        };
         drop(table);
         self.changed();
         self.announce(Kept {
