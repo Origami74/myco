@@ -87,4 +87,22 @@ class GattPsmTest {
         assertTrue("kept $kept", kept <= GattPsm.MAX_ENTRIES)
         assertTrue("newest survives", g.keptPsm("R${GattPsm.MAX_ENTRIES * 3 - 1}") > 0)
     }
+
+    /** Ted's case (a1168dd7): a GATT read that fails, or answers with fewer than 2 bytes, leaves the peer
+     *  with no PSM, so the scan path (`if (psm > 0)`) skips it and nothing ever dials PSM 0. */
+    @Test fun failedOrShortReadSkipsPeerAndNeverYieldsPsmZero() {
+        assertTrue(g.claim("fail")); g.failed("fail", served = true)
+        assertEquals("a failed read keeps no PSM", 0, g.keptPsm("fail"))
+        assertFalse("and is not re-read inside the backoff", g.claim("fail"))
+
+        for ((addr, value) in listOf("one" to byteArrayOf(0x81.toByte()), "none" to byteArrayOf(), "null" to null)) {
+            val psm = GattPsm.parse(value)
+            assertEquals("short value $addr parses to no PSM", 0, psm)
+            assertTrue(g.claim(addr))
+            // BleRadio's onRead: psm > 0 -> succeeded, else failed(served = false).
+            if (psm > 0) g.succeeded(addr, psm) else g.failed(addr, served = false)
+            assertEquals("short value $addr keeps no PSM to dial", 0, g.keptPsm(addr))
+            assertFalse(g.claim(addr))
+        }
+    }
 }
