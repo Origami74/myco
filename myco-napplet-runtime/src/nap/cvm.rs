@@ -398,13 +398,17 @@ impl ServerSession {
             KIND_MESSAGE => event,
             KIND_GIFT_WRAP | KIND_GIFT_WRAP_EPHEMERAL => match self.unwrap(&event) {
                 Some(inner) => inner,
-                None => return,
+                None => {
+                    tracing::debug!(wrap = %event.id, "cvm: dropped a wrap that does not open");
+                    return;
+                }
             },
             _ => return,
         };
         // The relay delivering it proves nothing: only the server's own
         // signature does.
         if inner.kind.as_u16() != KIND_MESSAGE || inner.pubkey != self.server.pubkey {
+            tracing::debug!(inner = %inner.id, "cvm: dropped an event not from the server");
             return;
         }
         let Ok(message) = serde_json::from_str::<Value>(&inner.content) else {
@@ -457,8 +461,14 @@ impl ServerSession {
             (None, true) => {
                 let Some(request) = refers_to else { return };
                 let Some(pending) = state.pending.remove(&request) else {
+                    tracing::debug!(
+                        request = %request,
+                        expired = state.expired.contains(&request),
+                        "cvm: answer to no waiting request"
+                    );
                     return;
                 };
+                tracing::debug!(request = %request, "cvm: answer received");
                 remember_expired(&mut state, request);
                 drop(state);
                 let answer = match payment_gate_code(&message) {
@@ -877,7 +887,8 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
         Ok(o) => o,
         Err(e) => return message.to_error(e),
     };
-    let deadline = Instant::now() + options.timeout;
+    let started = Instant::now();
+    let deadline = started + options.timeout;
     let server = match server_ref(message.field("server")) {
         Ok(s) => s,
         Err(e) => return message.to_error(e),
@@ -987,12 +998,38 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
             }
         }
     };
-    match tokio::time::timeout_at(deadline, work).await {
-        Ok(Ok(Some(answer))) => message.to_result().with_field("message", answer),
-        Ok(Ok(None)) => message.to_result(),
-        Ok(Err(e)) => message.to_error(e),
-        Err(_) => message.to_error(RELAY_TIMEOUT),
+    let method = truncated(mcp["method"].as_str().unwrap_or("(response)"), 64);
+    tracing::debug!(
+        server = %short(&server.pubkey),
+        method,
+        timeout_ms = options.timeout.as_millis() as u64,
+        "cvm: call"
+    );
+    let outcome = tokio::time::timeout_at(deadline, work).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(Ok(Some(answer))) => {
+            tracing::debug!(method, ms, "cvm: call answered");
+            message.to_result().with_field("message", answer)
+        }
+        Ok(Ok(None)) => {
+            tracing::debug!(method, ms, "cvm: call sent");
+            message.to_result()
+        }
+        Ok(Err(e)) => {
+            tracing::debug!(method, ms, error = e, "cvm: call failed");
+            message.to_error(e)
+        }
+        Err(_) => {
+            tracing::debug!(method, ms, "cvm: call hit its deadline");
+            message.to_error(RELAY_TIMEOUT)
+        }
     }
+}
+
+/// A key's first 8 hex characters, for logs.
+fn short(key: &PublicKey) -> String {
+    key.to_hex()[..8].to_string()
 }
 
 /// The window's session with `server`, opened — key made, listen live — if
@@ -1056,10 +1093,19 @@ async fn open_session(
             session.receive(event);
         }
     });
+    let listening = Instant::now();
     let listen = cvm
         .relays
         .listen(&session.listen_relays, filters, deliver)
         .await;
+    tracing::debug!(
+        server = %short(&server.pubkey),
+        client = %short(&me),
+        publish_to = ?session.server.relays,
+        listen_on = ?session.listen_relays,
+        ms = listening.elapsed().as_millis() as u64,
+        "cvm: session open"
+    );
     *session.listen.lock().unwrap() = Some(listen);
 
     let mut servers = endpoint.servers.lock().unwrap();
@@ -1338,11 +1384,19 @@ async fn send_request(
     if let Some(sent) = sent {
         sent.store(true, Ordering::SeqCst);
     }
-    if !cvm
+    let publishing = Instant::now();
+    let accepted = cvm
         .relays
         .publish(&session.server.relays, &event, PUBLISH_TIMEOUT)
-        .await
-    {
+        .await;
+    tracing::debug!(
+        method = %truncated(mcp["method"].as_str().unwrap_or(""), 64),
+        request = %request,
+        accepted,
+        ms = publishing.elapsed().as_millis() as u64,
+        "cvm: request published"
+    );
+    if !accepted {
         return Err(SERVER_NOT_FOUND);
     }
     match rx.await {
@@ -1364,11 +1418,18 @@ async fn publish(
         return Err(SESSION_CLOSED);
     }
     let (event, _) = session.seal(mcp, answers)?;
-    if cvm
+    let publishing = Instant::now();
+    let accepted = cvm
         .relays
         .publish(&session.server.relays, &event, PUBLISH_TIMEOUT)
-        .await
-    {
+        .await;
+    tracing::debug!(
+        method = %truncated(mcp["method"].as_str().unwrap_or("(response)"), 64),
+        accepted,
+        ms = publishing.elapsed().as_millis() as u64,
+        "cvm: message published"
+    );
+    if accepted {
         Ok(())
     } else {
         Err(SERVER_NOT_FOUND)

@@ -259,7 +259,10 @@ async fn listen_on(
     drop(ready_tx);
     // Live on one relay is enough to publish: the server answers on the
     // relays it was asked on, and the listen covers all of them.
-    let _ = tokio::time::timeout(LISTEN_READY, ready_rx.recv()).await;
+    let live = tokio::time::timeout(LISTEN_READY, ready_rx.recv()).await;
+    if !matches!(live, Ok(Some(()))) {
+        tracing::debug!("cvm: no relay confirmed the listen; publishing anyway");
+    }
     CvmListen::new(tasks)
 }
 
@@ -278,9 +281,16 @@ async fn publish_on(urls: Vec<String>, event: &Event, timeout: Duration) -> bool
         let tx = tx.clone();
         let event = event.clone();
         tokio::spawn(async move {
-            let accepted = matches!(
-                tokio::time::timeout(timeout, crate::relay_pool::publish(&url, &event)).await,
-                Ok(Ok(true))
+            let started = std::time::Instant::now();
+            let result =
+                tokio::time::timeout(timeout, crate::relay_pool::publish(&url, &event)).await;
+            let accepted = matches!(result, Ok(Ok(true)));
+            tracing::debug!(
+                url,
+                accepted,
+                ms = started.elapsed().as_millis() as u64,
+                outcome = ?result.as_ref().map(|r| r.as_ref().map_err(|e| e.to_string())),
+                "cvm: relay publish"
             );
             let _ = tx.send(accepted).await;
         });
