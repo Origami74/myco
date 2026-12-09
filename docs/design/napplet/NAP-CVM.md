@@ -115,16 +115,24 @@ private-address check at the dial. **Offline:** `request` fails with
 
 ## Encryption
 
-CEP-4 gift wraps (kind 1059, NIP-44).
+CEP-4 gift wraps (kind 1059, NIP-44). The spec has the shell encrypt.
 
-- A server whose newest server announcement (kind 11316) carries
-  `support_encryption`, as discovery last read it, gets every message
-  wrapped, `initialize` included. Remembered under the same rules as relay
-  lists.
-- Otherwise first contact is plain. Once the server shows support — a
-  `support_encryption` tag on anything it sends, or a wrapped message —
-  Myco wraps what it sends.
-- Wrapped answers are always accepted.
+- **Every message Myco sends is wrapped**, `initialize` included, whatever
+  the server announces or fails to announce. There is no plaintext path to
+  fall back to.
+- Two locks: the runtime builds outbound messages only as wraps, and
+  NAP-CVM's relay carrier refuses to publish anything that is not a wrap
+  (kind 1059 or 21059). Only NAP-CVM's carrier: NAP-WEBRTC shares the type
+  for its signaling, which is plaintext by design.
+- A message too large for NIP-44 fails with `invalid message`. It is not
+  sent another way. The 64 KiB limit is on the whole signed inner event,
+  its JSON escaped once more, so a napplet's message hits it well before
+  64 KiB of its own. ContextVM's oversized transfer is not supported yet.
+  `invalid message` is the nearest of the spec's errors; the spec names
+  none for this.
+- A server that will not take wraps is not reached.
+- Answers are accepted wrapped or plain, after the server's signature
+  checks: what a server publishes is its own choice.
 
 ## Payments
 

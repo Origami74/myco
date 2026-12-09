@@ -36,6 +36,10 @@ pub(crate) struct PoolCvmRelays {
     /// Where the user's relays come from: their NIP-65 list, as the outbox
     /// holds it.
     resolver: Arc<dyn OutboxResolver>,
+    /// Publish nothing but gift wraps: set on NAP-CVM's carrier, not on the
+    /// others that share this type (NAP-WEBRTC's signaling is plaintext by
+    /// design).
+    wraps_only: bool,
 }
 
 impl PoolCvmRelays {
@@ -48,8 +52,34 @@ impl PoolCvmRelays {
             content,
             signer,
             resolver,
+            wraps_only: false,
         }
     }
+
+    /// NAP-CVM's carrier: refuses to publish anything but a gift wrap.
+    pub(crate) fn wraps_only(mut self) -> Self {
+        self.wraps_only = true;
+        self
+    }
+
+    /// Whether `event` may be published through this carrier.
+    fn admits(&self, event: &Event) -> bool {
+        !self.wraps_only || is_gift_wrap(event)
+    }
+}
+
+/// Whether `event` is a CEP-4 gift wrap. NAP-CVM's runtime wraps everything
+/// it sends; its carrier checks again ([`PoolCvmRelays::wraps_only`]), so a
+/// plaintext ContextVM message — which a public relay would publish for good —
+/// never leaves the device whatever the runtime does.
+fn is_gift_wrap(event: &Event) -> bool {
+    let kind = event.kind.as_u16();
+    let ok = kind == myco_napplet_runtime::nap::cvm::KIND_GIFT_WRAP
+        || kind == myco_napplet_runtime::nap::cvm::KIND_GIFT_WRAP_EPHEMERAL;
+    if !ok {
+        tracing::error!(kind, "cvm: refused to publish an unwrapped event");
+    }
+    ok
 }
 
 /// The relays among `relays` that may be dialled now.
@@ -137,7 +167,7 @@ impl CvmRelays for PoolCvmRelays {
     }
 
     async fn publish(&self, relays: &[String], event: &Event, timeout: Duration) -> bool {
-        if !self.available() {
+        if !self.available() || !self.admits(event) {
             return false;
         }
         publish_on(dialable(relays).await, event, timeout).await
@@ -280,6 +310,45 @@ mod tests {
     use super::*;
     use nostr::{EventBuilder, Keys, Kind, Tag};
     use std::sync::Mutex;
+
+    /// NAP-CVM's carrier takes only gift wraps; the same type carrying
+    /// NAP-WEBRTC's plaintext signals (kind 25050) takes them too.
+    #[test]
+    fn only_the_cvm_carrier_is_held_to_gift_wraps() {
+        let dir = std::env::temp_dir().join(format!(
+            "myco-cvm-carrier-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let content = Arc::new(crate::content::Content::open(&dir).unwrap());
+        let carrier = || {
+            PoolCvmRelays::new(
+                content.clone(),
+                Arc::new(myco_napplet_runtime::testing::TestSigner::new()),
+                Arc::new(myco_napplet_runtime::testing::OutboxFixture::new(
+                    content.relay(),
+                )),
+            )
+        };
+        let keys = Keys::generate();
+        let event = |kind: u16| {
+            EventBuilder::new(Kind::Custom(kind), "{}")
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+
+        let cvm = carrier().wraps_only();
+        assert!(!cvm.admits(&event(25910)), "plaintext ContextVM");
+        assert!(!cvm.admits(&event(1)));
+        assert!(cvm.admits(&event(1059)));
+        assert!(cvm.admits(&event(21059)));
+
+        let webrtc = carrier();
+        assert!(webrtc.admits(&event(25050)), "a WebRTC signal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     async fn relay() -> String {
         let store = Arc::new(myco_relay::RelayStore::in_memory());

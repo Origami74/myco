@@ -34,11 +34,16 @@
 //! lists (kind 10002) from the discovery relays — the ContextVM defaults and
 //! the user's own — or the napplet's hints. A request naming no relays looks
 //! the server's relay list up there too, and is published to its inbox
-//! relays and answered on its outbox ones. Encryption (CEP-4) is used from
-//! the first message for a server whose announcement offers it, and
-//! otherwise once the server shows it — a `support_encryption` tag on
-//! anything it sends, or a gift-wrapped message. Gift-wrapped answers are
-//! always accepted.
+//! relays and answered on its outbox ones.
+//!
+//! **Everything sent is gift-wrapped** (CEP-4, kind 1059, NIP-44), the
+//! `initialize` included, whatever the server announces or fails to: the
+//! spec has the shell encrypt, and a napplet's MCP messages may carry
+//! anything — on a public relay, plaintext is published for good. There is
+//! no plaintext path to fall back to: [`ServerSession::seal`] is the only
+//! way an outbound message is built, and it always wraps. A server that
+//! will not take wraps is not reached. Plaintext *answers* are accepted —
+//! what a server publishes is its own choice — after its signature checks.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -145,10 +150,6 @@ pub struct Cvm {
     /// would let one napplet steer another's requests — and a list never
     /// replaces a newer one, so an old signed list replayed is no use.
     relay_lists: Mutex<HashMap<PublicKey, RememberedList>>,
-    /// Servers whose newest CEP-6 server announcement says it takes CEP-4
-    /// encryption, with that announcement's time: their sessions encrypt
-    /// from the first message. Filled under the same rules as `relay_lists`.
-    encrypting: Mutex<HashMap<PublicKey, (Timestamp, bool)>>,
 }
 
 /// A relay list as remembered: when it was read, and the list with its
@@ -179,7 +180,6 @@ impl Cvm {
             endpoints: Mutex::new(HashMap::new()),
             max_timeout_ms: MAX_TIMEOUT_MS,
             relay_lists: Mutex::new(HashMap::new()),
-            encrypting: Mutex::new(HashMap::new()),
         }
     }
 
@@ -328,8 +328,6 @@ struct State {
     received: HashSet<EventId>,
     /// Admission order; duplicates do not refresh their place in the window.
     received_order: VecDeque<EventId>,
-    /// Whether to gift-wrap what is sent (CEP-4).
-    encrypt: bool,
     /// Whether anything was sent yet — the first message carries the
     /// requested payment mode (CEP-8).
     sent_any: bool,
@@ -367,14 +365,12 @@ impl ServerSession {
 
     /// One event from the relays, on the transport key.
     fn receive(&self, event: Event) {
-        let (inner, wrapped) = match event.kind.as_u16() {
-            KIND_MESSAGE => (event, false),
-            KIND_GIFT_WRAP | KIND_GIFT_WRAP_EPHEMERAL => {
-                let Some(inner) = self.unwrap(&event) else {
-                    return;
-                };
-                (inner, true)
-            }
+        let inner = match event.kind.as_u16() {
+            KIND_MESSAGE => event,
+            KIND_GIFT_WRAP | KIND_GIFT_WRAP_EPHEMERAL => match self.unwrap(&event) {
+                Some(inner) => inner,
+                None => return,
+            },
             _ => return,
         };
         // The relay delivering it proves nothing: only the server's own
@@ -388,10 +384,6 @@ impl ServerSession {
         if message.get("jsonrpc") != Some(&json!("2.0")) || !message.is_object() {
             return;
         }
-        let supports_encryption = inner
-            .tags
-            .iter()
-            .any(|t| t.kind().as_str() == "support_encryption");
         let refers_to = inner
             .tags
             .iter()
@@ -402,9 +394,6 @@ impl ServerSession {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return;
-        }
-        if wrapped || supports_encryption {
-            state.encrypt = true;
         }
         if !state.received.insert(inner.id) {
             return;
@@ -502,18 +491,21 @@ impl ServerSession {
         }
     }
 
-    /// The event carrying `message`, gift-wrapped when the server takes that.
+    /// The event carrying `message`: always a gift wrap (CEP-4), never the
+    /// plaintext kind 25910 — the only way an outbound message is built.
     /// `answers` is the server request's event, for a response to one.
+    /// Returns the wrap and the id of the inner event it carries, which is
+    /// what the server's answer `e`-tags.
     fn seal(
         &self,
         message: &Value,
         answers: Option<EventId>,
     ) -> Result<(Event, EventId), &'static str> {
-        let (encrypt, first) = {
+        let first = {
             let mut state = self.state.lock().unwrap();
             let first = !state.sent_any;
             state.sent_any = true;
-            (state.encrypt, first)
+            first
         };
         let mut tags = vec![Tag::public_key(self.server.pubkey)];
         if let Some(request) = answers {
@@ -529,9 +521,6 @@ impl ServerSession {
             .sign_with_keys(&self.keys)
             .map_err(|_| INVALID_MESSAGE)?;
         let id = inner.id;
-        if !encrypt {
-            return Ok((inner, id));
-        }
         let ephemeral = Keys::generate();
         let content = nip44::encrypt(
             ephemeral.secret_key(),
@@ -968,14 +957,6 @@ async fn open_session(
     if relays.is_empty() {
         return Err(SERVER_NOT_FOUND);
     }
-    // A server that announced CEP-4 support gets nothing in plaintext, its
-    // `initialize` included.
-    let encrypt = cvm
-        .encrypting
-        .lock()
-        .unwrap()
-        .get(&server.pubkey)
-        .is_some_and(|(_, yes)| *yes);
     let session = Arc::new(ServerSession {
         server: ServerRef {
             pubkey: server.pubkey,
@@ -983,10 +964,7 @@ async fn open_session(
         },
         listen_relays,
         keys: Keys::generate(),
-        state: Mutex::new(State {
-            encrypt,
-            ..State::default()
-        }),
+        state: Mutex::new(State::default()),
         init: tokio::sync::Mutex::new(()),
         listen: Mutex::new(None),
         push: endpoint.push.clone(),
@@ -1121,21 +1099,6 @@ fn remember_relay_list(
     }
     lists.insert(server, (std::time::Instant::now(), kept.clone()));
     kept.map(|(_, list)| list)
-}
-
-/// Remember whether `server` announces CEP-4 support, as of `at`; an older
-/// announcement never overrides a newer one.
-fn remember_encryption(cvm: &Cvm, server: PublicKey, at: Timestamp, supports: bool) {
-    let mut known = cvm.encrypting.lock().unwrap();
-    if known.get(&server).is_some_and(|(seen, _)| *seen >= at) {
-        return;
-    }
-    if known.len() >= RELAY_LIST_MEMORY && !known.contains_key(&server) {
-        if let Some(oldest) = known.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k) {
-            known.remove(&oldest);
-        }
-    }
-    known.insert(server, (at, supports));
 }
 
 /// A CEP-17 list's relays the runtime would dial, by direction.
@@ -1365,13 +1328,6 @@ async fn discover(ctx: &NapContext, message: &Envelope) -> Envelope {
         .query(&relays, vec![filter], DISCOVER_TIMEOUT)
         .await;
     let mut servers = servers_of(&kinds, events);
-    if remember {
-        for found in &servers {
-            if let Some((at, supports)) = found.encryption {
-                remember_encryption(&ctx.cvm, found.pubkey, at, supports);
-            }
-        }
-    }
 
     if !servers.is_empty() {
         let authors: Vec<PublicKey> = servers.iter().map(|s| s.pubkey).take(200).collect();
@@ -1409,8 +1365,6 @@ struct Found {
     description: Option<String>,
     capabilities: Vec<String>,
     priced: bool,
-    /// The server announcement's time, and whether it offers CEP-4.
-    encryption: Option<(Timestamp, bool)>,
 }
 
 impl Found {
@@ -1507,18 +1461,12 @@ fn servers_of(kinds: &[u16], events: Vec<Event>) -> Vec<Found> {
             description: None,
             capabilities: Vec::new(),
             priced: false,
-            encryption: None,
         });
         found.newest = found.newest.max(event.created_at);
         found.priced |= priced(&event);
         match kind {
             KIND_SERVER => {
                 let content: Value = serde_json::from_str(&event.content).unwrap_or(Value::Null);
-                let supports = event
-                    .tags
-                    .iter()
-                    .any(|t| t.kind().as_str() == "support_encryption");
-                found.encryption = Some((event.created_at, supports));
                 found.name = tag_value(&event, "name")
                     .map(str::to_string)
                     .or_else(|| content["serverInfo"]["name"].as_str().map(str::to_string));

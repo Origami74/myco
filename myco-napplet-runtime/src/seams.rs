@@ -1121,8 +1121,9 @@ impl CvmListen {
 ///
 /// Distinct from [`LaneTransport`] because ContextVM needs a **live**
 /// subscription on the transport key, opened before the first request is
-/// published — ContextVM messages are ephemeral (kind 25910), and a relay
-/// does not keep one for a subscription that arrives late. Relay URLs reach
+/// published — a server's answers can be ephemeral (kind 25910, or a kind
+/// 21059 wrap), and a relay does not keep one for a subscription that
+/// arrives late. Relay URLs reach
 /// this seam already checked against the runtime's own rules (`wss://`,
 /// public host); the implementation applies the device's (offline-only, the
 /// private-address check at the dial).
