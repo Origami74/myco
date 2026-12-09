@@ -44,10 +44,10 @@
 //! TCP over IPv6, plus plain UDP datagrams ([`Netstack::bind_udp`], for
 //! WebRTC's ICE on the mesh) — what FIPS's IPv6 shim carries that an app's
 //! own services use. Of ICMPv6 it reads only "destination unreachable"
-//! for its own dials, which ends the dial at once
-//! ([`io::ErrorKind::HostUnreachable`]). No path-MTU discovery: the stack sends
-//! at most [`IPV6_MIN_MTU`]-byte packets, which FIPS carries over any path
-//! (fragmenting where a path is narrower). A UDP datagram must fit one such
+//! for its own dials, from the node or the dialled peer, which ends the
+//! dial at once ([`io::ErrorKind::HostUnreachable`]). No path-MTU
+//! discovery: the stack sends at most [`IPV6_MIN_MTU`]-byte packets, which
+//! FIPS carries over any path (fragmenting where a path is narrower). A UDP datagram must fit one such
 //! packet ([`UDP_MAX_PAYLOAD`]): the stack neither fragments nor reassembles.
 //! TIME-WAIT is not kept: a closed socket is freed as soon as its close
 //! completes, as the ephemeral ports rotate through a range of several
@@ -233,8 +233,12 @@ fn tcp_syn_from(packet: &[u8]) -> Option<Ipv6Addr> {
     }
 }
 
-/// For an ICMPv6 "destination unreachable" about one of `ours` TCP segments:
-/// the dial it refers to, as (local port, remote address).
+/// For an ICMPv6 "destination unreachable" about one of `ours` TCP segments,
+/// from the node itself or from the peer the segment was for: the dial it
+/// refers to, as (local port, remote address). FIPS checks every packet's
+/// source against the session it came on, so these two are the only ones
+/// with a say; a third peer quoting our SYN would otherwise end the dial
+/// on its word.
 fn unreachable_dial(packet: &[u8], ours: &Ipv6Addr) -> Option<(u16, Ipv6Addr)> {
     // ICMPv6 header (8 bytes), then the offending packet: its IPv6 header
     // (40) and at least the TCP ports (4).
@@ -244,6 +248,10 @@ fn unreachable_dial(packet: &[u8], ours: &Ipv6Addr) -> Option<(u16, Ipv6Addr)> {
     }
     let inner = &packet[INNER..];
     if inner[0] >> 4 != 6 || inner[6] != 6 || inner[8..24] != ours.octets() {
+        return None;
+    }
+    let from = &packet[8..24];
+    if from != ours.octets() && from != &inner[24..40] {
         return None;
     }
     let dst: [u8; 16] = inner[24..40].try_into().ok()?;

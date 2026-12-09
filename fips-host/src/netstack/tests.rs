@@ -705,18 +705,8 @@ async fn no_route_ends_a_dial_at_once() {
         async move { a.connect(at(B, 4870)).await }
     });
     let syn = out.recv().await.unwrap();
-    // What the node sends back: ICMPv6 type 1, from its own address, quoting
-    // the SYN.
-    let mut icmp = vec![0u8; 48];
-    icmp[0] = 0x60;
-    let len = (8 + syn.len()) as u16;
-    icmp[4..6].copy_from_slice(&len.to_be_bytes());
-    icmp[6] = 58;
-    icmp[7] = 64;
-    icmp[8..24].copy_from_slice(&A.octets());
-    icmp[24..40].copy_from_slice(&A.octets());
-    icmp[40] = 1;
-    icmp.extend_from_slice(&syn);
+    // What the node sends back: from its own address.
+    let icmp = unreachable_from(A, &syn);
     assert!(a.claims(&icmp));
     a.offer(icmp).unwrap();
     let err = tokio::time::timeout(Duration::from_secs(1), dial)
@@ -725,6 +715,65 @@ async fn no_route_ends_a_dial_at_once() {
         .unwrap()
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::HostUnreachable);
+}
+
+/// The dialled peer's own "destination unreachable" ends the dial too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_dialled_peers_unreachable_ends_a_dial() {
+    let (a, mut out) = stack(A);
+    let dial = tokio::spawn({
+        let a = a.clone();
+        async move { a.connect(at(B, 4870)).await }
+    });
+    let syn = out.recv().await.unwrap();
+    let icmp = unreachable_from(B, &syn);
+    assert!(a.claims(&icmp));
+    a.offer(icmp).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(1), dial)
+        .await
+        .expect("the dial should end at once")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::HostUnreachable);
+}
+
+/// A third peer can't end a dial by sending what the node would: the dial
+/// runs on to its own timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_peers_unreachable_does_not_end_a_dial() {
+    let (a, mut out) = stack_with(Config {
+        connect_timeout: Duration::from_millis(600),
+        ..config(A)
+    });
+    let dial = tokio::spawn({
+        let a = a.clone();
+        async move { a.connect(at(B, 4870)).await }
+    });
+    let syn = out.recv().await.unwrap();
+    let icmp = unreachable_from(X, &syn);
+    assert!(!a.claims(&icmp));
+    let _ = a.offer(icmp);
+    let err = tokio::time::timeout(Duration::from_secs(5), dial)
+        .await
+        .expect("the dial never ended")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+}
+
+/// ICMPv6 "destination unreachable" from `from` to [`A`], quoting `packet`.
+fn unreachable_from(from: Ipv6Addr, packet: &[u8]) -> Vec<u8> {
+    let mut icmp = vec![0u8; 48];
+    icmp[0] = 0x60;
+    let len = (8 + packet.len()) as u16;
+    icmp[4..6].copy_from_slice(&len.to_be_bytes());
+    icmp[6] = 58;
+    icmp[7] = 64;
+    icmp[8..24].copy_from_slice(&from.octets());
+    icmp[24..40].copy_from_slice(&A.octets());
+    icmp[40] = 1;
+    icmp.extend_from_slice(packet);
+    icmp
 }
 
 static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
