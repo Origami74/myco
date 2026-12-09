@@ -49,8 +49,9 @@ Inbound packets from the node pass through `tun_bridge`:
 1. **The stack** takes TCP to its own address on a port it claims. That is a
    port it listens on (`4873`), or one in its ephemeral range
    (`61001–65535`, used for its own dials). It also takes an ICMPv6
-   "destination unreachable" about one of its own dials, which ends that dial
-   at once.
+   "destination unreachable" about one of its own dials, from the node itself
+   or from the peer dialled, which ends that dial at once. One from any other
+   peer is ignored: the dial runs on to its timeout.
 2. **The VPN's TUN** gets everything else, if it is attached.
 3. **Nothing** gets it otherwise. It is dropped, not queued.
 
@@ -138,7 +139,7 @@ forever or take everyone's. The defaults (`fips_host::netstack::Config`):
   loss, 3 s at 1% loss, and 70 s at 5%. BLE L2CAP is itself reliable, so
   losses at the IP level should be rare. Measure on devices.
 - **TCP only.** No UDP. Of ICMP, only "destination unreachable" for its own
-  dials.
+  dials, from the node or the peer dialled.
 - **A 1280-byte MTU.** The stack sends IPv6 packets of at most 1280 bytes and
   advertises an MSS of 1220: the IPv6 MTU FIPS carries on its default
   transports. A SYN arriving from a peer is still clamped to the node's ceiling

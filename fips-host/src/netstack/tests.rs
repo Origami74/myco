@@ -717,12 +717,35 @@ async fn no_route_ends_a_dial_at_once() {
     assert_eq!(err.kind(), io::ErrorKind::HostUnreachable);
 }
 
-/// A peer can't end a dial by sending what the node would: only the node's
-/// own "destination unreachable" counts.
+/// The dialled peer's own "destination unreachable" ends the dial too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_peers_unreachable_does_not_end_a_dial() {
+async fn the_dialled_peers_unreachable_ends_a_dial() {
     let (a, mut out) = stack(A);
-    let mut dial = tokio::spawn({
+    let dial = tokio::spawn({
+        let a = a.clone();
+        async move { a.connect(at(B, 4870)).await }
+    });
+    let syn = out.recv().await.unwrap();
+    let icmp = unreachable_from(B, &syn);
+    assert!(a.claims(&icmp));
+    a.offer(icmp).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(1), dial)
+        .await
+        .expect("the dial should end at once")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::HostUnreachable);
+}
+
+/// A third peer can't end a dial by sending what the node would: the dial
+/// runs on to its own timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_peers_unreachable_does_not_end_a_dial() {
+    let (a, mut out) = stack_with(Config {
+        connect_timeout: Duration::from_millis(600),
+        ..config(A)
+    });
+    let dial = tokio::spawn({
         let a = a.clone();
         async move { a.connect(at(B, 4870)).await }
     });
@@ -730,13 +753,12 @@ async fn a_peers_unreachable_does_not_end_a_dial() {
     let icmp = unreachable_from(X, &syn);
     assert!(!a.claims(&icmp));
     let _ = a.offer(icmp);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut dial)
-            .await
-            .is_err(),
-        "the dial ended on a peer's word"
-    );
-    dial.abort();
+    let err = tokio::time::timeout(Duration::from_secs(5), dial)
+        .await
+        .expect("the dial never ended")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }
 
 /// ICMPv6 "destination unreachable" from `from` to [`A`], quoting `packet`.
