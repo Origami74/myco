@@ -2704,7 +2704,8 @@ impl AppRuntime {
                     content.clone(),
                     signer.clone(),
                     outbox.clone(),
-                ),
+                )
+                .wraps_only(),
             )));
 
             let host = Arc::new(

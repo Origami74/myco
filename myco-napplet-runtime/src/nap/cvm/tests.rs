@@ -146,7 +146,7 @@ impl Net {
     }
 }
 
-/// The inner event of `event` if it is addressed to `server`.
+/// The inner event of the wrap `event` if it is addressed to `server`.
 fn open_for(server: &Keys, event: &Event) -> Option<Event> {
     let addressed = event
         .tags
@@ -155,14 +155,11 @@ fn open_for(server: &Keys, event: &Event) -> Option<Event> {
     if !addressed {
         return None;
     }
-    match event.kind.as_u16() {
-        KIND_MESSAGE => Some(event.clone()),
-        KIND_GIFT_WRAP => {
-            let plain = nip44::decrypt(server.secret_key(), &event.pubkey, &event.content).ok()?;
-            Event::from_json(plain).ok()
-        }
-        _ => None,
+    if event.kind.as_u16() != KIND_GIFT_WRAP {
+        return None;
     }
+    let plain = nip44::decrypt(server.secret_key(), &event.pubkey, &event.content).ok()?;
+    Event::from_json(plain).ok()
 }
 
 #[async_trait]
@@ -197,6 +194,12 @@ impl CvmRelays for Net {
             .collect()
     }
     async fn publish(&self, relays: &[String], event: &Event, _: Duration) -> bool {
+        // Every test guards the rule: nothing leaves in plaintext.
+        assert_eq!(
+            event.kind.as_u16(),
+            KIND_GIFT_WRAP,
+            "the bridge published something that is not a gift wrap"
+        );
         let auto = self.auto_init.lock().unwrap().clone();
         let refused = self.refuse_method.lock().unwrap().clone();
         if let (Some((server, _)), Some(refused)) = (&auto, refused) {
@@ -537,7 +540,7 @@ async fn outbound_nested_payloads_are_preserved_without_mutating_the_envelope() 
     let ctx = bridge(&net);
     let (mut s, pushed) = window();
     let payload = json!({
-        "text": "borrowed 🦀\n\"payload\"".repeat(4096),
+        "text": "borrowed 🦀\n\"payload\"".repeat(1024),
         "nested": [{"enabled": true, "missing": null}, [1, -2, 3.5]]
     });
     let mcp = json!({"jsonrpc": "2.0", "id": "request", "method": "tools/call", "params": payload});
@@ -1032,7 +1035,7 @@ async fn inbound_replay_memory_is_isolated_per_window_session() {
 }
 
 #[tokio::test]
-async fn inbound_replay_valid_wrap_still_upgrades_encryption() {
+async fn an_inner_event_replayed_in_a_fresh_wrap_is_delivered_once() {
     let net = Net::new();
     let server = Keys::generate();
     let ctx = bridge(&net);
@@ -1050,11 +1053,6 @@ async fn inbound_replay_valid_wrap_still_upgrades_encryption() {
     assert_eq!(pushed.lock().unwrap().len(), 1);
     let r = call(&ctx, &mut s, &req("next", &server, notify(), None)).await;
     assert!(r.get("error").is_none());
-    assert_eq!(
-        net.published.lock().unwrap().last().unwrap().kind.as_u16(),
-        KIND_GIFT_WRAP,
-        "valid wrap advertises encryption even if its inner was already seen"
-    );
 }
 
 #[tokio::test]
@@ -1224,28 +1222,31 @@ async fn payment_gates_end_the_call_by_the_napplets_option() {
     assert_eq!(pending.await.unwrap()["error"], PAYMENT_REQUIRED);
 }
 
+/// No announcement, no `support_encryption` anywhere: still nothing in
+/// plaintext, `initialize` included. A server that will not take wraps is
+/// not reached rather than spoken to in the clear.
 #[tokio::test]
-async fn a_server_that_supports_encryption_gets_gift_wraps() {
+async fn every_message_is_gift_wrapped_without_an_announcement() {
     let net = Net::new();
     let server = Keys::generate();
-    net.auto_initialize(&server, true);
+    net.auto_initialize(&server, false);
     let ctx = bridge(&net);
     let (s, _) = window();
     let pending = spawn_call(&ctx, &s, req("e", &server, tools_call(json!(1)), None));
     let msgs = sent(&net, &server, 3).await;
+    assert_eq!(msgs[0].1["method"], "initialize");
     let published = net.published.lock().unwrap().clone();
-    assert_eq!(
-        published[0].kind.as_u16(),
-        KIND_MESSAGE,
-        "first contact is plain"
-    );
-    assert_eq!(published[2].kind.as_u16(), KIND_GIFT_WRAP, "then wrapped");
-    assert_ne!(
-        published[2].pubkey, msgs[2].0.pubkey,
-        "the wrap hides the sender"
-    );
+    assert_eq!(published.len(), 3);
+    for (wrap, (inner, _)) in published.iter().zip(&msgs) {
+        assert_eq!(wrap.kind.as_u16(), KIND_GIFT_WRAP);
+        assert_ne!(wrap.pubkey, inner.pubkey, "the wrap hides the sender");
+        assert!(
+            !wrap.content.contains("tools/call") && !wrap.content.contains("initialize"),
+            "nothing of the message shows outside the wrap"
+        );
+    }
 
-    // A gift-wrapped answer is accepted too.
+    // A gift-wrapped answer is accepted.
     let inner = EventBuilder::new(
         Kind::Custom(KIND_MESSAGE),
         json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}}).to_string(),
@@ -1253,22 +1254,57 @@ async fn a_server_that_supports_encryption_gets_gift_wraps() {
     .tags([Tag::public_key(msgs[2].0.pubkey), Tag::event(msgs[2].0.id)])
     .sign_with_keys(&server)
     .unwrap();
-    let ephemeral = Keys::generate();
-    let wrap = EventBuilder::new(
-        Kind::Custom(KIND_GIFT_WRAP),
-        nip44::encrypt(
-            ephemeral.secret_key(),
-            &msgs[2].0.pubkey,
-            inner.as_json(),
-            nip44::Version::V2,
-        )
-        .unwrap(),
-    )
-    .tags([Tag::public_key(msgs[2].0.pubkey)])
-    .sign_with_keys(&ephemeral)
-    .unwrap();
-    net.deliver(wrap);
+    net.deliver(wrap_for(msgs[2].0.pubkey, &inner, KIND_GIFT_WRAP));
     assert_eq!(pending.await.unwrap()["message"]["result"]["ok"], true);
+}
+
+/// An announcement without `support_encryption` does not buy plaintext.
+#[tokio::test]
+async fn a_server_announcing_no_encryption_still_gets_gift_wraps() {
+    let net = Net::new();
+    let server = Keys::generate();
+    net.auto_initialize(&server, false);
+    net.stored
+        .lock()
+        .unwrap()
+        .push(announcement(&server, 11316, json!({}), vec![]));
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    call(&ctx, &mut s, &Envelope::new("cvm.discover").with_id("d")).await;
+    let pending = spawn_call(&ctx, &s, req("e", &server, tools_call(json!(1)), None));
+    let msgs = sent(&net, &server, 3).await;
+    net.reply(
+        &server,
+        &msgs[2].0,
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        vec![],
+    );
+    assert!(pending.await.unwrap().get("error").is_none());
+    assert!(net
+        .published
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|e| e.kind.as_u16() == KIND_GIFT_WRAP));
+}
+
+/// A message too large for NIP-44 fails; it is not sent some other way.
+#[tokio::test]
+async fn a_message_too_large_to_wrap_is_refused_not_sent_plain() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": "echo", "arguments": {"x": "a".repeat(70_000)}}});
+    let r = call(
+        &ctx,
+        &mut s,
+        &req("big", &server, big, Some(json!({"initialize": false}))),
+    )
+    .await;
+    assert_eq!(r["error"], INVALID_MESSAGE);
+    assert!(net.published.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1993,4 +2029,280 @@ async fn used_request_ids_are_bounded_but_never_while_running() {
         assert_eq!(r["error"] == INVALID_MESSAGE, refused, "id {id}: {r}");
     }
     running.abort();
+}
+
+/// CEP-8 as napplet-print-portal answers it: explicit gating refused, only
+/// transparent offered.
+fn gating_refused(id: &Value, supported: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": -32602,
+        "message": "Unsupported payment_interaction mode: explicit_gating",
+        "data": {"requested": "explicit_gating", "supported": supported}}})
+}
+
+fn mode_of(e: &Event) -> Option<String> {
+    e.tags
+        .iter()
+        .find(|t| t.kind().as_str() == "payment_interaction")
+        .and_then(|t| t.content())
+        .map(str::to_string)
+}
+
+/// A server that takes only transparent mode is initialized again in it,
+/// within the same call, under the same transport key.
+#[tokio::test]
+async fn a_server_refusing_explicit_gating_is_initialized_in_transparent_mode() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let pending = spawn_call(&ctx, &s, req("t", &server, tools_call(json!(1)), None));
+
+    let msgs = sent(&net, &server, 1).await;
+    assert_eq!(msgs[0].1["method"], "initialize");
+    assert_eq!(mode_of(&msgs[0].0).as_deref(), Some("explicit_gating"));
+    net.reply(
+        &server,
+        &msgs[0].0,
+        gating_refused(&msgs[0].1["id"], json!(["transparent"])),
+        vec![],
+    );
+
+    let msgs = sent(&net, &server, 2).await;
+    assert_eq!(msgs[1].1["method"], "initialize");
+    assert_ne!(msgs[1].1["id"], msgs[0].1["id"], "a fresh internal id");
+    assert_eq!(mode_of(&msgs[1].0).as_deref(), Some("transparent"));
+    assert_eq!(msgs[1].0.pubkey, msgs[0].0.pubkey, "same transport key");
+    net.reply(
+        &server,
+        &msgs[1].0,
+        json!({"jsonrpc": "2.0", "id": msgs[1].1["id"], "result": {}}),
+        vec![],
+    );
+
+    let msgs = sent(&net, &server, 4).await;
+    assert_eq!(msgs[2].1["method"], "notifications/initialized");
+    assert_eq!(msgs[3].1["method"], "tools/call");
+    assert_eq!(
+        mode_of(&msgs[3].0),
+        None,
+        "the mode rides the first message only"
+    );
+    net.reply(
+        &server,
+        &msgs[3].0,
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}}),
+        vec![],
+    );
+    assert_eq!(pending.await.unwrap()["message"]["result"]["ok"], true);
+}
+
+/// Explicit gating refused with no transparent mode on offer: nothing to
+/// fall back to, so `payment required`, and no second try.
+#[tokio::test]
+async fn explicit_gating_refused_without_transparent_is_payment_required() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let pending = spawn_call(&ctx, &s, req("t", &server, tools_call(json!(1)), None));
+    let msgs = sent(&net, &server, 1).await;
+    net.reply(
+        &server,
+        &msgs[0].0,
+        gating_refused(&msgs[0].1["id"], json!(["something_else"])),
+        vec![],
+    );
+    assert_eq!(pending.await.unwrap()["error"], PAYMENT_REQUIRED);
+    assert_eq!(net.sent_to(&server).len(), 1);
+
+    // For good: the next call does not initialize again without the mode,
+    // which would slip it past the refusal.
+    let mut s = s;
+    let r = call(&ctx, &mut s, &req("u", &server, tools_call(json!(2)), None)).await;
+    assert_eq!(r["error"], PAYMENT_REQUIRED);
+    assert_eq!(net.sent_to(&server).len(), 1, "nothing more was sent");
+}
+
+/// CEP-8 makes `supported` optional and transparent the default: a refusal
+/// naming no modes leaves transparent open.
+#[tokio::test]
+async fn a_refusal_naming_no_modes_falls_back_to_transparent() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let pending = spawn_call(&ctx, &s, req("t", &server, tools_call(json!(1)), None));
+    let msgs = sent(&net, &server, 1).await;
+    let mut refusal = gating_refused(&msgs[0].1["id"], json!(null));
+    refusal["error"]["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("supported");
+    net.reply(&server, &msgs[0].0, refusal, vec![]);
+    let msgs = sent(&net, &server, 2).await;
+    assert_eq!(mode_of(&msgs[1].0).as_deref(), Some("transparent"));
+    net.reply(
+        &server,
+        &msgs[1].0,
+        json!({"jsonrpc": "2.0", "id": msgs[1].1["id"], "result": {}}),
+        vec![],
+    );
+    let msgs = sent(&net, &server, 4).await;
+    net.reply(
+        &server,
+        &msgs[3].0,
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        vec![],
+    );
+    assert!(pending.await.unwrap().get("error").is_none());
+}
+
+/// A server resets the mode on every `initialize`, so every `initialize`
+/// carries it — also the one after a first call that timed out.
+#[tokio::test]
+async fn every_initialize_carries_the_payment_mode() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    let r = call(
+        &ctx,
+        &mut s,
+        &req(
+            "slow",
+            &server,
+            tools_call(json!(1)),
+            Some(json!({"timeoutMs": 100})),
+        ),
+    )
+    .await;
+    assert_eq!(r["error"], RELAY_TIMEOUT);
+    let pending = spawn_call(&ctx, &s, req("again", &server, tools_call(json!(2)), None));
+    let msgs = sent(&net, &server, 2).await;
+    assert_eq!(msgs[1].1["method"], "initialize");
+    assert_eq!(mode_of(&msgs[0].0).as_deref(), Some("explicit_gating"));
+    assert_eq!(
+        mode_of(&msgs[1].0).as_deref(),
+        Some("explicit_gating"),
+        "the second initialize asks for the mode too"
+    );
+    net.reply(
+        &server,
+        &msgs[1].0,
+        json!({"jsonrpc": "2.0", "id": msgs[1].1["id"], "result": {}}),
+        vec![],
+    );
+    let msgs = sent(&net, &server, 4).await;
+    net.reply(
+        &server,
+        &msgs[3].0,
+        json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+        vec![],
+    );
+    assert!(pending.await.unwrap().get("error").is_none());
+}
+
+/// A napplet notification going out first carries the mode, and the
+/// `initialize` after it still does.
+#[tokio::test]
+async fn a_notification_first_does_not_take_the_mode_from_initialize() {
+    let net = Net::new();
+    let server = Keys::generate();
+    net.auto_initialize(&server, false);
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    call(&ctx, &mut s, &req("n", &server, notify(), None)).await;
+    let pending = spawn_call(&ctx, &s, req("t", &server, tools_call(json!(1)), None));
+    let msgs = sent(&net, &server, 4).await;
+    assert_eq!(mode_of(&msgs[0].0).as_deref(), Some("explicit_gating"));
+    assert_eq!(msgs[1].1["method"], "initialize");
+    assert_eq!(mode_of(&msgs[1].0).as_deref(), Some("explicit_gating"));
+    net.reply(
+        &server,
+        &msgs[3].0,
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        vec![],
+    );
+    assert!(pending.await.unwrap().get("error").is_none());
+}
+
+/// A message too large to wrap never went out, so it does not use up the
+/// mode: the session's first message that does go out carries it.
+#[tokio::test]
+async fn a_message_too_large_to_wrap_does_not_use_up_the_mode() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    let no_init = Some(json!({"initialize": false}));
+    let big = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                     "params": {"x": "a".repeat(70_000)}});
+    let r = call(&ctx, &mut s, &req("big", &server, big, no_init.clone())).await;
+    assert_eq!(r["error"], INVALID_MESSAGE);
+    call(&ctx, &mut s, &req("n", &server, notify(), no_init)).await;
+    let msgs = sent(&net, &server, 1).await;
+    assert_eq!(mode_of(&msgs[0].0).as_deref(), Some("explicit_gating"));
+}
+
+/// The napplet's own `initialize`, refused the same way, gets the same
+/// fallback; the napplet sees only the answer to its message.
+#[tokio::test]
+async fn a_napplets_own_initialize_falls_back_to_transparent() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (s, _) = window();
+    let init = json!({"jsonrpc": "2.0", "id": "mine", "method": "initialize",
+                      "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                                 "clientInfo": {"name": "app", "version": "1"}}});
+    let pending = spawn_call(&ctx, &s, req("i", &server, init, None));
+    let msgs = sent(&net, &server, 1).await;
+    assert_eq!(mode_of(&msgs[0].0).as_deref(), Some("explicit_gating"));
+    net.reply(
+        &server,
+        &msgs[0].0,
+        gating_refused(&json!("mine"), json!(["transparent"])),
+        vec![],
+    );
+    let msgs = sent(&net, &server, 2).await;
+    assert_eq!(msgs[1].1["id"], "mine");
+    assert_eq!(mode_of(&msgs[1].0).as_deref(), Some("transparent"));
+    net.reply(
+        &server,
+        &msgs[1].0,
+        json!({"jsonrpc": "2.0", "id": "mine", "result": {}}),
+        vec![],
+    );
+    let r = pending.await.unwrap();
+    assert_eq!(r["message"]["id"], "mine");
+    assert!(r["message"].get("result").is_some());
+}
+
+/// A napplet's `notifications/cancelled` for its own request goes out
+/// wrapped, like everything else (the test relay refuses anything else).
+#[tokio::test]
+async fn a_cancel_goes_out_wrapped() {
+    let net = Net::new();
+    let server = Keys::generate();
+    let ctx = bridge(&net);
+    let (mut s, _) = window();
+    let no_init = Some(json!({"initialize": false}));
+    let pending = spawn_call(
+        &ctx,
+        &s,
+        req("t", &server, tools_call(json!(7)), no_init.clone()),
+    );
+    sent(&net, &server, 1).await;
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                        "params": {"requestId": 7}});
+    let r = call(&ctx, &mut s, &req("c", &server, cancel.clone(), no_init)).await;
+    assert!(r.get("error").is_none(), "{r}");
+    let msgs = sent(&net, &server, 2).await;
+    assert_eq!(msgs[1].1, cancel);
+    assert_eq!(
+        net.published.lock().unwrap()[1].kind.as_u16(),
+        KIND_GIFT_WRAP
+    );
+    pending.abort();
 }

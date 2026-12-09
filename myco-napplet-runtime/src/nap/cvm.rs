@@ -34,11 +34,16 @@
 //! lists (kind 10002) from the discovery relays — the ContextVM defaults and
 //! the user's own — or the napplet's hints. A request naming no relays looks
 //! the server's relay list up there too, and is published to its inbox
-//! relays and answered on its outbox ones. Encryption (CEP-4) is used from
-//! the first message for a server whose announcement offers it, and
-//! otherwise once the server shows it — a `support_encryption` tag on
-//! anything it sends, or a gift-wrapped message. Gift-wrapped answers are
-//! always accepted.
+//! relays and answered on its outbox ones.
+//!
+//! **Everything sent is gift-wrapped** (CEP-4, kind 1059, NIP-44), the
+//! `initialize` included, whatever the server announces or fails to: the
+//! spec has the shell encrypt, and a napplet's MCP messages may carry
+//! anything — on a public relay, plaintext is published for good. There is
+//! no plaintext path to fall back to: [`ServerSession::seal`] is the only
+//! way an outbound message is built, and it always wraps. A server that
+//! will not take wraps is not reached. Plaintext *answers* are accepted —
+//! what a server publishes is its own choice — after its signature checks.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -145,10 +150,6 @@ pub struct Cvm {
     /// would let one napplet steer another's requests — and a list never
     /// replaces a newer one, so an old signed list replayed is no use.
     relay_lists: Mutex<HashMap<PublicKey, RememberedList>>,
-    /// Servers whose newest CEP-6 server announcement says it takes CEP-4
-    /// encryption, with that announcement's time: their sessions encrypt
-    /// from the first message. Filled under the same rules as `relay_lists`.
-    encrypting: Mutex<HashMap<PublicKey, (Timestamp, bool)>>,
 }
 
 /// A relay list as remembered: when it was read, and the list with its
@@ -179,7 +180,6 @@ impl Cvm {
             endpoints: Mutex::new(HashMap::new()),
             max_timeout_ms: MAX_TIMEOUT_MS,
             relay_lists: Mutex::new(HashMap::new()),
-            encrypting: Mutex::new(HashMap::new()),
         }
     }
 
@@ -328,12 +328,39 @@ struct State {
     received: HashSet<EventId>,
     /// Admission order; duplicates do not refresh their place in the window.
     received_order: VecDeque<EventId>,
-    /// Whether to gift-wrap what is sent (CEP-4).
-    encrypt: bool,
-    /// Whether anything was sent yet — the first message carries the
-    /// requested payment mode (CEP-8).
-    sent_any: bool,
+    /// Whether a message carrying the payment mode went out yet. Every
+    /// `initialize` carries it (a server resets the mode on each), and so does
+    /// the first message of a session a napplet never initializes.
+    mode_sent: bool,
+    /// The CEP-8 mode asked for.
+    mode: PaymentMode,
+    /// The mode the server last said is in effect, if it said.
+    confirmed_mode: Option<String>,
     initialized: bool,
+}
+
+/// The CEP-8 `payment_interaction` a session asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum PaymentMode {
+    /// What Myco wants: a priced call fails as an error it can see.
+    #[default]
+    ExplicitGating,
+    /// The server refused explicit gating and offered this. Myco may fall
+    /// back to it because it pays in neither mode.
+    Transparent,
+    /// The server refused explicit gating and offered nothing Myco takes:
+    /// every request in the session ends with `payment required`.
+    Refused,
+}
+
+impl PaymentMode {
+    fn tag(self) -> Option<&'static str> {
+        match self {
+            PaymentMode::ExplicitGating => Some("explicit_gating"),
+            PaymentMode::Transparent => Some("transparent"),
+            PaymentMode::Refused => None,
+        }
+    }
 }
 
 /// A window's MCP session with one server.
@@ -367,19 +394,21 @@ impl ServerSession {
 
     /// One event from the relays, on the transport key.
     fn receive(&self, event: Event) {
-        let (inner, wrapped) = match event.kind.as_u16() {
-            KIND_MESSAGE => (event, false),
-            KIND_GIFT_WRAP | KIND_GIFT_WRAP_EPHEMERAL => {
-                let Some(inner) = self.unwrap(&event) else {
+        let inner = match event.kind.as_u16() {
+            KIND_MESSAGE => event,
+            KIND_GIFT_WRAP | KIND_GIFT_WRAP_EPHEMERAL => match self.unwrap(&event) {
+                Some(inner) => inner,
+                None => {
+                    tracing::debug!(wrap = %event.id, "cvm: dropped a wrap that does not open");
                     return;
-                };
-                (inner, true)
-            }
+                }
+            },
             _ => return,
         };
         // The relay delivering it proves nothing: only the server's own
         // signature does.
         if inner.kind.as_u16() != KIND_MESSAGE || inner.pubkey != self.server.pubkey {
+            tracing::debug!(inner = %inner.id, "cvm: dropped an event not from the server");
             return;
         }
         let Ok(message) = serde_json::from_str::<Value>(&inner.content) else {
@@ -388,10 +417,6 @@ impl ServerSession {
         if message.get("jsonrpc") != Some(&json!("2.0")) || !message.is_object() {
             return;
         }
-        let supports_encryption = inner
-            .tags
-            .iter()
-            .any(|t| t.kind().as_str() == "support_encryption");
         let refers_to = inner
             .tags
             .iter()
@@ -399,12 +424,22 @@ impl ServerSession {
             .and_then(|t| t.content())
             .and_then(|id| EventId::from_hex(id).ok());
 
+        let confirmed = inner
+            .tags
+            .iter()
+            .find(|t| t.kind().as_str() == "payment_interaction")
+            .and_then(|t| t.content())
+            .map(str::to_string);
+
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return;
         }
-        if wrapped || supports_encryption {
-            state.encrypt = true;
+        if let Some(mode) = confirmed {
+            if state.confirmed_mode.as_deref() != Some(mode.as_str()) {
+                tracing::debug!(mode = %truncated(&mode, 32), "cvm: server confirms payment mode");
+            }
+            state.confirmed_mode = Some(mode);
         }
         if !state.received.insert(inner.id) {
             return;
@@ -426,8 +461,14 @@ impl ServerSession {
             (None, true) => {
                 let Some(request) = refers_to else { return };
                 let Some(pending) = state.pending.remove(&request) else {
+                    tracing::debug!(
+                        request = %request,
+                        expired = state.expired.contains(&request),
+                        "cvm: answer to no waiting request"
+                    );
                     return;
                 };
+                tracing::debug!(request = %request, "cvm: answer received");
                 remember_expired(&mut state, request);
                 drop(state);
                 let answer = match payment_gate_code(&message) {
@@ -502,36 +543,36 @@ impl ServerSession {
         }
     }
 
-    /// The event carrying `message`, gift-wrapped when the server takes that.
+    /// The event carrying `message`: always a gift wrap (CEP-4), never the
+    /// plaintext kind 25910 — the only way an outbound message is built.
     /// `answers` is the server request's event, for a response to one.
+    /// Returns the wrap and the id of the inner event it carries, which is
+    /// what the server's answer `e`-tags.
     fn seal(
         &self,
         message: &Value,
         answers: Option<EventId>,
     ) -> Result<(Event, EventId), &'static str> {
-        let (encrypt, first) = {
-            let mut state = self.state.lock().unwrap();
-            let first = !state.sent_any;
-            state.sent_any = true;
-            (state.encrypt, first)
+        let mode = {
+            let state = self.state.lock().unwrap();
+            let carries = message["method"] == "initialize" || !state.mode_sent;
+            carries.then_some(state.mode).and_then(PaymentMode::tag)
         };
         let mut tags = vec![Tag::public_key(self.server.pubkey)];
         if let Some(request) = answers {
             tags.push(Tag::event(request));
         }
-        if first {
+        if let Some(mode) = mode {
             // CEP-8: ask for explicit gating, so a priced call fails as an
-            // error this runtime can see rather than waiting on a payment.
-            tags.push(Tag::parse(["payment_interaction", "explicit_gating"]).unwrap());
+            // error this runtime can see rather than waiting on a payment;
+            // transparent once the server has refused it (see `initialize`).
+            tags.push(Tag::parse(["payment_interaction", mode]).unwrap());
         }
         let inner = EventBuilder::new(Kind::Custom(KIND_MESSAGE), message.to_string())
             .tags(tags)
             .sign_with_keys(&self.keys)
             .map_err(|_| INVALID_MESSAGE)?;
         let id = inner.id;
-        if !encrypt {
-            return Ok((inner, id));
-        }
         let ephemeral = Keys::generate();
         let content = nip44::encrypt(
             ephemeral.secret_key(),
@@ -544,6 +585,11 @@ impl ServerSession {
             .tags([Tag::public_key(self.server.pubkey)])
             .sign_with_keys(&ephemeral)
             .map_err(|_| INVALID_MESSAGE)?;
+        // Only a message that was built counts: one too large to wrap never
+        // goes out, and must not use up the mode's first carrier.
+        if mode.is_some() {
+            self.state.lock().unwrap().mode_sent = true;
+        }
         Ok((wrap, id))
     }
 }
@@ -841,7 +887,8 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
         Ok(o) => o,
         Err(e) => return message.to_error(e),
     };
-    let deadline = Instant::now() + options.timeout;
+    let started = Instant::now();
+    let deadline = started + options.timeout;
     let server = match server_ref(message.field("server")) {
         Ok(s) => s,
         Err(e) => return message.to_error(e),
@@ -868,6 +915,9 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
             Form::Request => {
                 let id = mcp["id"].clone();
                 let claim = ClaimedId::take(&server_session, id_key(&id))?;
+                if server_session.state.lock().unwrap().mode == PaymentMode::Refused {
+                    return Err(PAYMENT_REQUIRED);
+                }
                 let napplet_initializes = mcp["method"] == "initialize";
                 if !napplet_initializes && options.initialize != Some(false) {
                     initialize(cvm, &endpoint, &server_session).await?;
@@ -876,15 +926,30 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
                     id,
                     payment: options.payment,
                 };
-                let answer = send_request(
+                let mut answer = send_request(
                     cvm,
                     &endpoint,
                     &server_session,
                     mcp,
-                    owner,
+                    owner.clone(),
                     Some(&claim.sent),
                 )
                 .await?;
+                if napplet_initializes && refuses_explicit_gating(&answer) {
+                    // The napplet's own `initialize`, refused the same way
+                    // the shell's can be: the same fallback, then its own
+                    // message again.
+                    fall_back(&server_session, &answer)?;
+                    answer = send_request(
+                        cvm,
+                        &endpoint,
+                        &server_session,
+                        mcp,
+                        owner,
+                        Some(&claim.sent),
+                    )
+                    .await?;
+                }
                 if napplet_initializes && answer.get("result").is_some() {
                     server_session.state.lock().unwrap().initialized = true;
                 }
@@ -933,12 +998,38 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
             }
         }
     };
-    match tokio::time::timeout_at(deadline, work).await {
-        Ok(Ok(Some(answer))) => message.to_result().with_field("message", answer),
-        Ok(Ok(None)) => message.to_result(),
-        Ok(Err(e)) => message.to_error(e),
-        Err(_) => message.to_error(RELAY_TIMEOUT),
+    let method = truncated(mcp["method"].as_str().unwrap_or("(response)"), 64);
+    tracing::debug!(
+        server = %short(&server.pubkey),
+        method,
+        timeout_ms = options.timeout.as_millis() as u64,
+        "cvm: call"
+    );
+    let outcome = tokio::time::timeout_at(deadline, work).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(Ok(Some(answer))) => {
+            tracing::debug!(method, ms, "cvm: call answered");
+            message.to_result().with_field("message", answer)
+        }
+        Ok(Ok(None)) => {
+            tracing::debug!(method, ms, "cvm: call sent");
+            message.to_result()
+        }
+        Ok(Err(e)) => {
+            tracing::debug!(method, ms, error = e, "cvm: call failed");
+            message.to_error(e)
+        }
+        Err(_) => {
+            tracing::debug!(method, ms, "cvm: call hit its deadline");
+            message.to_error(RELAY_TIMEOUT)
+        }
     }
+}
+
+/// A key's first 8 hex characters, for logs.
+fn short(key: &PublicKey) -> String {
+    key.to_hex()[..8].to_string()
 }
 
 /// The window's session with `server`, opened — key made, listen live — if
@@ -968,14 +1059,6 @@ async fn open_session(
     if relays.is_empty() {
         return Err(SERVER_NOT_FOUND);
     }
-    // A server that announced CEP-4 support gets nothing in plaintext, its
-    // `initialize` included.
-    let encrypt = cvm
-        .encrypting
-        .lock()
-        .unwrap()
-        .get(&server.pubkey)
-        .is_some_and(|(_, yes)| *yes);
     let session = Arc::new(ServerSession {
         server: ServerRef {
             pubkey: server.pubkey,
@@ -983,10 +1066,7 @@ async fn open_session(
         },
         listen_relays,
         keys: Keys::generate(),
-        state: Mutex::new(State {
-            encrypt,
-            ..State::default()
-        }),
+        state: Mutex::new(State::default()),
         init: tokio::sync::Mutex::new(()),
         listen: Mutex::new(None),
         push: endpoint.push.clone(),
@@ -1013,10 +1093,19 @@ async fn open_session(
             session.receive(event);
         }
     });
+    let listening = Instant::now();
     let listen = cvm
         .relays
         .listen(&session.listen_relays, filters, deliver)
         .await;
+    tracing::debug!(
+        server = %short(&server.pubkey),
+        client = %short(&me),
+        publish_to = ?session.server.relays,
+        listen_on = ?session.listen_relays,
+        ms = listening.elapsed().as_millis() as u64,
+        "cvm: session open"
+    );
     *session.listen.lock().unwrap() = Some(listen);
 
     let mut servers = endpoint.servers.lock().unwrap();
@@ -1123,21 +1212,6 @@ fn remember_relay_list(
     kept.map(|(_, list)| list)
 }
 
-/// Remember whether `server` announces CEP-4 support, as of `at`; an older
-/// announcement never overrides a newer one.
-fn remember_encryption(cvm: &Cvm, server: PublicKey, at: Timestamp, supports: bool) {
-    let mut known = cvm.encrypting.lock().unwrap();
-    if known.get(&server).is_some_and(|(seen, _)| *seen >= at) {
-        return;
-    }
-    if known.len() >= RELAY_LIST_MEMORY && !known.contains_key(&server) {
-        if let Some(oldest) = known.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k) {
-            known.remove(&oldest);
-        }
-    }
-    known.insert(server, (at, supports));
-}
-
 /// A CEP-17 list's relays the runtime would dial, by direction.
 fn parse_relay_list(list: &Event) -> ServerRelays {
     let mut out = ServerRelays {
@@ -1183,6 +1257,34 @@ async fn initialize(
     if session.state.lock().unwrap().initialized {
         return Ok(());
     }
+    if session.state.lock().unwrap().mode == PaymentMode::Refused {
+        return Err(PAYMENT_REQUIRED);
+    }
+    let mut answer = initialize_once(cvm, endpoint, session).await?;
+    if refuses_explicit_gating(&answer) {
+        // Asked again, on this call's deadline, under the same transport key.
+        fall_back(session, &answer)?;
+        answer = initialize_once(cvm, endpoint, session).await?;
+    }
+    if answer.get("result").is_none() {
+        tracing::debug!(code = %answer["error"]["code"], "cvm: initialize refused");
+        return Err(INITIALIZATION_FAILED);
+    }
+    // Initialized once the server has been told so: a session whose
+    // notification never went out initializes again on the next call rather
+    // than never sending it.
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    publish(cvm, session, &initialized, None).await?;
+    session.state.lock().unwrap().initialized = true;
+    Ok(())
+}
+
+/// One `initialize` request, and the server's answer to it.
+async fn initialize_once(
+    cvm: &Arc<Cvm>,
+    endpoint: &Arc<Endpoint>,
+    session: &Arc<ServerSession>,
+) -> Result<Value, &'static str> {
     let n = session.next_internal.fetch_add(1, Ordering::SeqCst);
     let init = json!({
         "jsonrpc": "2.0",
@@ -1194,21 +1296,51 @@ async fn initialize(
             "clientInfo": { "name": CLIENT_NAME, "version": CLIENT_VERSION },
         },
     });
-    let answer = match send_request(cvm, endpoint, session, &init, Owner::Shell, None).await {
-        Ok(answer) => answer,
-        Err(SESSION_CLOSED) => return Err(SESSION_CLOSED),
-        Err(_) => return Err(INITIALIZATION_FAILED),
-    };
-    if answer.get("result").is_none() {
-        return Err(INITIALIZATION_FAILED);
+    match send_request(cvm, endpoint, session, &init, Owner::Shell, None).await {
+        Ok(answer) => Ok(answer),
+        Err(SESSION_CLOSED) => Err(SESSION_CLOSED),
+        Err(_) => Err(INITIALIZATION_FAILED),
     }
-    // Initialized once the server has been told so: a session whose
-    // notification never went out initializes again on the next call rather
-    // than never sending it.
-    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    publish(cvm, session, &initialized, None).await?;
-    session.state.lock().unwrap().initialized = true;
+}
+
+/// Whether `answer` refuses the explicit gating Myco asked for: an
+/// invalid-params error naming it as the requested `payment_interaction`.
+fn refuses_explicit_gating(answer: &Value) -> bool {
+    let error = &answer["error"];
+    error["code"] == -32602 && error["data"]["requested"] == "explicit_gating"
+}
+
+/// Whether a refusal of explicit gating leaves transparent mode open. CEP-8
+/// makes transparent the default every server takes and `supported`
+/// optional, so a refusal naming no modes leaves it open; one naming modes
+/// must name it.
+fn offers_transparent(answer: &Value) -> bool {
+    match answer["error"]["data"]["supported"].as_array() {
+        Some(modes) => modes.iter().any(|m| m == "transparent"),
+        None => true,
+    }
+}
+
+/// The session's answer to a refusal of explicit gating. CEP-8: the server
+/// takes only transparent mode. The spec allows that fallback when the
+/// shell still enforces the same consent and budget, and Myco does: it pays
+/// nothing in either mode, and a payment request ends the call at once.
+/// Nothing Myco takes on offer: the session is refused, for good.
+fn fall_back(session: &ServerSession, answer: &Value) -> Result<(), &'static str> {
+    let mut state = session.state.lock().unwrap();
+    if !offers_transparent(answer) {
+        tracing::debug!("cvm: server refuses explicit gating and offers no transparent mode");
+        state.mode = PaymentMode::Refused;
+        return Err(PAYMENT_REQUIRED);
+    }
+    tracing::debug!("cvm: server refuses explicit gating; falling back to transparent mode");
+    state.mode = PaymentMode::Transparent;
     Ok(())
+}
+
+/// At most `max` characters of `s`, for logs.
+fn truncated(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
 }
 
 /// Publish a request and wait for what ends it. The caller bounds the wait.
@@ -1252,11 +1384,19 @@ async fn send_request(
     if let Some(sent) = sent {
         sent.store(true, Ordering::SeqCst);
     }
-    if !cvm
+    let publishing = Instant::now();
+    let accepted = cvm
         .relays
         .publish(&session.server.relays, &event, PUBLISH_TIMEOUT)
-        .await
-    {
+        .await;
+    tracing::debug!(
+        method = %truncated(mcp["method"].as_str().unwrap_or(""), 64),
+        request = %request,
+        accepted,
+        ms = publishing.elapsed().as_millis() as u64,
+        "cvm: request published"
+    );
+    if !accepted {
         return Err(SERVER_NOT_FOUND);
     }
     match rx.await {
@@ -1278,11 +1418,18 @@ async fn publish(
         return Err(SESSION_CLOSED);
     }
     let (event, _) = session.seal(mcp, answers)?;
-    if cvm
+    let publishing = Instant::now();
+    let accepted = cvm
         .relays
         .publish(&session.server.relays, &event, PUBLISH_TIMEOUT)
-        .await
-    {
+        .await;
+    tracing::debug!(
+        method = %truncated(mcp["method"].as_str().unwrap_or("(response)"), 64),
+        accepted,
+        ms = publishing.elapsed().as_millis() as u64,
+        "cvm: message published"
+    );
+    if accepted {
         Ok(())
     } else {
         Err(SERVER_NOT_FOUND)
@@ -1365,13 +1512,6 @@ async fn discover(ctx: &NapContext, message: &Envelope) -> Envelope {
         .query(&relays, vec![filter], DISCOVER_TIMEOUT)
         .await;
     let mut servers = servers_of(&kinds, events);
-    if remember {
-        for found in &servers {
-            if let Some((at, supports)) = found.encryption {
-                remember_encryption(&ctx.cvm, found.pubkey, at, supports);
-            }
-        }
-    }
 
     if !servers.is_empty() {
         let authors: Vec<PublicKey> = servers.iter().map(|s| s.pubkey).take(200).collect();
@@ -1409,8 +1549,6 @@ struct Found {
     description: Option<String>,
     capabilities: Vec<String>,
     priced: bool,
-    /// The server announcement's time, and whether it offers CEP-4.
-    encryption: Option<(Timestamp, bool)>,
 }
 
 impl Found {
@@ -1507,18 +1645,12 @@ fn servers_of(kinds: &[u16], events: Vec<Event>) -> Vec<Found> {
             description: None,
             capabilities: Vec::new(),
             priced: false,
-            encryption: None,
         });
         found.newest = found.newest.max(event.created_at);
         found.priced |= priced(&event);
         match kind {
             KIND_SERVER => {
                 let content: Value = serde_json::from_str(&event.content).unwrap_or(Value::Null);
-                let supports = event
-                    .tags
-                    .iter()
-                    .any(|t| t.kind().as_str() == "support_encryption");
-                found.encryption = Some((event.created_at, supports));
                 found.name = tag_value(&event, "name")
                     .map(str::to_string)
                     .or_else(|| content["serverInfo"]["name"].as_str().map(str::to_string));
