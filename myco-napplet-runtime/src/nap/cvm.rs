@@ -328,10 +328,39 @@ struct State {
     received: HashSet<EventId>,
     /// Admission order; duplicates do not refresh their place in the window.
     received_order: VecDeque<EventId>,
-    /// Whether anything was sent yet — the first message carries the
-    /// requested payment mode (CEP-8).
-    sent_any: bool,
+    /// Whether a message carrying the payment mode went out yet. Every
+    /// `initialize` carries it (a server resets the mode on each), and so does
+    /// the first message of a session a napplet never initializes.
+    mode_sent: bool,
+    /// The CEP-8 mode asked for.
+    mode: PaymentMode,
+    /// The mode the server last said is in effect, if it said.
+    confirmed_mode: Option<String>,
     initialized: bool,
+}
+
+/// The CEP-8 `payment_interaction` a session asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum PaymentMode {
+    /// What Myco wants: a priced call fails as an error it can see.
+    #[default]
+    ExplicitGating,
+    /// The server refused explicit gating and offered this. Myco may fall
+    /// back to it because it pays in neither mode.
+    Transparent,
+    /// The server refused explicit gating and offered nothing Myco takes:
+    /// every request in the session ends with `payment required`.
+    Refused,
+}
+
+impl PaymentMode {
+    fn tag(self) -> Option<&'static str> {
+        match self {
+            PaymentMode::ExplicitGating => Some("explicit_gating"),
+            PaymentMode::Transparent => Some("transparent"),
+            PaymentMode::Refused => None,
+        }
+    }
 }
 
 /// A window's MCP session with one server.
@@ -391,9 +420,22 @@ impl ServerSession {
             .and_then(|t| t.content())
             .and_then(|id| EventId::from_hex(id).ok());
 
+        let confirmed = inner
+            .tags
+            .iter()
+            .find(|t| t.kind().as_str() == "payment_interaction")
+            .and_then(|t| t.content())
+            .map(str::to_string);
+
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return;
+        }
+        if let Some(mode) = confirmed {
+            if state.confirmed_mode.as_deref() != Some(mode.as_str()) {
+                tracing::debug!(mode = %truncated(&mode, 32), "cvm: server confirms payment mode");
+            }
+            state.confirmed_mode = Some(mode);
         }
         if !state.received.insert(inner.id) {
             return;
@@ -501,20 +543,20 @@ impl ServerSession {
         message: &Value,
         answers: Option<EventId>,
     ) -> Result<(Event, EventId), &'static str> {
-        let first = {
-            let mut state = self.state.lock().unwrap();
-            let first = !state.sent_any;
-            state.sent_any = true;
-            first
+        let mode = {
+            let state = self.state.lock().unwrap();
+            let carries = message["method"] == "initialize" || !state.mode_sent;
+            carries.then_some(state.mode).and_then(PaymentMode::tag)
         };
         let mut tags = vec![Tag::public_key(self.server.pubkey)];
         if let Some(request) = answers {
             tags.push(Tag::event(request));
         }
-        if first {
+        if let Some(mode) = mode {
             // CEP-8: ask for explicit gating, so a priced call fails as an
-            // error this runtime can see rather than waiting on a payment.
-            tags.push(Tag::parse(["payment_interaction", "explicit_gating"]).unwrap());
+            // error this runtime can see rather than waiting on a payment;
+            // transparent once the server has refused it (see `initialize`).
+            tags.push(Tag::parse(["payment_interaction", mode]).unwrap());
         }
         let inner = EventBuilder::new(Kind::Custom(KIND_MESSAGE), message.to_string())
             .tags(tags)
@@ -533,6 +575,11 @@ impl ServerSession {
             .tags([Tag::public_key(self.server.pubkey)])
             .sign_with_keys(&ephemeral)
             .map_err(|_| INVALID_MESSAGE)?;
+        // Only a message that was built counts: one too large to wrap never
+        // goes out, and must not use up the mode's first carrier.
+        if mode.is_some() {
+            self.state.lock().unwrap().mode_sent = true;
+        }
         Ok((wrap, id))
     }
 }
@@ -857,6 +904,9 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
             Form::Request => {
                 let id = mcp["id"].clone();
                 let claim = ClaimedId::take(&server_session, id_key(&id))?;
+                if server_session.state.lock().unwrap().mode == PaymentMode::Refused {
+                    return Err(PAYMENT_REQUIRED);
+                }
                 let napplet_initializes = mcp["method"] == "initialize";
                 if !napplet_initializes && options.initialize != Some(false) {
                     initialize(cvm, &endpoint, &server_session).await?;
@@ -865,15 +915,30 @@ async fn request(ctx: &NapContext, session: &Session, message: &Envelope) -> Env
                     id,
                     payment: options.payment,
                 };
-                let answer = send_request(
+                let mut answer = send_request(
                     cvm,
                     &endpoint,
                     &server_session,
                     mcp,
-                    owner,
+                    owner.clone(),
                     Some(&claim.sent),
                 )
                 .await?;
+                if napplet_initializes && refuses_explicit_gating(&answer) {
+                    // The napplet's own `initialize`, refused the same way
+                    // the shell's can be: the same fallback, then its own
+                    // message again.
+                    fall_back(&server_session, &answer)?;
+                    answer = send_request(
+                        cvm,
+                        &endpoint,
+                        &server_session,
+                        mcp,
+                        owner,
+                        Some(&claim.sent),
+                    )
+                    .await?;
+                }
                 if napplet_initializes && answer.get("result").is_some() {
                     server_session.state.lock().unwrap().initialized = true;
                 }
@@ -1146,6 +1211,34 @@ async fn initialize(
     if session.state.lock().unwrap().initialized {
         return Ok(());
     }
+    if session.state.lock().unwrap().mode == PaymentMode::Refused {
+        return Err(PAYMENT_REQUIRED);
+    }
+    let mut answer = initialize_once(cvm, endpoint, session).await?;
+    if refuses_explicit_gating(&answer) {
+        // Asked again, on this call's deadline, under the same transport key.
+        fall_back(session, &answer)?;
+        answer = initialize_once(cvm, endpoint, session).await?;
+    }
+    if answer.get("result").is_none() {
+        tracing::debug!(code = %answer["error"]["code"], "cvm: initialize refused");
+        return Err(INITIALIZATION_FAILED);
+    }
+    // Initialized once the server has been told so: a session whose
+    // notification never went out initializes again on the next call rather
+    // than never sending it.
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    publish(cvm, session, &initialized, None).await?;
+    session.state.lock().unwrap().initialized = true;
+    Ok(())
+}
+
+/// One `initialize` request, and the server's answer to it.
+async fn initialize_once(
+    cvm: &Arc<Cvm>,
+    endpoint: &Arc<Endpoint>,
+    session: &Arc<ServerSession>,
+) -> Result<Value, &'static str> {
     let n = session.next_internal.fetch_add(1, Ordering::SeqCst);
     let init = json!({
         "jsonrpc": "2.0",
@@ -1157,21 +1250,51 @@ async fn initialize(
             "clientInfo": { "name": CLIENT_NAME, "version": CLIENT_VERSION },
         },
     });
-    let answer = match send_request(cvm, endpoint, session, &init, Owner::Shell, None).await {
-        Ok(answer) => answer,
-        Err(SESSION_CLOSED) => return Err(SESSION_CLOSED),
-        Err(_) => return Err(INITIALIZATION_FAILED),
-    };
-    if answer.get("result").is_none() {
-        return Err(INITIALIZATION_FAILED);
+    match send_request(cvm, endpoint, session, &init, Owner::Shell, None).await {
+        Ok(answer) => Ok(answer),
+        Err(SESSION_CLOSED) => Err(SESSION_CLOSED),
+        Err(_) => Err(INITIALIZATION_FAILED),
     }
-    // Initialized once the server has been told so: a session whose
-    // notification never went out initializes again on the next call rather
-    // than never sending it.
-    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    publish(cvm, session, &initialized, None).await?;
-    session.state.lock().unwrap().initialized = true;
+}
+
+/// Whether `answer` refuses the explicit gating Myco asked for: an
+/// invalid-params error naming it as the requested `payment_interaction`.
+fn refuses_explicit_gating(answer: &Value) -> bool {
+    let error = &answer["error"];
+    error["code"] == -32602 && error["data"]["requested"] == "explicit_gating"
+}
+
+/// Whether a refusal of explicit gating leaves transparent mode open. CEP-8
+/// makes transparent the default every server takes and `supported`
+/// optional, so a refusal naming no modes leaves it open; one naming modes
+/// must name it.
+fn offers_transparent(answer: &Value) -> bool {
+    match answer["error"]["data"]["supported"].as_array() {
+        Some(modes) => modes.iter().any(|m| m == "transparent"),
+        None => true,
+    }
+}
+
+/// The session's answer to a refusal of explicit gating. CEP-8: the server
+/// takes only transparent mode. The spec allows that fallback when the
+/// shell still enforces the same consent and budget, and Myco does: it pays
+/// nothing in either mode, and a payment request ends the call at once.
+/// Nothing Myco takes on offer: the session is refused, for good.
+fn fall_back(session: &ServerSession, answer: &Value) -> Result<(), &'static str> {
+    let mut state = session.state.lock().unwrap();
+    if !offers_transparent(answer) {
+        tracing::debug!("cvm: server refuses explicit gating and offers no transparent mode");
+        state.mode = PaymentMode::Refused;
+        return Err(PAYMENT_REQUIRED);
+    }
+    tracing::debug!("cvm: server refuses explicit gating; falling back to transparent mode");
+    state.mode = PaymentMode::Transparent;
     Ok(())
+}
+
+/// At most `max` characters of `s`, for logs.
+fn truncated(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
 }
 
 /// Publish a request and wait for what ends it. The caller bounds the wait.

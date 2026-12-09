@@ -136,7 +136,23 @@ CEP-4 gift wraps (kind 1059, NIP-44). The spec has the shell encrypt.
 
 ## Payments
 
-Myco pays nothing. It asks for CEP-8 explicit gating on the first message.
+Myco pays nothing. It asks for CEP-8 explicit gating with a
+`payment_interaction` tag on every `initialize`, since a server resets the
+mode on each, and on the first message of a session the napplet never
+initializes.
+
+- A server that refuses it (`-32602` naming `explicit_gating`) and leaves
+  transparent open is initialized again in transparent mode, once, within
+  the same call. Transparent is open when the refusal lists it in
+  `supported`, or lists no modes at all: CEP-8 makes transparent the
+  default and `supported` optional. A napplet's own `initialize` gets the
+  same fallback.
+- The spec allows that fallback only when the shell can still enforce
+  consent and budget. Myco can, because it pays in neither mode.
+- A refusal that lists modes without transparent refuses the session for
+  good: that call and every later request in it end with
+  `payment required`.
+- A mode the server confirms in a `payment_interaction` tag is recorded.
 A payment gate (`-32042`, `-32043`, or `notifications/payment_required`)
 ends the call at once:
 

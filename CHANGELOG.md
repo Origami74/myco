@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answered, and what an app sent it was readable on public relays. Every
   message is now gift-wrapped, and no unwrapped ContextVM message can leave
   the device.
+- **ContextVM servers that only take transparent payment mode connect the
+  first time.** Myco asked every server for explicit payment gating. A
+  server that refuses it failed the first call, and only a second attempt
+  worked. Myco now falls back to transparent mode. It still never pays.
 
 ## [0.14.0] - 2026-12-03
 
