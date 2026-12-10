@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first time.** Myco asked every server for explicit payment gating. A
   server that refuses it failed the first call, and only a second attempt
   worked. Myco now falls back to transparent mode. It still never pays.
+- The event cache keeps caching after its store fills up. A full store can
+  refuse even to delete, and the cache then lost track of what it still
+  held: it kept shrinking its budget while the store stayed full, and could
+  stop caching events until Myco restarted.
 
 ## [0.14.0] - 2026-12-03
 
