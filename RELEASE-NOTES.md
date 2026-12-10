@@ -1,6 +1,34 @@
-# Myco v0.14.0
+# Myco v0.14.1
 
-**Released**: 2026-12-03
+**Released**: 2026-12-10
+
+v0.14.1 is v0.14.0 with fixes. The main one is for privacy: **what an app
+sends a ContextVM server is now always encrypted**. v0.14.0 could send an
+app's first messages where anyone on a public relay could read them, so
+update if you use apps that talk to ContextVM servers.
+
+v0.14.1 and v0.14.0 phones work together, and v0.14.0 upgrades in place.
+
+## Since v0.14.0
+
+- **ContextVM messages are always encrypted.** Myco sent plaintext unless
+  the server had announced encryption, and one that announces nothing, like
+  a print server, never answered. Every message is now encrypted, and those
+  servers work. A server that supports only plaintext can't be reached.
+- **ContextVM servers connect the first time.** When a server refused
+  Myco's payment setting, the first call failed and only a second attempt
+  worked. Myco now retries by itself. It still never pays.
+- **ContextVM answers come back with the internet.** After the internet
+  went off and on, an open app's requests timed out until its window closed.
+- **Another phone can't cut off your connections.** A phone on the mesh
+  could end this phone's connection attempts with a forged "unreachable"
+  message.
+- **Posts keep spreading.** A post that arrived over two links at the same
+  moment could lose its right to travel on.
+- **The event cache keeps working when it's full.** It could stop caching
+  until Myco restarted.
+
+## What v0.14.0 brought
 
 v0.14.0 **replaces the Circle with neighborhoods**, adds **Nearby** for the
 people around you, and lets you **share a file** with someone in reach. Napplets
@@ -17,9 +45,9 @@ also uses **less battery**.
   reaches them.
 - Bluetooth comes back by itself after Android restarts it.
 
-**This release is a clean break from the Circle.** Pairing and the Circle are
+**v0.14 is a clean break from the Circle.** Pairing and the Circle are
 gone and an existing Circle is not carried over: **invite people to a
-neighborhood again** after updating. v0.13 and v0.14 phones still mesh, but
+neighborhood again** after updating from v0.13 or older. v0.13 and v0.14 phones still mesh, but
 apps, updates and posts pass only between v0.14 phones in a shared
 neighborhood. A v0.13 phone hears about this release from Zapstore.
 
@@ -143,8 +171,17 @@ neighborhood. A v0.13 phone hears about this release from Zapstore.
 
 ## Thanks
 
-Thanks to **Sarthak** ([@0xEgao](https://github.com/0xEgao)) for five fixes
-in this release:
+Thanks to **Sarthak** ([@0xEgao](https://github.com/0xEgao)) for eight fixes
+in v0.14. New in v0.14.1:
+
+- Apps hear ContextVM servers again once the internet is back
+  ([#201](https://github.com/Origami74/myco/pull/201)).
+- A forged "unreachable" message can't end a connection attempt
+  ([#200](https://github.com/Origami74/myco/pull/200)).
+- An event two links bring at once keeps what both say about it
+  ([#199](https://github.com/Origami74/myco/pull/199)).
+
+And in v0.14.0:
 
 - Closing a subscription to several neighborhoods lets go of all of them
   ([#188](https://github.com/Origami74/myco/pull/188)).

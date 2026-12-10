@@ -11,10 +11,11 @@ map, the [index](./README.md).
 
 ---
 
-## Status — 2026-12-03
+## Status — 2026-12-10
 
-**Shipped in v0.14.0** (2026-12-03; the [CHANGELOG](../CHANGELOG.md) and
-[release notes](../RELEASE-NOTES.md) have the detail):
+**Shipped in v0.14.0** (2026-12-03) **and v0.14.1** (2026-12-10: fixes, with
+ContextVM messages now always encrypted); the [CHANGELOG](../CHANGELOG.md)
+and [release notes](../RELEASE-NOTES.md) have the detail:
 
 - **Neighborhoods replace the Circle.** Links set up from one-time
   invitations (`https://napplet.link/neighborhood/join#invite=…` by QR, share link or NFC), a link key per
