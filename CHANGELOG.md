@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Another phone on the mesh can no longer cut off this phone's connection
   attempts with a forged "unreachable" message.
+- An event two links bring at the same moment keeps everything both say
+  about it. One link's upgrade could overwrite the other's, and the event
+  lost its right to travel on, so a post stopped spreading.
 - An app talking to a ContextVM server hears its answers again after the
   internet is switched off and back on; until the window closed, every
   request timed out.
