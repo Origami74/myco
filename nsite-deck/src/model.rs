@@ -80,8 +80,12 @@ impl Manifest {
             match slice.first().map(String::as_str) {
                 Some("d") => d_tag = slice.get(1).cloned(),
                 Some("path") => {
+                    // A hash names a file in the blob store: only a sha256.
                     if let (Some(path), Some(hash)) = (slice.get(1), slice.get(2)) {
-                        if !path.is_empty() && !hash.is_empty() {
+                        if !path.is_empty()
+                            && hash.len() == 64
+                            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
                             paths.insert(path.clone(), hash.to_ascii_lowercase());
                         }
                     }

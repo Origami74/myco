@@ -192,8 +192,10 @@ impl FsBlobStore {
         })
     }
 
-    fn blob_path(&self, sha256_hex: &str) -> PathBuf {
-        self.root.join(sha256_hex)
+    /// Where the blob named `sha256_hex` lives, if that is a sha256: no other
+    /// name can reach outside the store.
+    fn blob_path(&self, sha256_hex: &str) -> Option<PathBuf> {
+        is_sha256_hex(sha256_hex).then(|| self.root.join(sha256_hex.to_ascii_lowercase()))
     }
 
     /// Copy a blob to `dest`, verifying its hash with a fixed-size buffer.
@@ -207,12 +209,10 @@ impl FsBlobStore {
     /// the temporary and resulting file are owner-readable/writable only.
     /// Rename is atomic, not a guarantee of durability across power loss.
     pub fn copy_verified_to(&self, sha256_hex: &str, dest: &Path) -> anyhow::Result<VerifiedCopy> {
-        anyhow::ensure!(
-            sha256_hex.len() == 64 && sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()),
-            "not a sha256: {sha256_hex}"
-        );
-        let hash = sha256_hex.to_ascii_lowercase();
-        verified_copy::copy(&self.blob_path(&hash), &hash, dest)
+        let path = self
+            .blob_path(sha256_hex)
+            .ok_or_else(|| anyhow::anyhow!("not a sha256: {sha256_hex}"))?;
+        verified_copy::copy(&path, &sha256_hex.to_ascii_lowercase(), dest)
     }
 
     /// Where precompressed variants live: `<root>/zstd/<sha256>`, each the
@@ -223,13 +223,13 @@ impl FsBlobStore {
         self.root.join(ZSTD_DIR)
     }
 
-    fn zstd_path(&self, sha256_hex: &str) -> PathBuf {
-        self.zstd_dir().join(sha256_hex)
+    fn zstd_path(&self, sha256_hex: &str) -> Option<PathBuf> {
+        is_sha256_hex(sha256_hex).then(|| self.zstd_dir().join(sha256_hex.to_ascii_lowercase()))
     }
 
     /// Whether a zstd variant of this blob is stored.
     pub fn has_zstd(&self, sha256_hex: &str) -> bool {
-        self.zstd_path(&sha256_hex.to_ascii_lowercase()).is_file()
+        self.zstd_path(sha256_hex).is_some_and(|p| p.is_file())
     }
 
     /// Compress a stored blob into its zstd variant at `level` (1–22), unless
@@ -237,12 +237,15 @@ impl FsBlobStore {
     /// 19 for 25 MB): call it off the async workers. Returns the variant's
     /// size, or `None` when the blob itself is not stored.
     pub fn store_zstd(&self, sha256_hex: &str, level: i32) -> anyhow::Result<Option<u64>> {
+        let (Some(dest), Some(path)) = (self.zstd_path(sha256_hex), self.blob_path(sha256_hex))
+        else {
+            return Ok(None);
+        };
         let hash = sha256_hex.to_ascii_lowercase();
-        let dest = self.zstd_path(&hash);
         if let Ok(meta) = std::fs::metadata(&dest) {
             return Ok(Some(meta.len()));
         }
-        let Ok(src) = std::fs::File::open(self.blob_path(&hash)) else {
+        let Ok(src) = std::fs::File::open(path) else {
             return Ok(None);
         };
         std::fs::create_dir_all(self.zstd_dir())?;
@@ -267,7 +270,9 @@ impl FsBlobStore {
     }
 
     fn remove_zstd(&self, sha256_hex: &str) {
-        let _ = std::fs::remove_file(self.zstd_path(sha256_hex));
+        if let Some(path) = self.zstd_path(sha256_hex) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// The store's figures **without touching the disk** — safe under a lock
@@ -336,8 +341,10 @@ impl FsBlobStore {
 
     /// Delete one blob. Returns whether it was there.
     pub fn remove(&self, sha256_hex: &str) -> bool {
+        let Some(path) = self.blob_path(sha256_hex) else {
+            return false;
+        };
         let hash = sha256_hex.to_ascii_lowercase();
-        let path = self.blob_path(&hash);
         // Under the stats lock, so the size read and the delete are one step
         // for the accounting (a racing `put` of the same hash cannot slip in).
         let mut st = self.stats.state.lock().unwrap();
@@ -411,11 +418,11 @@ pub fn decode_zstd_bounded(encoded: &[u8], max: usize) -> Option<Vec<u8>> {
 
 fn is_blob_name(entry: &std::fs::DirEntry) -> bool {
     // Blob files are 64-char lowercase hex; skip temp files (`.tmp-*`) and dirs.
-    entry
-        .file_name()
-        .to_str()
-        .map(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()))
-        .unwrap_or(false)
+    entry.file_name().to_str().is_some_and(is_sha256_hex)
+}
+
+fn is_sha256_hex(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -427,11 +434,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[async_trait]
 impl BlobStore for FsBlobStore {
     async fn has(&self, sha256_hex: &str) -> bool {
-        self.blob_path(&sha256_hex.to_ascii_lowercase()).is_file()
+        self.blob_path(sha256_hex).is_some_and(|p| p.is_file())
     }
 
     async fn get(&self, sha256_hex: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let path = self.blob_path(&sha256_hex.to_ascii_lowercase());
+        let Some(path) = self.blob_path(sha256_hex) else {
+            return Ok(None);
+        };
         match std::fs::read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -450,11 +459,9 @@ impl BlobStore for FsBlobStore {
             .checked_add(length)
             .ok_or_else(|| anyhow::anyhow!("blob range overflow"))?;
         let length = usize::try_from(length)?;
-        // Unlike a path, a hash cannot escape the content-addressed directory.
-        if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let Some(path) = self.blob_path(sha256_hex) else {
             return Ok(None);
-        }
-        let path = self.blob_path(&sha256_hex.to_ascii_lowercase());
+        };
         let mut file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -480,7 +487,9 @@ impl BlobStore for FsBlobStore {
     /// the whole blob, which is exactly what a caller with a cap asks it to
     /// avoid.
     async fn size(&self, sha256_hex: &str) -> anyhow::Result<Option<u64>> {
-        let path = self.blob_path(&sha256_hex.to_ascii_lowercase());
+        let Some(path) = self.blob_path(sha256_hex) else {
+            return Ok(None);
+        };
         match std::fs::metadata(&path) {
             Ok(meta) => Ok(Some(meta.len())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -490,7 +499,7 @@ impl BlobStore for FsBlobStore {
 
     async fn put(&self, bytes: &[u8]) -> anyhow::Result<String> {
         let hash = sha256_hex(bytes);
-        let dest = self.blob_path(&hash);
+        let dest = self.root.join(&hash);
         if dest.is_file() {
             return Ok(hash); // immutable + content-addressed → already stored
         }
@@ -668,6 +677,25 @@ mod tests {
             Some(12_345)
         );
         assert_eq!(store.size(&"0".repeat(64)).await.unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_not_a_sha256_reaches_nothing() {
+        let dir = tmp("escape");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FsBlobStore::open(dir.join("blossom")).unwrap();
+        let key = dir.join("user.nsec");
+        std::fs::write(&key, b"secret").unwrap();
+
+        for name in ["../user.nsec", key.to_str().unwrap()] {
+            assert!(!store.has(name).await);
+            assert_eq!(store.get(name).await.unwrap(), None);
+            assert_eq!(store.size(name).await.unwrap(), None);
+            assert!(!store.remove(name));
+        }
+        assert!(key.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
