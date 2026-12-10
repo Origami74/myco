@@ -76,7 +76,7 @@ use bytes::BytesMut;
 use myco_napplet_runtime::nap::neighbor::NeighborHost;
 use myco_napplet_runtime::nap::webrtc::{
     IdentityMode, LinkEvent, LinkEvents, OpenSpec, Opened, Payload, Scope, WebrtcLink,
-    WebrtcTransport, IDENTITY_UNAVAILABLE, MAX_PENDING_REQUESTS, PEER_UNAVAILABLE,
+    WebrtcTransport, IDENTITY_UNAVAILABLE, MAX_PENDING_REQUESTS, PEER_UNAVAILABLE, REQUEST_TTL,
     SIGNALING_UNAVAILABLE,
 };
 use myco_napplet_runtime::{CvmListen, CvmRelays, Direction, OutboxResolver, RelayLane, Signer};
@@ -115,6 +115,11 @@ const NEIGHBORHOOD_GATHER_TIMEOUT: Duration = Duration::from_millis(300);
 /// wins on priority. When another path is the only one that works, it is
 /// taken after this.
 const HOST_ACCEPTANCE_WAIT: Duration = Duration::from_millis(500);
+
+/// How much longer than the runtime a request is held here. The runtime
+/// starts its clock after ours, so a peer knocking as ours ran out would be
+/// asked about again while the runtime still holds the old request.
+const REQUEST_GRACE: Duration = Duration::from_secs(10);
 
 /// A description's candidates as `address:port type`, for the log.
 fn candidate_lines(sdp: &str) -> String {
@@ -816,8 +821,9 @@ struct State {
     next_conn: u64,
     /// Admitted by the napplet, until they leave.
     admitted: HashSet<PublicKey>,
-    /// Asked about, not answered yet: at most [`MAX_PENDING_REQUESTS`].
-    requested: HashSet<PublicKey>,
+    /// Asked about, not answered yet, and when: at most
+    /// [`MAX_PENDING_REQUESTS`], each for [`REQUEST_TTL`] and [`REQUEST_GRACE`].
+    requested: HashMap<PublicKey, std::time::Instant>,
     /// Offers from peers asked about, still encrypted.
     held_offers: HashMap<PublicKey, Event>,
     /// Refused by the napplet: not asked about again in this session.
@@ -840,13 +846,36 @@ struct State {
 }
 
 impl State {
+    /// Whether `peer` is to be asked about, and if so whether for the first
+    /// time. A request unanswered for [`REQUEST_TTL`] and [`REQUEST_GRACE`]
+    /// is forgotten, after the runtime forgets it, so peers that knock and
+    /// go cannot hold the places.
+    fn ask(&mut self, peer: &PublicKey, now: std::time::Instant) -> Option<bool> {
+        if self.refused.contains(peer) {
+            return None;
+        }
+        self.requested
+            .retain(|_, asked| now.duration_since(*asked) < REQUEST_TTL + REQUEST_GRACE);
+        self.held_offers
+            .retain(|p, _| self.requested.contains_key(p));
+        if self.requested.contains_key(peer) {
+            return Some(false);
+        }
+        if self.requested.len() >= MAX_PENDING_REQUESTS {
+            tracing::debug!("webrtc: request not asked: too many waiting");
+            return None;
+        }
+        self.requested.insert(*peer, now);
+        Some(true)
+    }
+
     /// Peers whose memory must not be evicted: connected, being connected,
     /// asked about, or admitted.
     fn in_use(&self) -> HashSet<PublicKey> {
         self.peers
             .keys()
             .chain(&self.connecting)
-            .chain(&self.requested)
+            .chain(self.requested.keys())
             .chain(&self.admitted)
             .copied()
             .collect()
@@ -860,7 +889,7 @@ impl Default for State {
             connecting: HashSet::new(),
             next_conn: 0,
             admitted: HashSet::new(),
-            requested: HashSet::new(),
+            requested: HashMap::new(),
             held_offers: HashMap::new(),
             refused: Recent::new(PEER_MEMORY),
             acked: Recent::new(PEER_MEMORY),
@@ -1443,26 +1472,16 @@ impl Session {
             && p.n.as_ref().is_none_or(|n| *n == self.nonce)
     }
 
-    /// Ask the napplet, once, before anything reaches `peer`. True when it
-    /// still has to answer.
+    /// Ask the napplet before anything reaches `peer`: once, and again if
+    /// the request runs out unanswered. True when it still has to answer.
     /// Also true for a refused peer, and one past [`MAX_PENDING_REQUESTS`]:
     /// nothing goes to either.
     fn hold_for_admission(&self, peer: &PublicKey) -> bool {
         if !self.needs_admission(peer) {
             return false;
         }
-        let first = {
-            let mut state = self.lock();
-            if state.refused.contains(peer) {
-                return true;
-            }
-            if !state.requested.contains(peer) && state.requested.len() >= MAX_PENDING_REQUESTS {
-                tracing::debug!("webrtc: request not asked: too many waiting");
-                return true;
-            }
-            state.requested.insert(*peer)
-        };
-        if first {
+        let first = self.lock().ask(peer, std::time::Instant::now());
+        if first == Some(true) {
             self.emit(LinkEvent::Request {
                 pubkey: peer.to_hex(),
                 identity: None,
@@ -1886,7 +1905,7 @@ impl Session {
                 return;
             }
             let mut state = self.lock();
-            if state.requested.contains(&peer) {
+            if state.requested.contains_key(&peer) {
                 tracing::info!("webrtc: offer held until the napplet admits");
                 state.held_offers.insert(peer, event);
             }
@@ -2295,7 +2314,7 @@ impl Session {
         tracing::info!(accept, "webrtc: napplet answered the request");
         let (held, asked) = {
             let mut state = self.lock();
-            let asked = state.requested.remove(&peer);
+            let asked = state.requested.remove(&peer).is_some();
             let held = state.held_offers.remove(&peer);
             if accept {
                 state.admitted.insert(peer);

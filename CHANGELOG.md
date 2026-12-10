@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could name a file like `../user.nsec` in place of a blob's hash, and the
   site served it, so its page could read the user's key.
 - Switching the mesh off and on quickly no longer crashes Myco.
+- A WebRTC room that asks before letting peers in no longer locks for the
+  rest of the session after 16 peers knock and leave without an answer.
+  Their requests are forgotten after five minutes, and a peer whose request
+  ran out can be asked about again.
 
 ## [0.14.1] - 2026-12-10
 
