@@ -505,6 +505,17 @@ are skipped".
 
 Each its own milestone with its own design pass. Roughly in order of pull.
 
+- **Build on fips-android.** Myco will depend on
+  [fips-android](https://github.com/Origami74/fips-android) (one FIPS node on
+  the phone, shared with other apps; its node code started in Myco), in two
+  steps:
+  1. **Core features first.** Myco takes the core of hosting FIPS from it,
+     starting with `fips-host`, which is copied in both repos today.
+  2. **Then its native API, directly.** Once Myco can use that API, it uses
+     fips-android's node instead of embedding its own: one node and one set
+     of radios per phone. Settle first: every app shares that node's npub
+     today, and both apps define `org.fips.permission.USE_NODE`, so they
+     can't be installed side by side.
 - **Reclaiming event-cache disk sooner.** The shell cache evicts to its
   budget, but LMDB never shrinks its file in place: space freed by eviction
   is reused, and after "Clear cache" the file shrinks only at the next start.
