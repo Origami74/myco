@@ -64,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import app.myco.FipsApp
 import kotlin.system.exitProcess
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -300,10 +301,11 @@ private fun RootSettings(
             // The master switch. Required for this device to reach the mesh; its
             // transports below ride on top of it, so they grey out when the mesh
             // is off. No VPN under it: Myco's own traffic has its own stack.
+            val heldOff = FipsApp.holdsMeshOff(context)
             ToggleRow(
                 icon = Icons.Filled.Lan,
                 title = "Enable",
-                subtitle = "Connect this device to the mesh",
+                subtitle = if (heldOff) FipsApp.WHY_OFF else "Connect this device to the mesh",
                 checked = meshEnabled,
                 onToggle = onMeshToggle,
             )

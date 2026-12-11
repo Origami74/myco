@@ -71,8 +71,11 @@
     <uses-feature android:name="android.hardware.usb.accessory" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
-    <!-- NIP-55: see and call a signer app (Amber) for login and signing. -->
+    <!-- NIP-55: see and call a signer app (Amber) for login and signing.
+         The FIPS app: whether it is installed decides whether Myco runs its
+         own mesh (FipsApp.kt). -->
     <queries>
+        <package android:name="org.fips.node" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.BROWSABLE" />

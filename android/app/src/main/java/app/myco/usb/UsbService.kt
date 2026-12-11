@@ -62,6 +62,11 @@ class UsbService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            // With the id, as in BleService: a start queued behind this keeps it.
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         startForegroundCompat()
         watchDetach()
         handler.removeCallbacks(relink)
@@ -144,10 +149,15 @@ class UsbService : Service() {
         private const val TAG = "MycoUsbService"
         private const val NOTIF_ID = 5
         private const val CHANNEL_ID = "myco_usb"
+        private const val ACTION_STOP = "app.myco.usb.STOP"
         private const val RELINK_INTERVAL_MS = 5_000L
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, UsbService::class.java))
+        }
+
+        fun stop(context: Context) {
+            context.startService(Intent(context, UsbService::class.java).setAction(ACTION_STOP))
         }
     }
 }

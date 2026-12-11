@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import app.myco.FipsApp
 import app.myco.R
 import app.myco.core.MycoCore
 import app.myco.core.NativeActions
@@ -45,7 +46,15 @@ class AwareService : Service() {
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
-            else -> startAware()
+            else -> {
+                // Android restarting the service, with the FIPS app installed since.
+                if (FipsApp.holdsMeshOff(this)) {
+                    if (intent != null) startForegroundCompat()
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                startAware()
+            }
         }
         return START_STICKY
     }
@@ -149,6 +158,7 @@ class AwareService : Service() {
         const val ACTION_STOP = "app.myco.aware.STOP"
 
         fun start(context: Context) {
+            if (FipsApp.holdsMeshOff(context)) return
             val i = Intent(context, AwareService::class.java).setAction(ACTION_START)
             context.startForegroundService(i)
         }

@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.system.Os
 import android.util.Log
+import app.myco.FipsApp
 import app.myco.core.NativeCore
 import java.io.File
 
@@ -47,6 +48,7 @@ class UsbAccessoryActivity : Activity() {
         /** Open `accessory` and give it to the core. False if it could not be
          *  opened — already open elsewhere, or detached in the meantime. */
         fun attach(context: Context, accessory: UsbAccessory): Boolean {
+            if (FipsApp.holdsMeshOff(context)) return false
             val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
             val pfd = runCatching { usb.openAccessory(accessory) }.getOrNull()
             if (pfd == null) {

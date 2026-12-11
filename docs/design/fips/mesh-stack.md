@@ -119,6 +119,19 @@ answers `.fips` names system-wide, as before.
 Refusing the VPN, or another app holding the slot, now costs only that. Myco's
 own mesh keeps working.
 
+## With the FIPS app installed
+
+The FIPS app (`org.fips.node`) runs a node for the whole phone, over the same
+radios, USB attach intents and VPN slot. Installing it switches Myco's mesh
+off: no node, radio or VPN, and its USB attach activities are disabled
+(`FipsApp.kt`).
+
+The user can turn the mesh back on past a warning that the two may conflict.
+That choice lasts until they turn the mesh off again, or the FIPS app is
+removed or disabled. Removing or disabling it also brings back a mesh it had
+switched off; Android may refuse to start the radios until Myco is next
+opened. Myco can't use the FIPS app's node yet.
+
 ## Holding up against peers
 
 Any mesh node can send the stack packets, so a peer can't hold a socket

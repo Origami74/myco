@@ -90,6 +90,10 @@ Myco lets them hand it to you in person.**
    *other* apps on your phone reach the mesh too, turn on **Settings › Mesh ›
    Allow other apps to use mesh**. That one does use Android's VPN slot.
 
+   If the **FIPS app** is on the same phone, Myco's mesh starts off. You can
+   turn it on in **Settings › Mesh**, but running both can cause problems in
+   both.
+
    Myco gives you a generated name, like "teal juno". It is what the people
    you invite see; change it in **Settings** if you like. It is never
    broadcast over Bluetooth, and phones that meet nearby never see it. The

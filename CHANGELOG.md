@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Installing the FIPS app switches Myco's own mesh off, so the two don't
+  fight over Bluetooth, Wi-Fi, USB and the VPN. You can turn it back on, past
+  a warning that running both can cause problems in both. Remove the FIPS app
+  and Myco's mesh comes back. Android may keep its Bluetooth and Wi-Fi off
+  until you next open Myco.
+
 ### Fixed
 
 - **An nsite can no longer read files outside the blob store.** A manifest

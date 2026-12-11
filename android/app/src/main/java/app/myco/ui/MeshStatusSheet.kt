@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.myco.FipsApp
 import app.myco.ap.ApRadio
 import app.myco.aware.AwareRadio
 import app.myco.core.AppState
@@ -88,7 +89,11 @@ fun MeshStatusSheet(meshEnabled: Boolean, onDismiss: () -> Unit) {
         ) {
             if (!meshEnabled) {
                 Text(
-                    "Mesh is off — no radio is scanning and no peer can reach you.",
+                    if (FipsApp.holdsMeshOff(context)) {
+                        FipsApp.WHY_OFF + "."
+                    } else {
+                        "Mesh is off — no radio is scanning and no peer can reach you."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(bottom = 6.dp),
