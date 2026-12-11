@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use nostr::{Event, PublicKey};
+use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag};
 use nsite_deck::model::Manifest;
 use nsite_deck::seams::{BlobStore, PeerSource};
 use nsite_deck::sync::{sha256_hex, stage_blobs, sync_site, SyncOutcome};
@@ -215,4 +215,19 @@ async fn empty_manifest_reports_zero_and_is_ready() {
     );
     assert_eq!(*progress.lock().unwrap(), vec![(0, 0)]);
     assert!(source.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_path_whose_hash_is_not_a_sha256_is_dropped() {
+    let sha = "ab".repeat(32);
+    let event = EventBuilder::new(Kind::from(15128), "")
+        .tags([
+            Tag::parse(["path", "/index.html", &sha]).unwrap(),
+            Tag::parse(["path", "/k.txt", "../user.nsec"]).unwrap(),
+        ])
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+    let manifest = Manifest::from_event(event).unwrap();
+    assert_eq!(manifest.hash_for("/index.html"), Some(sha.as_str()));
+    assert_eq!(manifest.hash_for("/k.txt"), None);
 }

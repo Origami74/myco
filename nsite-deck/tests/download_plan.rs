@@ -57,10 +57,8 @@ impl PeerSource for MissingSource {
     }
 }
 
-fn alias_manifest(aliases: usize, hash_len: usize) -> Manifest {
-    // Parsing currently accepts arbitrary nonempty hash lengths. Exercise both
-    // ordinary SHA256 names and long untrusted names without changing that policy.
-    let hash = "a".repeat(hash_len);
+fn alias_manifest(aliases: usize) -> Manifest {
+    let hash = "a".repeat(64);
     let mut tags = vec![Tag::parse(["path", "/favicon.ico", &hash]).unwrap()];
     for i in 0..aliases {
         tags.push(Tag::parse(["path", &format!("/alias/{i:05}"), &hash]).unwrap());
@@ -74,49 +72,47 @@ fn alias_manifest(aliases: usize, hash_len: usize) -> Manifest {
 }
 
 #[test]
-fn stage_plan_allocation_does_not_scale_with_aliases_or_hash_length() {
+fn stage_plan_allocation_does_not_scale_with_aliases() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let mut measurements = Vec::new();
-    for hash_len in [64, 4096] {
-        for aliases in [8, 2048] {
-            let manifest = alias_manifest(aliases, hash_len);
-            let blobs = MemBlobs::new();
-            let initial = Cell::new(None);
-            // Mutex makes the callback Sync, as required by the public API.
-            let initial = std::sync::Mutex::new(initial);
-            let progress = |present, total| {
-                TRACK.with(|track| track.set(false));
-                let slot = initial.lock().unwrap();
-                if slot.get().is_none() {
-                    slot.set(Some((present, total)));
-                }
-            };
-            BYTES.with(|count| count.set(0));
-            let outcome = runtime
-                .block_on(async {
-                    TRACK.with(|track| track.set(true));
-                    stage_blobs(&blobs, &MissingSource, &manifest, &progress).await
-                })
-                .unwrap();
+    for aliases in [8, 2048] {
+        let manifest = alias_manifest(aliases);
+        let blobs = MemBlobs::new();
+        let initial = Cell::new(None);
+        // Mutex makes the callback Sync, as required by the public API.
+        let initial = std::sync::Mutex::new(initial);
+        let progress = |present, total| {
             TRACK.with(|track| track.set(false));
-            let allocated = BYTES.with(Cell::get);
-            assert_eq!(
-                outcome,
-                SyncOutcome::Incomplete {
-                    present: 0,
-                    total: 1
-                }
-            );
-            assert_eq!(initial.lock().unwrap().get(), Some((0, 1)));
-            eprintln!("hash_len={hash_len} aliases={aliases} plan_allocated_bytes={allocated}");
-            // Ample room for Vec/HashSet metadata for one unique borrowed hash;
-            // no room for cloning even one long name or every rejected alias.
-            measurements.push((hash_len, aliases, allocated));
-        }
+            let slot = initial.lock().unwrap();
+            if slot.get().is_none() {
+                slot.set(Some((present, total)));
+            }
+        };
+        BYTES.with(|count| count.set(0));
+        let outcome = runtime
+            .block_on(async {
+                TRACK.with(|track| track.set(true));
+                stage_blobs(&blobs, &MissingSource, &manifest, &progress).await
+            })
+            .unwrap();
+        TRACK.with(|track| track.set(false));
+        let allocated = BYTES.with(Cell::get);
+        assert_eq!(
+            outcome,
+            SyncOutcome::Incomplete {
+                present: 0,
+                total: 1
+            }
+        );
+        assert_eq!(initial.lock().unwrap().get(), Some((0, 1)));
+        eprintln!("aliases={aliases} plan_allocated_bytes={allocated}");
+        // Ample room for Vec/HashSet metadata for one unique borrowed hash;
+        // no room for cloning every rejected alias.
+        measurements.push((aliases, allocated));
     }
-    for (hash_len, aliases, allocated) in measurements {
-        assert!(allocated <= 1024, "download plan allocated {allocated} bytes for {aliases} aliases of a {hash_len}-byte hash; borrow manifest hashes");
+    for (aliases, allocated) in measurements {
+        assert!(allocated <= 1024, "download plan allocated {allocated} bytes for {aliases} aliases; borrow manifest hashes");
     }
 }

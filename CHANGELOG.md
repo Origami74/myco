@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An nsite can no longer read files outside the blob store.** A manifest
+  could name a file like `../user.nsec` in place of a blob's hash, and the
+  site served it, so its page could read the user's key.
+
 ## [0.14.1] - 2026-12-10
 
 ### Fixed
