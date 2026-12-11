@@ -21,6 +21,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import app.myco.FipsApp
 import app.myco.R
 import app.myco.core.MycoCore
 import app.myco.core.NativeActions
@@ -123,7 +124,15 @@ class BleService : Service() {
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
-            else -> startBle()
+            else -> {
+                // Android restarting the service, with the FIPS app installed since.
+                if (FipsApp.holdsMeshOff(this)) {
+                    if (intent != null) startForegroundCompat()
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                startBle()
+            }
         }
         return START_STICKY
     }
@@ -427,6 +436,7 @@ class BleService : Service() {
         const val ACTION_STOP = "app.myco.ble.STOP"
 
         fun start(context: Context) {
+            if (FipsApp.holdsMeshOff(context)) return
             val i = Intent(context, BleService::class.java).setAction(ACTION_START)
             context.startForegroundService(i)
         }

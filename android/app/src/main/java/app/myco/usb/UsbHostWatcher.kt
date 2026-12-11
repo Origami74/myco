@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import app.myco.FipsApp
 
 /**
  * Catches phones plugged in while this phone holds the USB host role, for
@@ -73,6 +74,7 @@ object UsbHostWatcher {
     }
 
     private fun onBroadcast(context: Context, intent: Intent) {
+        if (FipsApp.holdsMeshOff(context)) return
         val device = deviceOf(intent) ?: return
         when (intent.action) {
             UsbManager.ACTION_USB_DEVICE_ATTACHED -> {

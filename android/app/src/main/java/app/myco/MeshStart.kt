@@ -31,8 +31,9 @@ import kotlinx.coroutines.withContext
  * after a reboot, and [MainActivity] on launch and when the intro finishes.
  *
  * Asks for nothing: every lane starts only if the user left it on and Android
- * already allowed it. Nothing starts before the intro has been seen, so a
- * fresh install still says what Myco is before any radio or prompt. Idempotent:
+ * already allowed it, and nothing while the FIPS app holds it off ([FipsApp]).
+ * Nothing starts before the intro has been seen, so a fresh install still says
+ * what Myco is before any radio or prompt. Idempotent:
  * each service's `start` is, [ApRadio] and the USB watcher are process-wide,
  * and `startNode` does nothing to a running node.
  */
@@ -61,8 +62,13 @@ object MeshStart {
         core.dispatch(NativeActions.setOfflineOnly(prefs.getBoolean(MainActivity.PREF_OFFLINE_ONLY, false)))
         AwareCapability.supportedDataPaths(app)?.let { core.dispatch(NativeActions.setAwareDataPaths(it)) }
 
+        if (FipsApp.holdsMeshOff(app)) return
+
         // The LAN lane: Wi-Fi watch always, browse and advert per Settings.
-        ApRadio.ensureStarted(app, enabled = prefs.getBoolean(MainActivity.PREF_LAN, true))
+        val lan = prefs.getBoolean(MainActivity.PREF_LAN, true)
+        ApRadio.ensureStarted(app, enabled = lan)
+        // Already started, but switched off when the FIPS app was installed.
+        ApRadio.setEnabled(lan)
         // Phones plugged in while this phone is USB host.
         UsbHostWatcher.ensureStarted(app)
         // The radios are foreground services: Android refuses to start one
@@ -86,11 +92,13 @@ object MeshStart {
      * Turn the mesh switch on and bring it up, from anywhere in the app (a
      * napplet window's "the mesh is off" sheet). The same as flipping it in
      * Settings, minus the setup popup: what the radios still lack is asked
-     * for there, next time the main screen opens. The core is called on
+     * for there, next time the main screen opens. The sheet gives the FIPS
+     * app's warning. The core is called on
      * [Dispatchers.IO] in [scope]; BLE waits for the node, as in Settings.
      */
     fun turnOn(context: Context, scope: CoroutineScope) {
         val app = context.applicationContext
+        if (FipsApp.holdsMeshOff(app)) FipsApp.allowBeside(app)
         app.getSharedPreferences("myco_prefs", Context.MODE_PRIVATE).edit()
             .putBoolean(MainActivity.PREF_MESH, true).apply()
         scope.launch {
@@ -125,7 +133,7 @@ object MeshStart {
         val core = MycoCore.client(app)
         for (attempt in 0..NODE_UP_RETRIES) {
             // Switched off again while waiting.
-            if (!prefs.getBoolean(MainActivity.PREF_MESH, true)) return
+            if (!FipsApp.meshOn(app)) return
             if (!prefs.getBoolean(MainActivity.PREF_BLE, true)) return
             if (!SystemAsk.granted(app, SystemAsk.ble())) return
             if (attempt == NODE_UP_RETRIES || withContext(Dispatchers.IO) { core.state().nodeRunning }) break
@@ -148,6 +156,7 @@ class BootReceiver : BroadcastReceiver() {
 class MycoApplication : android.app.Application() {
     override fun onCreate() {
         super.onCreate()
+        FipsApp.watch(this)
         MeshStart.ensure(this)
     }
 }

@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import app.myco.FipsApp
 import app.myco.core.NativeCore
 
 /**
@@ -47,6 +48,7 @@ class UsbDeviceActivity : Activity() {
          *  The connection itself is closed again: the duplicate stays valid,
          *  and the core claims what it needs through it. */
         fun attach(context: Context, device: UsbDevice): Boolean {
+            if (FipsApp.holdsMeshOff(context)) return false
             if (!UsbHandoff.claim(device)) {
                 Log.i(TAG, "${device.deviceName} already handed to the core")
                 return false

@@ -12,6 +12,7 @@ import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import app.myco.FipsApp
 import app.myco.MainActivity
 import app.myco.R
 import app.myco.core.NativeCore
@@ -621,6 +622,7 @@ class MycoVpnService : VpnService() {
         )
 
         fun start(context: Context, ula: String, mtu: Int, exitProxy: String = "") {
+            if (FipsApp.holdsMeshOff(context)) return
             context.startService(
                 Intent(context, MycoVpnService::class.java)
                     .putExtra(EXTRA_ULA, ula)

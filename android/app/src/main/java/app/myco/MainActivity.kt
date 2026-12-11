@@ -25,6 +25,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -118,6 +121,9 @@ class MainActivity : ComponentActivity() {
     /** The mesh master switch. Hoisted here: a setup result can turn it off. */
     private val meshEnabled = mutableStateOf(true)
 
+    /** The mesh was switched on with the FIPS app installed: warn first. */
+    private val fipsAppAsk = mutableStateOf(false)
+
     /** "Allow other apps to use mesh" ([MeshSharing]). Hoisted: a setup result can turn it off. */
     private val shareMesh = mutableStateOf(false)
 
@@ -178,7 +184,7 @@ class MainActivity : ComponentActivity() {
         // (Device name is asserted in onResume, which also covers identity not yet
         // being ready at this point.)
 
-        meshEnabled.value = prefs.getBoolean(PREF_MESH, true)
+        meshEnabled.value = FipsApp.meshOn(this)
         shareMesh.value = MeshSharing.enabled(this)
         noticeVpnFreeMeshOnce()
         asker.restore(savedInstanceState)
@@ -270,6 +276,27 @@ class MainActivity : ComponentActivity() {
                             nearbyBlocked = setupNearbyBlocked.value,
                             onAction = ::onSetupAction,
                             onAsk = ::onSetupAsk,
+                        )
+                    }
+
+                    if (fipsAppAsk.value) {
+                        AlertDialog(
+                            onDismissRequest = { fipsAppAsk.value = false },
+                            title = { Text("The FIPS app is installed") },
+                            text = { Text(FipsApp.WARNING) },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    fipsAppAsk.value = false
+                                    FipsApp.allowBeside(this@MainActivity)
+                                    turnMeshOn()
+                                    // The lanes the mesh switch leaves alone:
+                                    // the FIPS app had kept these off too.
+                                    MeshStart.ensure(this@MainActivity, introDone = true, bleNow = false)
+                                }) { Text("Turn on anyway") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { fipsAppAsk.value = false }) { Text("Cancel") }
+                            },
                         )
                     }
 
@@ -367,6 +394,10 @@ class MainActivity : ComponentActivity() {
             setMeshEnabled(false)
             return
         }
+        if (FipsApp.installed(this)) fipsAppAsk.value = true else turnMeshOn()
+    }
+
+    private fun turnMeshOn() {
         // The mesh needs nothing to run, so it switches on at once. Anything
         // its radios (or the VPN) still lack goes through the popup, whose
         // cards ask Android only on a tap. With nothing missing there is no
@@ -390,6 +421,7 @@ class MainActivity : ComponentActivity() {
         prefs.edit().putBoolean(PREF_VPN_FREE_NOTICE, true).apply()
         if (!prefs.getBoolean(PREF_INTRO_SEEN, false)) return
         setupNotice.value = when {
+            FipsApp.holdsMeshOff(this) -> return
             !meshEnabled.value -> SetupNotice.MeshWorksWithoutVpn
             !vpnWanted() && SystemAsk.Vpn.granted(this) -> SetupNotice.VpnNoLongerNeeded
             else -> return
@@ -400,7 +432,7 @@ class MainActivity : ComponentActivity() {
      * Whether the VPN is wanted: other apps allowed on the mesh, or an exit
      * proxy set ([MeshSharing.vpnWanted]). Myco's own traffic never needs it.
      */
-    private fun vpnWanted(): Boolean = MeshSharing.vpnWanted(this)
+    private fun vpnWanted(): Boolean = MeshSharing.vpnWanted(this) && !FipsApp.holdsMeshOff(this)
 
     /** Nothing about the VPN stands in the mesh's way: it isn't wanted, or it is Myco's. */
     private fun connectionReady(): Boolean = !vpnWanted() || SystemAsk.Vpn.granted(this)
@@ -451,6 +483,7 @@ class MainActivity : ComponentActivity() {
             startBleWhenNodeUp()
         } else {
             tunnelWait?.cancel()
+            if (FipsApp.meshTurnedOff(this)) return
             MycoVpnService.stop(this)
             // Stop the node first: its drain wants to get a shutdown Disconnect
             // out over whatever links are still up, including BLE.
@@ -523,7 +556,7 @@ class MainActivity : ComponentActivity() {
      * name step only if no name was ever chosen.
      */
     private fun decideSetupAtLaunch() {
-        val mesh = if (prefs.getBoolean(PREF_SETUP_DONE, false)) {
+        val mesh = if (prefs.getBoolean(PREF_SETUP_DONE, false) || FipsApp.holdsMeshOff(this)) {
             LaunchDecision.None
         } else {
             val meshPref = if (prefs.contains(PREF_MESH)) prefs.getBoolean(PREF_MESH, true) else null
@@ -890,7 +923,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // The switch can be flipped elsewhere (a napplet window's "the mesh
         // is off" sheet): show it as it stands.
-        meshEnabled.value = prefs.getBoolean(PREF_MESH, true)
+        meshEnabled.value = FipsApp.meshOn(this)
+        FipsApp.startDueRadios(this)
         Thread { runCatching { refreshPinnedNappletIcons() } }.start()
         // A napplet or nsite opened from here finds the WebView renderer up.
         // Re-armed on every return: it is let go while Myco is out of sight.
@@ -1037,7 +1071,7 @@ class MainActivity : ComponentActivity() {
      *  behind it, so this is just the persisted switch handed to the radio. */
     private fun setLanEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(PREF_LAN, enabled).apply()
-        ApRadio.setEnabled(enabled)
+        ApRadio.setEnabled(enabled && !FipsApp.holdsMeshOff(this))
     }
 
     /** Slide-up system Wi-Fi panel (API 29+) so the user can turn Wi-Fi on

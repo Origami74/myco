@@ -39,6 +39,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
+import app.myco.FipsApp
 import app.myco.core.AppCoreClient
 import app.myco.core.AppState
 import app.myco.core.NativeActions
@@ -265,7 +266,11 @@ fun MeshOffSheet(onTurnOn: () -> Unit, onDismiss: () -> Unit) {
         ) {
             Text("Reach phones nearby", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Explain("The mesh is off. Turn it on so this app can reach phones around you.")
-            Button(onClick = onTurnOn, modifier = Modifier.fillMaxWidth()) { Text("Turn on the mesh") }
+            val beside = FipsApp.installed(LocalContext.current)
+            if (beside) Explain(FipsApp.WARNING)
+            Button(onClick = onTurnOn, modifier = Modifier.fillMaxWidth()) {
+                Text(if (beside) "Turn on anyway" else "Turn on the mesh")
+            }
         }
     }
 }

@@ -83,6 +83,7 @@ on every launch.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `mesh_enabled` | on | the master switch: the node and its radios |
+| `mesh_beside_fips_app` | off | the user turned the mesh on although the FIPS app (`org.fips.node`) is installed. Without it, the FIPS app keeps the mesh off whatever `mesh_enabled` says. Cleared when the mesh is turned off with the FIPS app installed, and when the FIPS app goes |
 | `vpn_free_notice` | — | the one-time "mesh no longer needs the VPN" notice has been given |
 | `share_mesh` | off | "Allow other apps to use mesh": runs the `VpnService` TUN so other apps reach `fd00::/8` and `.fips` names. Myco's own traffic never needs it |
 | `ble_enabled` | on | the BLE lane |
