@@ -124,6 +124,8 @@ object MeshStart {
         val prefs = app.getSharedPreferences("myco_prefs", Context.MODE_PRIVATE)
         val core = MycoCore.client(app)
         for (attempt in 0..NODE_UP_RETRIES) {
+            // Switched off again while waiting.
+            if (!prefs.getBoolean(MainActivity.PREF_MESH, true)) return
             if (!prefs.getBoolean(MainActivity.PREF_BLE, true)) return
             if (!SystemAsk.granted(app, SystemAsk.ble())) return
             if (attempt == NODE_UP_RETRIES || withContext(Dispatchers.IO) { core.state().nodeRunning }) break

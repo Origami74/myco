@@ -39,7 +39,10 @@ class AwareService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopAware()
-                stopSelf()
+                // With the id: a start queued behind this stop keeps the
+                // service. Destroying one that still owes Android a
+                // startForeground crashes the app.
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             else -> startAware()
