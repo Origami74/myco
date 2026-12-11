@@ -41,6 +41,9 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Publishing uses GITHUB_TOKEN explicitly; build scripts need no Git credential.
+          persist-credentials: false
 
       # `fips` is a gitignored local path dep (reference/fips). A fresh checkout
       # has no `reference/` at all, so clone the fork branch into place.

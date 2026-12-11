@@ -8,6 +8,10 @@ on:
   push:
   pull_request:
 
+# Builds and tests only need to read the repository, never write to it.
+permissions:
+  contents: read
+
 env:
   # `fips` is a gitignored local path dep (reference/fips). A fresh checkout has no
   # reference/ at all, so clone it here.
@@ -33,6 +37,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Fetch fips core
         run: git clone --depth 1 --branch "$FIPS_REF" "$FIPS_REPO" reference/fips
@@ -70,6 +76,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -102,6 +110,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Fetch fips core
         run: git clone --depth 1 --branch "$FIPS_REF" "$FIPS_REPO" reference/fips
