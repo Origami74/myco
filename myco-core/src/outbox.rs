@@ -19,6 +19,7 @@ use futures_util::future::join_all;
 use nostr::{Event, Filter, Kind, PublicKey};
 use nsite_deck::seams::RelayBackend;
 
+use myco_napplet_runtime::nap::relay::capped;
 use myco_napplet_runtime::seams::{
     remote_lanes, Direction, EarlyAnswer, LaneTransport, OutboxResolver, PlanSource, RelayLane,
     RelayPlan, WorkScope,
@@ -485,7 +486,7 @@ impl OutboxService {
             return None;
         }
         match lane {
-            RelayLane::Local => self.store.query(filters).await.ok(),
+            RelayLane::Local => self.store.query(&capped(filters)).await.ok(),
             RelayLane::Internet { url } => {
                 // On the skip list: finished, nothing, at once — not even
                 // resolved. See `relay_health`.
@@ -4799,6 +4800,30 @@ mod tests {
 
         let write = svc.plan(Direction::Write, &authors).await;
         assert_eq!(write.lanes.len(), 1 + 2 + 12, "inbox delivery was narrowed");
+    }
+
+    /// A napplet's read of this phone's store is held to the cap: a filter
+    /// with no `limit` does not bring back everything stored.
+    #[tokio::test]
+    async fn the_local_lane_is_held_to_the_cap() {
+        let content = scratch_content("local-cap");
+        let svc = OutboxService::new(content.relay(), Arc::new(Mutex::new(None)), content.clone());
+        let keys = Keys::generate();
+        for i in 0..myco_napplet_runtime::nap::relay::MAX_QUERY_LIMIT + 1 {
+            let note = EventBuilder::text_note(i.to_string())
+                .sign_with_keys(&keys)
+                .unwrap();
+            content.relay().publish(note).await.unwrap();
+        }
+        let filters = [Filter::new().kind(Kind::TextNote)];
+        let events = svc
+            .query_lane(&RelayLane::Local, &filters, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            events.len(),
+            myco_napplet_runtime::nap::relay::MAX_QUERY_LIMIT
+        );
     }
 
     /// An Internet lane whose name resolves to a private address is not

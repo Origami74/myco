@@ -564,6 +564,22 @@ pub(crate) fn result_of(event: &nostr::Event) -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
+/// The most events one filter brings a napplet from this phone's own store:
+/// a `limit` left out or set higher is this, the cap relays commonly keep.
+pub const MAX_QUERY_LIMIT: usize = 500;
+
+/// `filters` as a napplet's read of this phone's store runs them: each held
+/// to [`MAX_QUERY_LIMIT`].
+pub fn capped(filters: &[Filter]) -> Vec<Filter> {
+    filters
+        .iter()
+        .map(|f| {
+            let limit = f.limit.map_or(MAX_QUERY_LIMIT, |l| l.min(MAX_QUERY_LIMIT));
+            f.clone().limit(limit)
+        })
+        .collect()
+}
+
 /// The `filters` field, as NIP-01 filters.
 ///
 /// Filters come from untrusted code, so an unreadable one is refused rather

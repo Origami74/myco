@@ -203,8 +203,8 @@ pub(crate) async fn open_subscription(
     let handle = session.subscription_handle(domain, sub_id);
 
     if let Some(streamer) = session.streamer().cloned() {
+        let filters = relay::capped(filters);
         let relay = ctx.relay.clone();
-        let filters = filters.to_vec();
         let domain = domain.to_string();
         let sub_id = sub_id.to_string();
         (streamer.spawn)(Box::pin(async move {
@@ -244,7 +244,7 @@ pub(crate) async fn open_subscription(
         return Ok(Vec::new());
     }
 
-    let events = match ctx.relay.query(filters).await {
+    let events = match ctx.relay.query(&relay::capped(filters)).await {
         Ok(events) => events,
         Err(e) => {
             session.unsubscribe_in(domain, sub_id);
@@ -283,6 +283,21 @@ mod tests {
             .with_field("subId", sub_id)
             .with_field("filters", json!({"kinds": [1]}));
         dispatch(ctx, s, &e).await.envelopes().to_vec()
+    }
+
+    /// A backlog brings no more than the cap, whatever the filter asks.
+    #[tokio::test]
+    async fn a_backlog_is_held_to_the_cap() {
+        let (ctx, _) = test_context();
+        for _ in 0..relay::MAX_QUERY_LIMIT + 1 {
+            let note = nostr::EventBuilder::text_note("one of many")
+                .sign_with_keys(&nostr::Keys::generate())
+                .unwrap();
+            ctx.relay.publish(note).await.unwrap();
+        }
+        let out = subscribe(&ctx, &mut granted(), "s").await;
+        let events = out.iter().filter(|e| e.msg_type == "relay.event").count();
+        assert_eq!(events, relay::MAX_QUERY_LIMIT);
     }
 
     /// A session whose host streams: frames pushed to `pushed`, work spawned

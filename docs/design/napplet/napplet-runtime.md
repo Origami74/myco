@@ -614,6 +614,9 @@ offline-only — bounded and deduplicated by id, and answers early (see "Local f
 relay behind it, so what arrives is delivered live. `options.relay` targets one relay
 instead, validated like any napplet-named URL. Relay selection *by author* is NAP-OUTBOX's
 (S3).
+A napplet's read of the local relay, a query's or a backlog's, brings at most 500 events
+per filter: a `limit` left out or set higher is 500, the cap relays commonly keep. The
+filters themselves are not changed, so a local answer still counts as whole when it is.
 
 #### Local first: reads are streams, not requests
 
