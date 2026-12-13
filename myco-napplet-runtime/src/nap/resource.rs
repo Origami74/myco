@@ -44,7 +44,9 @@
 //! What comes back is hashed and put in the same store a `blossom:` fetch
 //! lands in, so it is delivered exactly as one is: by `blobRef`. It is cached,
 //! not kept — the device does not become a host of the open web's pictures
-//! unless the napplet asks `resource.keep`.
+//! unless the napplet asks `resource.keep`. A body the store did not already
+//! hold stays the fetching napplet's own: to another, asking by hash, it is
+//! not here.
 //!
 //! ## Bytes on this wire
 //!
@@ -272,12 +274,15 @@ async fn check_one(
         return Ok(("unknown", None));
     }
     let (sha, _hints) = parse_blossom_url(url)?;
-    if let Some(size) = ctx
-        .blobs
-        .size(&sha)
-        .await
-        .map_err(|e| Failure::new("network-error", format!("local store: {e}")))?
-    {
+    let local = if ctx.https_memory.hidden_from(session.identity(), &sha) {
+        None
+    } else {
+        ctx.blobs
+            .size(&sha)
+            .await
+            .map_err(|e| Failure::new("network-error", format!("local store: {e}")))?
+    };
+    if let Some(size) = local {
         if size > MAX_BYTES as u64 {
             return Err(Failure::new(
                 "too-large",
@@ -431,15 +436,19 @@ async fn fetch_blossom(ctx: &NapContext, session: &Session, url: &str) -> Result
     let (sha, hints) = parse_blossom_url(url)?;
     // `xs` naming a `neighborhood:` address: the host's, never a server.
     let addresses = neighborhood_hints(url);
+    let hidden = ctx.https_memory.hidden_from(session.identity(), &sha);
 
     // Size before read: the local store may hold an nsite asset far over the
     // cap (Blossom accepts uploads to 64 MiB), and a `bytesMany` naming it a
     // hundred times must not read it a hundred times to say `too-large`.
-    let local_size = ctx
-        .blobs
-        .size(&sha)
-        .await
-        .map_err(|e| Failure::new("network-error", format!("local store: {e}")))?;
+    let local_size = if hidden {
+        None
+    } else {
+        ctx.blobs
+            .size(&sha)
+            .await
+            .map_err(|e| Failure::new("network-error", format!("local store: {e}")))?
+    };
     if let Some(size) = local_size {
         if size > MAX_BYTES as u64 {
             return Err(Failure::new(
@@ -449,11 +458,14 @@ async fn fetch_blossom(ctx: &NapContext, session: &Session, url: &str) -> Result
         }
     }
 
-    let stored = ctx
-        .blobs
-        .get(&sha)
-        .await
-        .map_err(|e| Failure::new("network-error", format!("local store: {e}")))?;
+    let stored = if hidden {
+        None
+    } else {
+        ctx.blobs
+            .get(&sha)
+            .await
+            .map_err(|e| Failure::new("network-error", format!("local store: {e}")))?
+    };
     let raw = match stored {
         Some(raw) => raw,
         // An address hint is authoritative: the napplet asked for the blob
@@ -513,6 +525,7 @@ async fn fetch_blossom(ctx: &NapContext, session: &Session, url: &str) -> Result
             if let Err(e) = ctx.blobs.put(&fetched).await {
                 tracing::warn!(sha = %sha, error = %e, "resource: could not store a fetched blob");
             }
+            ctx.https_memory.reveal(&sha);
             fetched
         }
     };
@@ -594,11 +607,13 @@ async fn fetch_https(
     }
     // Unlike a `blossom:` fetch, a failed store is a failed delivery: the
     // store is the only place the shell can fetch these bytes from.
+    let new = !ctx.blobs.has(&sha256_hex(&body)).await;
     let sha = ctx
         .blobs
         .put(&body)
         .await
         .map_err(|e| Failure::new("network-error", format!("local store: {e}")))?;
+    ctx.https_memory.fetched_https(napplet, &sha, new);
     let fetched = Fetched {
         mime: mime.to_string(),
         len: body.len(),
@@ -760,7 +775,14 @@ struct MemoryInner {
     /// Blobs a napplet was delivered from a neighborhood, by hash: the
     /// addresses they came through. They are not in the device's store.
     neighborhood: HashMap<(NappletIdentity, String), (Vec<String>, Instant)>,
+    /// Blobs in the store only because of an `https:` fetch, by hash: the
+    /// napplets that fetched them. To any other napplet they are not stored.
+    fetched_https: HashMap<String, (Vec<NappletIdentity>, Instant)>,
 }
+
+/// The most `https:`-only blobs remembered as private. Past it the oldest
+/// is forgotten, and found by hash like any stored blob.
+const MAX_HTTPS_PRIVATE: usize = 4096;
 
 /// The most neighborhood deliveries remembered, across every napplet.
 const MAX_NEIGHBORHOOD_REMEMBERED: usize = 1024;
@@ -851,6 +873,48 @@ impl HttpsMemory {
                 at: Instant::now(),
             },
         );
+    }
+
+    /// Note that `napplet` fetched the blob `sha` over `https:`. `new` when
+    /// the fetch is what put it in the store: it stays private to the
+    /// napplets that fetch it.
+    fn fetched_https(&self, napplet: &NappletIdentity, sha: &str, new: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let private = &mut inner.fetched_https;
+        if let Some((napplets, _)) = private.get_mut(sha) {
+            if !napplets.contains(napplet) {
+                napplets.push(napplet.clone());
+            }
+            return;
+        }
+        if !new {
+            return;
+        }
+        if private.len() >= MAX_HTTPS_PRIVATE {
+            if let Some(oldest) = private
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(sha, _)| sha.clone())
+            {
+                private.remove(&oldest);
+            }
+        }
+        private.insert(sha.to_string(), (vec![napplet.clone()], Instant::now()));
+    }
+
+    /// Whether the stored blob `sha` came from another napplet's `https:`
+    /// fetch, and so is not `napplet`'s to find.
+    fn hidden_from(&self, napplet: &NappletIdentity, sha: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .fetched_https
+            .get(sha)
+            .is_some_and(|(napplets, _)| !napplets.contains(napplet))
+    }
+
+    /// `sha` came from a Blossom server too: nothing private about it.
+    fn reveal(&self, sha: &str) {
+        self.inner.lock().unwrap().fetched_https.remove(sha);
     }
 
     /// Count one fetch for `napplet`, or say no if it has started
@@ -1849,6 +1913,40 @@ mod tests {
         let r = dispatch(&ctx, &mut pics, &ask("h4")).await;
         assert_eq!(r.envelopes()[0].msg_type, "resource.bytes.result");
         assert_eq!(https.asked().len(), 3);
+    }
+
+    /// What one napplet fetched over `https:` is not found by another through
+    /// `blossom:`: the store would tell it what the first napplet's user had
+    /// been looking at.
+    #[tokio::test]
+    async fn another_napplet_cannot_find_an_https_fetch_by_hash() {
+        let (ctx, https) = crate::testing::test_context_with_https();
+        let url = "https://cdn.example.com/a.png";
+        https.serve(url, PNG);
+        let fetch = Envelope::new("resource.bytes")
+            .with_id("h1")
+            .with_field("url", url);
+        assert_eq!(call(&ctx, fetch).await["type"], "resource.bytes.result");
+
+        let blossom = format!("blossom:sha256:{}", sha256_hex(PNG));
+        let mut spy = Session::new(NappletIdentity::new("spy", "agg2"), ["resource"]);
+        spy.on_ready();
+        let check = Envelope::new("resource.check")
+            .with_id("c1")
+            .with_field("urls", json!([blossom]));
+        assert_eq!(
+            call(&ctx, check.clone()).await["items"][0]["available"],
+            "yes"
+        );
+        let r =
+            serde_json::to_value(&dispatch(&ctx, &mut spy, &check).await.envelopes()[0]).unwrap();
+        assert_eq!(r["items"][0]["available"], "unknown");
+        let bytes = Envelope::new("resource.bytes")
+            .with_id("b1")
+            .with_field("url", blossom.as_str());
+        let r =
+            serde_json::to_value(&dispatch(&ctx, &mut spy, &bytes).await.envelopes()[0]).unwrap();
+        assert_eq!(r["error"], "not-found");
     }
 
     /// The seam's failures reach the napplet as the spec's codes; a private

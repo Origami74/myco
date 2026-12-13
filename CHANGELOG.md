@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An app asking for events with no `limit` no longer pulls everything the
   phone holds into memory at once. Each filter brings at most 500 events
   from the phone's own store, as relays commonly cap it.
+- An app can no longer tell what another app showed you from the web. A
+  picture one app fetched over `https:` was found by any other app asking
+  for its hash, so an app could check whether you had seen it.
 
 ## [0.14.1] - 2026-12-10
 
