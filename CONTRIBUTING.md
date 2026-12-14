@@ -33,6 +33,9 @@ Protocol and design depth lives in [docs/design/](docs/design/).
 git clone https://github.com/Origami74/myco.git
 cd myco
 
+# CI uses the USB transport branch; Cargo requires this local path dependency.
+git clone --depth 1 --branch feat/usb-transport https://github.com/jmcorgan/fips.git reference/fips
+
 # Rust core + crates (host build/tests use the in-memory mock transports)
 cargo build
 cargo test

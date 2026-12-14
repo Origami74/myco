@@ -160,11 +160,14 @@ update it to a commit with `crates/`. Types that moved to `fips-core`
 
 ### Which branch
 
-Build against **`master`** — that is what CI clones (`FIPS_REF: master` in
-`.github/workflows/ci.yml`). The checkout may carry local patches on top:
-the app-owned TUN, injectable `BleIo`, per-peer PSM discovery, the macOS
-`BleIo` — see [ble-interop.md](../design/fips/ble-interop.md) for what each is
-and which are upstream candidates.
+Build against **`feat/usb-transport`**, the branch selected by `FIPS_REF` in
+`.github/workflows/ci.yml`. For a fresh checkout from the Myco repository root:
+
+```sh
+git clone --depth 1 --branch feat/usb-transport https://github.com/jmcorgan/fips.git reference/fips
+```
+
+This is a moving branch; use the same FIPS commit as the build being reproduced.
 
 ### `MYCO_FIPS_REPO_PATH` and the Gradle build
 
@@ -183,13 +186,13 @@ build perturbs `Cargo.lock`; if it comes back dirty after an Android build,
 ### Features that follow the checkout
 
 What a newer fips branch adds is read when present and absent otherwise — the
-`paths` array of `show_peers` needs no flag. The one thing that does not compile
-against `master` is the BLE transport's `role: backup` (path roles exist only on
-`feat/multi-path-switchover`), so it sits behind the **`fips-multipath`** Cargo
-feature. Gradle turns it on by itself when the checkout has `TransportRole`
-(`mycoCoreFeatureArgs()`); a manual `cargo ndk … build -p myco-core` against
-that branch wants `--features fips-multipath` added by hand. `state.multipathCore`
-tells the radios which core they got.
+`paths` array of `show_peers` needs no flag. The BLE transport's `role: backup`
+needs fips's path roles (`TransportRole`), so it sits behind the
+**`fips-multipath`** Cargo feature. `master` and `feat/usb-transport` both have
+them; an older checkout does not. Gradle turns it on by itself when the checkout
+has `TransportRole` (`mycoCoreFeatureArgs()`); a manual
+`cargo ndk … build -p myco-core` wants `--features fips-multipath` added by hand.
+`state.multipathCore` tells the radios which core they got.
 
 ### macOS dev build (host, not cross-compiled)
 
