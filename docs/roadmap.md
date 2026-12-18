@@ -101,6 +101,34 @@ opens the napplet.
 **Design docs.** [napplet-runtime.md](./design/napplet/napplet-runtime.md) S3 ·
 [NAP-NOTIFY](https://github.com/napplet/naps/pull/11) (registry draft).
 
+### N14 — nsites off the local relay
+
+**Goal.** An nsite no longer reaches the phone's local relay, or reaches it
+only with an explicit, narrow grant. Myco started with nsites: plain web apps
+served from the phone, handed the loopback relay at `ws://localhost:4870` so
+they work offline. Napplets came later and solved most of the security
+concerns that came with that: they declare what they need in a manifest, the
+person grants it at install, and they reach the relay only through NAP
+`relay`, scoped per napplet and capped per filter. An nsite has none of
+that. Any site the person opens can read everything the local relay holds
+(profiles, lists, neighborhood posts, what other apps pulled from the
+internet) and publish into it, and from there onto the mesh.
+
+**Shape.**
+
+- Default: the loopback relay refuses nsites. The WebSocket upgrade's
+  `Origin` says which site is connecting; Myco's own WebViews and napplets
+  are unaffected.
+- If some sites must keep it: a per-site grant, asked the first time the
+  site connects, read-only by default, with writing as a separate grant.
+- Settle first: which nsites in use rely on the relay today, and whether
+  they should become napplets instead.
+
+**Exit criterion.** A site opened for the first time that connects to
+`ws://localhost:4870` is refused (or asked, if the grant is built); a site
+that was granted access reads, and writes only if writing was granted;
+napplets keep working through NAP `relay`.
+
 ### Still to check
 
 - **N11, sharing Myco, on two phones.** In airplane mode, a phone without
