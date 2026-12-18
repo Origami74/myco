@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rest of the session after 16 peers knock and leave without an answer.
   Their requests are forgotten after five minutes, and a peer whose request
   ran out can be asked about again.
+- An app asking for events with no `limit` no longer pulls everything the
+  phone holds into memory at once. Each filter brings at most 500 events
+  from the phone's own store, as relays commonly cap it.
 
 ## [0.14.1] - 2026-12-10
 
