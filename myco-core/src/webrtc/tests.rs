@@ -534,6 +534,27 @@ async fn requests_stop_at_the_cap() {
     assert_eq!(asked, MAX_PENDING_REQUESTS);
 }
 
+/// A request left unanswered gives its place back after the runtime has
+/// forgotten it, and the peer can be asked about again.
+#[test]
+fn an_unanswered_request_frees_its_place() {
+    let mut state = State::default();
+    let asked = std::time::Instant::now();
+    let peers: Vec<_> = (0..MAX_PENDING_REQUESTS)
+        .map(|_| Keys::generate().public_key())
+        .collect();
+    for peer in &peers {
+        assert_eq!(state.ask(peer, asked), Some(true));
+    }
+    assert_eq!(state.ask(&peers[0], asked), Some(false));
+    let late = Keys::generate().public_key();
+    assert_eq!(state.ask(&late, asked), None);
+    assert_eq!(state.ask(&late, asked + REQUEST_TTL), None);
+    let later = asked + REQUEST_TTL + REQUEST_GRACE;
+    assert_eq!(state.ask(&late, later), Some(true));
+    assert_eq!(state.ask(&peers[0], later), Some(true));
+}
+
 /// A signer that must never be asked.
 struct Untouchable;
 

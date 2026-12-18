@@ -55,7 +55,8 @@ API, schemas, wire and error strings: see the spec.
 ## Admission
 
 - A peer that asks to join is a `request`. At most 16 wait at once; more
-  are not asked about.
+  are not asked about. A request unanswered for five minutes is forgotten,
+  and the peer is asked about again if it knocks once more.
 - Its offer is held encrypted until the napplet answers: nothing is
   decrypted, and no signer is asked, for a peer not let in. That holds
   for `soy-rtc/1` signals addressed to this session, and for a NIP-100
