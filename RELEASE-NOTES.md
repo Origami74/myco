@@ -1,15 +1,35 @@
-# Myco v0.14.1
+# Myco v0.14.2
 
-**Released**: 2026-12-10
+**Released**: 2026-12-18
 
-v0.14.1 is v0.14.0 with fixes. The main one is for privacy: **what an app
-sends a ContextVM server is now always encrypted**. v0.14.0 could send an
-app's first messages where anyone on a public relay could read them, so
-update if you use apps that talk to ContextVM servers.
+v0.14.2 is v0.14.1 with fixes, and one change for people who also run the
+FIPS app. The main fix is for security: **a site can no longer read your
+key**. Update.
 
-v0.14.1 and v0.14.0 phones work together, and v0.14.0 upgrades in place.
+v0.14.2 and earlier v0.14 phones work together, and v0.14 upgrades in place.
 
-## Since v0.14.0
+## Since v0.14.1
+
+- **A site can't read your key.** An nsite's manifest could name a file like
+  `../user.nsec` in place of a blob's hash, and Myco served it to the site's
+  page.
+- **Myco steps aside for the FIPS app.** Installing the FIPS app switches
+  Myco's own mesh off, so the two don't fight over Bluetooth, Wi-Fi, USB and
+  the VPN. You can turn it back on, past a warning that running both can
+  cause problems in both. Remove the FIPS app and Myco's mesh comes back.
+  Android may keep Bluetooth and Wi-Fi off until you next open Myco.
+- **Apps can't see what other apps showed you from the web.** A picture one
+  app fetched over `https:` could be found by any other app asking for its
+  hash.
+- **One read can't fill the phone's memory.** An app asking for events with
+  no limit pulled in everything the phone holds. Each filter now brings at
+  most 500 events from the phone's own store.
+- **Rooms that ask before letting people in stay open.** After 16 people
+  knocked and left unanswered, a WebRTC room turned everyone away for the
+  rest of the session.
+- **Switching the mesh off and on quickly no longer crashes Myco.**
+
+## What v0.14.1 fixed
 
 - **ContextVM messages are always encrypted.** Myco sent plaintext unless
   the server had announced encryption, and one that announces nothing, like
@@ -171,8 +191,19 @@ neighborhood. A v0.13 phone hears about this release from Zapstore.
 
 ## Thanks
 
-Thanks to **Sarthak** ([@0xEgao](https://github.com/0xEgao)) for eight fixes
-in v0.14. New in v0.14.1:
+Thanks to **Sarthak** ([@0xEgao](https://github.com/0xEgao)) for twelve fixes
+in v0.14. New in v0.14.2:
+
+- A site can't read files outside the blob store, such as your key
+  ([#208](https://github.com/Origami74/myco/pull/208)).
+- A WebRTC room that asks first doesn't lock after 16 unanswered knocks
+  ([#209](https://github.com/Origami74/myco/pull/209)).
+- One read can't pull everything the phone holds into memory
+  ([#213](https://github.com/Origami74/myco/pull/213)).
+- Apps can't see what other apps fetched from the web
+  ([#214](https://github.com/Origami74/myco/pull/214)).
+
+In v0.14.1:
 
 - Apps hear ContextVM servers again once the internet is back
   ([#201](https://github.com/Origami74/myco/pull/201)).
