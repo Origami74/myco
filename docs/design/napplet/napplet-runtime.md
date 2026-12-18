@@ -579,7 +579,10 @@ and builds the `Blob` the vendored shim expects, with `blobRef` removed.
 
 The body is sniffed (raw SVG refused, as for `blossom:`), put in the shell cache and
 delivered by `blobRef` like any blob. It is never asked of the mesh — the URL names one
-server — and never kept unless the napplet calls `resource.keep`. `htree:` and
+server — and never kept unless the napplet calls `resource.keep`. A body the store did not
+already hold stays the fetching napplets' own: another napplet asking for it by hash
+through `blossom:` is told it is not here (up to 4096 such blobs, until a Blossom server
+serves it too), so it cannot learn what this one's user looked at. `htree:` and
 `nostr:` report `unsupported-scheme`. Signing is mediated: the napplet asks, Rust signs, no napplet ever
 sees a key. A `relay` grant accepted at install covers publishing, with no per-event
 prompt (D8) — which means a granted napplet can publish as you at will, so the review
