@@ -26,6 +26,10 @@
 //!   the cached copies of what it names, and one passing through also reaches
 //!   what the local store keeps — when it names something kept there, so the
 //!   relay does not collect every stranger's deletions.
+//! - An event the local store holds its author's deletion of is not cached
+//!   when it passes through again: the cache's copy of the deletion may be
+//!   gone, the relay's is not. Only with the embedded relay, which answers
+//!   locally.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -104,6 +108,27 @@ impl TieredRelay {
             .await
             .is_ok_and(|found| found.iter().any(|e| e.pubkey == deletion.pubkey))
     }
+
+    /// Whether the local store holds its author's deletion of `event`: by id,
+    /// or by address for a version no newer than the deletion. The cache's
+    /// copy of a deletion can be evicted or cleared; the relay's is kept.
+    async fn deleted_here(&self, event: &Event) -> bool {
+        let deletions = Filter::new().kind(Kind::EventDeletion).author(event.pubkey);
+        let mut filters = vec![deletions.clone().event(event.id)];
+        if event.kind.is_replaceable() || event.kind.is_addressable() {
+            let mut address = nostr::nips::nip01::Coordinate::new(event.kind, event.pubkey);
+            if let Some(d) = event.tags.identifier() {
+                address = address.identifier(d);
+            }
+            filters.push(deletions.coordinate(&address));
+        }
+        self.kept.query(&filters).await.is_ok_and(|found| {
+            found.iter().any(|deletion| {
+                deletion.created_at >= event.created_at
+                    || deletion.tags.event_ids().any(|id| *id == event.id)
+            })
+        })
+    }
 }
 
 #[async_trait]
@@ -116,6 +141,12 @@ impl RelayBackend for TieredRelay {
             }
             Tier::Cache { .. } if is_private(&event) => self.keep(event).await,
             Tier::Cache { keep_kinds } => {
+                if keep_kinds
+                    && event.kind != Kind::EventDeletion
+                    && self.deleted_here(&event).await
+                {
+                    return Ok(());
+                }
                 if keep_kinds
                     && event.kind == Kind::EventDeletion
                     && self.names_something_kept(&event).await
@@ -261,7 +292,7 @@ impl BlobStore for TieredBlobs {
 mod tests {
     use super::*;
     use myco_relay::RelayStore;
-    use nostr::{EventBuilder, Keys, Kind, Timestamp};
+    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
     fn at(keys: &Keys, kind: Kind, body: &str, t: u64) -> Event {
         EventBuilder::new(kind, body)
@@ -420,6 +451,59 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// A deleted event passing through again stays deleted, whether or not
+    /// the cache still holds the deletion.
+    #[tokio::test]
+    async fn a_deleted_event_passing_through_again_stays_deleted() {
+        let (_relay, cache, kept, cached) = views();
+        let keys = Keys::generate();
+        let note = at(&keys, Kind::TextNote, "deleted here", 1);
+        kept.publish(note.clone()).await.unwrap();
+        let deletion =
+            EventBuilder::delete(nostr::nips::nip09::EventDeletionRequest::new().id(note.id))
+                .sign_with_keys(&keys)
+                .unwrap();
+        kept.publish(deletion).await.unwrap();
+        cache.clear().await.unwrap();
+        cached.publish(note.clone()).await.unwrap();
+        assert!(
+            kept.query(&[Filter::new().id(note.id)])
+                .await
+                .unwrap()
+                .is_empty(),
+            "a deleted note came back"
+        );
+    }
+
+    /// A deletion by address keeps older versions out, not a newer one.
+    #[tokio::test]
+    async fn a_deletion_by_address_stops_older_versions_only() {
+        let (_relay, cache, kept, cached) = views();
+        let keys = Keys::generate();
+        let version = |body: &str, t: u64| {
+            EventBuilder::new(Kind::from(30023), body)
+                .tag(Tag::identifier("post"))
+                .custom_created_at(Timestamp::from(t))
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+        let address = nostr::nips::nip01::Coordinate::new(Kind::from(30023), keys.public_key())
+            .identifier("post");
+        let deletion = EventBuilder::delete(
+            nostr::nips::nip09::EventDeletionRequest::new().coordinate(address),
+        )
+        .custom_created_at(Timestamp::from(10))
+        .sign_with_keys(&keys)
+        .unwrap();
+        kept.publish(deletion).await.unwrap();
+        cache.clear().await.unwrap();
+        let (old, new) = (version("old", 5), version("new", 20));
+        cached.publish(old.clone()).await.unwrap();
+        assert!(!cache.contains(&old.id.to_bytes()));
+        cached.publish(new.clone()).await.unwrap();
+        assert!(cache.contains(&new.id.to_bytes()));
     }
 
     /// A feed's `REQ` — notes with a limit, profiles without — gets every
