@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A note you deleted no longer comes back. After the cache was cleared, or
+  dropped its copy of the deletion, the same note arriving again from
+  another phone or a relay showed up as if it had never been deleted.
+
 ## [0.14.2] - 2026-12-18
 
 ### Changed
